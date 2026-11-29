@@ -14,10 +14,10 @@
 
 ## 安装和升级
 
-从发布页选择 Windows 或 Mac，两份安装包均可离线使用。[下载最新版](https://github.com/eggleader-zhang/wwmm-remote/releases/latest)
+从发布页选择 Windows 或 Mac，两份安装包均可离线使用。[下载最新版](https://github.com/eggleader-zhang/wwmm-remote/releases/latest) · [Code signing policy](#code-signing-policy)
 
-- **Windows** 双击 `WWMM-Remote-Setup.exe`，完成后从开始菜单打开应用。安装程序自动选择 x64 或 ARM64，并带齐运行库。
-- **macOS** 打开 `WWMM-Remote.dmg`，把 WWMM Remote 拖进「应用程序」后打开。Apple 芯片和 Intel Mac 共用一个包。
+- **Windows** 双击 `WWMM-Remote-Setup.exe`，完成后从开始菜单打开应用。安装程序自动选择 x64 或 ARM64，并带齐运行库。卸载可在「系统设置 → 应用 → 已安装的应用」中卸载 WWMM Remote。
+- **macOS** 打开 `WWMM-Remote.dmg`，把 WWMM Remote 拖进「应用程序」后打开。Apple 芯片和 Intel Mac 共用一个包。卸载只需先从菜单栏退出应用，再将「应用程序」中的 WWMM Remote 移到废纸篓。
 - **已有 1.5.2-r2** 从系统托盘或菜单栏退出旧版，使用对应的新安装包。原用户的配对和免确认设置会保留。
 - **从 1.5.3 起** 托盘或菜单栏的「安装更新…」可从本地或局域网共享目录选择新版安装包。安装前会离线核验来源和构建号，并等待会话和传输结束。[发布签名配置](docs/release-signing.md)
 
@@ -211,3 +211,11 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 ctest 
 ## 真机验收
 
 Mac → Windows、Windows → Mac、Mac → Mac、Windows → Windows 四个方向分别记录中文上屏、快捷键、拖选、断线释放和输入到画面的延迟。0.3.0 的合成视频数据可作为视频链路基线，0.4.0 的物理按键到画面延迟仍待双机测量。[技术选型与验收标准](docs/technical-selection.md)
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Team roles**: Committers, reviewers, and approvers are maintained by the repository owner [@eggleader-zhang](https://github.com/eggleader-zhang) (Bill Zhang). All release artifacts are built automatically from source via [GitHub Actions](https://github.com/eggleader-zhang/wwmm-remote/actions/workflows/release.yml) and require manual approval before signing.
+- **Privacy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+- **License**: Released under the [MIT License](LICENSE).
