@@ -51,7 +51,7 @@ namespace
 struct Render {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> commands;
-    id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> pipeline, bgraPipeline;
     CAMetalLayer *layer;
     CVMetalTextureCacheRef textures = nullptr;
     dispatch_queue_t queue = dispatch_queue_create("dev.wwmm.present", DISPATCH_QUEUE_SERIAL);
@@ -60,10 +60,13 @@ struct Render {
     std::mutex callbackMutex;
     std::mutex pictureMutex;
     CVPixelBufferRef latest = nullptr;
+    std::atomic_uint generation{0};
+    unsigned pictureGeneration = 0;
     quint32 stamp = 0;
     VideoViewport viewport;
     bool dirty = false, scheduled = false;
     PresentedFrame presented;
+    MediaError failure;
     ~Render()
     {
         if (latest)
@@ -89,6 +92,10 @@ fragment float4 fs(V v [[stage_in]],texture2d<float> y [[texture(0)]],texture2d<
     float l=1.164384*(y.sample(s,v.uv).r-16.0/255.0);
     float2 c=uv.sample(s,v.uv).rg-128.0/255.0;
     return float4(l+1.792741*c.y,l-0.213249*c.x-0.532909*c.y,l+2.112402*c.x,1);
+}
+fragment float4 fsBgra(V v [[stage_in]],texture2d<float> image [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge,filter::linear);
+    return float4(image.sample(s,v.uv).rgb,1);
 })metal";
         NSError *err = nil;
         auto lib = [device newLibraryWithSource:code options:nil error:&err];
@@ -99,7 +106,9 @@ fragment float4 fs(V v [[stage_in]],texture2d<float> y [[texture(0)]],texture2d<
         desc.fragmentFunction = [lib newFunctionWithName:@"fs"];
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
-        return pipeline && commands;
+        desc.fragmentFunction = [lib newFunctionWithName:@"fsBgra"];
+        bgraPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        return pipeline && bgraPipeline && commands;
     }
 };
 // Call with pictureMutex held. Enqueue at most one new draw of the latest decoded surface.
@@ -113,17 +122,25 @@ void scheduleDisplay(std::shared_ptr<Render> r)
       @autoreleasepool {
           CVPixelBufferRef image;
           quint32 stamp;
+          unsigned generation;
           VideoViewport viewport;
           {
               std::lock_guard guard(r->pictureMutex);
               image = CVPixelBufferRetain(r->latest);
               stamp = r->stamp;
+              generation = r->pictureGeneration;
               viewport = r->viewport;
               r->dirty = r->scheduled = false;
           }
           id<CAMetalDrawable> dst = r->stopped ? nil : [r->layer nextDrawable];
           CVMetalTextureRef y = nullptr, uv = nullptr;
-          if (dst) {
+          const OSType pixel = CVPixelBufferGetPixelFormatType(image);
+          const bool bgra = pixel == kCVPixelFormatType_32BGRA;
+          if (dst && bgra) {
+              CVMetalTextureCacheCreateTextureFromImage(nullptr, r->textures, image, nullptr, MTLPixelFormatBGRA8Unorm,
+                  CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image), 0, &y);
+          } else if (dst && (pixel == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                             pixel == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange)) {
               CVMetalTextureCacheCreateTextureFromImage(
                   nullptr, r->textures, image, nullptr, MTLPixelFormatR8Unorm,
                   CVPixelBufferGetWidthOfPlane(image, 0), CVPixelBufferGetHeightOfPlane(image, 0), 0, &y);
@@ -131,14 +148,18 @@ void scheduleDisplay(std::shared_ptr<Render> r)
                   nullptr, r->textures, image, nullptr, MTLPixelFormatRG8Unorm,
                   CVPixelBufferGetWidthOfPlane(image, 1), CVPixelBufferGetHeightOfPlane(image, 1), 1, &uv);
           }
-          if (y && uv) {
-              auto cb = [r->commands commandBuffer];
+          id<MTLCommandBuffer> cb = y && (bgra || uv) ? [r->commands commandBuffer] : nil;
+          id<MTLRenderCommandEncoder> enc = nil;
+          if (cb) {
               auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
               pass.colorAttachments[0].texture = dst.texture;
               pass.colorAttachments[0].loadAction = MTLLoadActionClear;
               pass.colorAttachments[0].storeAction = MTLStoreActionStore;
               pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-              auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+              enc = [cb renderCommandEncoderWithDescriptor:pass];
+          }
+          // 只有实际提交的命令缓冲才会调用完成回调并归还信号量。
+          if (enc) {
               QSize picture(int(CVPixelBufferGetWidth(image)), int(CVPixelBufferGetHeight(image)));
               const auto [source, dest] = viewport.place(picture, {int(dst.texture.width), int(dst.texture.height)});
               const float w = picture.width(), h = picture.height();
@@ -146,19 +167,26 @@ void scheduleDisplay(std::shared_ptr<Render> r)
               [enc setViewport:MTLViewport{double(dest.x()), double(dest.y()), double(dest.width()),
                                            double(dest.height()), 0, 1}];
               [enc setVertexBytes:crop length:sizeof(crop) atIndex:0];
-              [enc setRenderPipelineState:r->pipeline];
+              [enc setRenderPipelineState:bgra ? r->bgraPipeline : r->pipeline];
               [enc setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
-              [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
+              if (uv)
+                  [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
               [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
               [enc endEncoding];
+              std::weak_ptr<Render> weak = r;
               [dst addPresentedHandler:^(id<MTLDrawable> d) {
-                std::lock_guard guard(r->callbackMutex);
-                if (r->presented && d.presentedTime > 0)
-                    r->presented(stamp);
+                if (auto renderer = weak.lock()) {
+                    std::lock_guard guard(renderer->callbackMutex);
+                    if (renderer->presented && d.presentedTime > 0 && generation == renderer->generation)
+                        renderer->presented(stamp);
+                }
               }];
-              [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+              [cb addCompletedHandler:^(id<MTLCommandBuffer> command) {
+                if (command.status == MTLCommandBufferStatusError && !r->stopped && generation == r->generation)
+                    r->failure(QStringLiteral("Metal 无法呈现解码画面。"));
                 CFRelease(y);
-                CFRelease(uv);
+                if (uv)
+                    CFRelease(uv);
                 CVPixelBufferRelease(image);
                 dispatch_semaphore_signal(r->drawablesAvailable);
                 std::lock_guard guard(r->pictureMutex);
@@ -167,6 +195,8 @@ void scheduleDisplay(std::shared_ptr<Render> r)
               [cb presentDrawable:dst];
               [cb commit];
           } else {
+              if (dst && !r->stopped && generation == r->generation)
+                  r->failure(QStringLiteral("Metal 无法准备解码画面的渲染资源。"));
               if (y)
                   CFRelease(y);
               if (uv)
@@ -185,31 +215,38 @@ class MacPlayer final : public DesktopPlayer
     std::shared_ptr<Render> render_ = std::make_shared<Render>();
     std::unique_ptr<MacVideoDecoder> decoder_;
     MediaError failure_;
+    VideoCodec codec_;
+    VideoChroma chroma_;
     std::atomic_bool decoderFailed_{false};
     int fps_ = videoFps;
 
     void openDecoder()
     {
-        decoder_ = std::make_unique<MacVideoDecoder>([r = render_](CVPixelBufferRef image, quint32 stamp) {
+        decoder_ = std::make_unique<MacVideoDecoder>([r = render_, generation = render_->generation.load()](CVPixelBufferRef image, quint32 stamp) {
             std::lock_guard guard(r->pictureMutex);
+            if (generation != r->generation)
+                return;
             if (r->latest)
                 CVPixelBufferRelease(r->latest);
             r->latest = CVPixelBufferRetain(image);
             r->stamp = stamp;
+            r->pictureGeneration = generation;
             r->dirty = true;
             scheduleDisplay(r);
         }, [this](QString error) {
             if (!decoderFailed_.exchange(true))
                 failure_(std::move(error));
-        });
+        }, codec_, chroma_);
     }
 
   public:
-    MacPlayer(quintptr native, PresentedFrame presented, MediaError error) : failure_(std::move(error))
+    MacPlayer(quintptr native, PresentedFrame presented, MediaError error, VideoCodec codec, VideoChroma chroma)
+        : failure_(std::move(error)), codec_(codec), chroma_(chroma)
     {
         auto *host = (__bridge NSView *)reinterpret_cast<void *>(native);
         auto r = render_;
         r->presented = std::move(presented);
+        r->failure = failure_;
         if (!host || !r->open()) {
             failure_(QStringLiteral("无法创建 Metal 视频显示器。"));
             return;
@@ -229,15 +266,24 @@ class MacPlayer final : public DesktopPlayer
         [view_ updateDrawable];
         openDecoder();
     }
+    bool setVideoFormat(VideoCodec codec, VideoChroma chroma) override
+    {
+        if (!decoder_)
+            return false;
+        ++render_->generation;
+        decoder_.reset();
+        codec_ = codec;
+        chroma_ = chroma;
+        decoderFailed_ = false;
+        openDecoder();
+        return true;
+    }
     bool setFrameRate(int fps) override
     {
         if (!decoder_)
             return false;
-        if (fps_ != fps && decoderFailed_) {
-            decoder_.reset();
-            decoderFailed_ = false;
-            openDecoder();
-        }
+        if (fps_ != fps && decoderFailed_)
+            setVideoFormat(codec_, chroma_);
         fps_ = fps;
         return true;
     }
@@ -268,8 +314,9 @@ class MacPlayer final : public DesktopPlayer
     }
 };
 } // namespace
-std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present, MediaError error)
+std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present, MediaError error,
+                                          VideoCodec codec, VideoChroma chroma)
 {
-    return std::make_unique<MacPlayer>(view, std::move(present), std::move(error));
+    return std::make_unique<MacPlayer>(view, std::move(present), std::move(error), codec, chroma);
 }
 } // namespace wwmm

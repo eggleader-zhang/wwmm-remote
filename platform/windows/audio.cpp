@@ -1,8 +1,13 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <qt_windows.h>
 #include "native_audio.h"
-#include <windows.h>
+#include <QScopeGuard>
+#include <objbase.h>
+#include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <mmreg.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -203,6 +208,7 @@ class WindowsSound final : public NativeAudio {
             check(output->ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT));
         }
         check(client->Start());
+        const auto stopClient = qScopeGuard([&] { client->Stop(); });
         HANDLE events[] = {stop_.value, audio.value};
         for (;;) {
             const DWORD event = WaitForMultipleObjects(2, events, FALSE, 1000);
@@ -211,15 +217,18 @@ class WindowsSound final : public NativeAudio {
             if (event != WAIT_OBJECT_0 + 1 && event != WAIT_TIMEOUT)
                 throw AudioFailure{E_FAIL};
             if (capture) {
-                UINT32 n = 0;
-                check(input->GetNextPacketSize(&n));
-                while (n) {
+                for (;;) {
                     BYTE *p = nullptr;
+                    UINT32 n = 0;
                     DWORD flags = 0;
-                    check(input->GetBuffer(&p, &n, &flags, nullptr, nullptr));
+                    const auto hr = input->GetBuffer(&p, &n, &flags, nullptr, nullptr);
+                    if (hr == AUDCLNT_S_BUFFER_EMPTY)
+                        break;
+                    check(hr);
                     reader->push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : p, n);
                     check(input->ReleaseBuffer(n));
-                    check(input->GetNextPacketSize(&n));
+                    if (WaitForSingleObject(stop_.value, 0) == WAIT_OBJECT_0)
+                        return;
                 }
             } else {
                 UINT32 padding = 0;
@@ -233,7 +242,6 @@ class WindowsSound final : public NativeAudio {
                 check(output->ReleaseBuffer(frames, 0));
             }
         }
-        client->Stop();
     }
 
   public:
@@ -251,7 +259,8 @@ class WindowsSound final : public NativeAudio {
 
     ~WindowsSound() override
     {
-        SetEvent(stop_.value);
+        if (stop_.value)
+            SetEvent(stop_.value);
         if (thread_.joinable())
             thread_.join();
     }

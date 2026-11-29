@@ -1,8 +1,10 @@
 #include "trusted_channel.h"
+#include <QScopeGuard>
 #include <QTimer>
 #include <QtEndian>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/mem.h>
 
 namespace wwmm
 {
@@ -19,6 +21,11 @@ TrustedChannel::TrustedChannel(QTcpSocket *socket, DeviceStore &store, QByteArra
         if (!ready_)
             stop(tr("设备身份验证超时。"), true);
     });
+}
+
+TrustedChannel::~TrustedChannel()
+{
+    OPENSSL_cleanse(clear_.data(), size_t(clear_.size()));
 }
 
 ssl_verify_result_t TrustedChannel::verify(SSL *ssl, uint8_t *alert)
@@ -89,12 +96,11 @@ void TrustedChannel::pump()
     if (!tls_ || ended_)
         return;
     auto wire = socket_->readAll();
-    if (!ready_)
-        handshakeBytes_ += int(wire.size());
-    if (handshakeBytes_ > 65536 || (!wire.isEmpty() && BIO_write(SSL_get_rbio(tls_.get()), wire.data(),
-                                                                 int(wire.size())) != wire.size()))
+    if ((!ready_ && wire.size() > 65536 - handshakeBytes_) ||
+        (!wire.isEmpty() && BIO_write(SSL_get_rbio(tls_.get()), wire.data(), int(wire.size())) != wire.size()))
         return stop(tr("桌面协议数据无效。"));
     if (!ready_) {
+        handshakeBytes_ += int(wire.size());
         ERR_clear_error();
         int ret = SSL_do_handshake(tls_.get());
         auto err = SSL_get_error(tls_.get(), ret);
@@ -111,6 +117,7 @@ void TrustedChannel::pump()
         emit authenticated();
     }
     char buf[4096];
+    const auto wipe = qScopeGuard([&] { OPENSSL_cleanse(buf, sizeof(buf)); });
     const int prefix = mode_ == Mode::Control ? 1 : 2;
     while (!ended_) {
         ERR_clear_error();
@@ -128,6 +135,7 @@ void TrustedChannel::pump()
             if (clear_.size() < prefix + len)
                 break;
             const auto frame = clear_.mid(prefix, len);
+            OPENSSL_cleanse(clear_.data(), size_t(prefix + len));
             clear_.remove(0, prefix + len);
             emit message(frame);
         }
@@ -168,8 +176,10 @@ QByteArray TrustedChannel::mediaKeys(bool audio) const
     QByteArray keys(audio ? 30 : 60, '\0');
     if (!ready_ || ended_ ||
         !SSL_export_keying_material(tls_.get(), reinterpret_cast<uint8_t *>(keys.data()), keys.size(),
-                                    label.data(), size_t(label.size()), nullptr, 0, 0))
+                                    label.data(), size_t(label.size()), nullptr, 0, 0)) {
+        OPENSSL_cleanse(keys.data(), size_t(keys.size()));
         return {};
+    }
     return keys;
 }
 

@@ -11,10 +11,12 @@ class Pairing final : public QObject
     Q_OBJECT
 public:
     Pairing(LanProbe &probe, DeviceStore &store, QString name, int lifetimeMs = 120000);
+    ~Pairing() override;
     void offer(bool allowDirectAccess = false);
     void setOfferDirectAccess(bool allow) { offerDirectAccess_ = allow; }
     void cancelOffer();
     void pair(const NearbyDevice &target, const QString &code);
+    void pairEndpoint(const Endpoint &endpoint, const QString &code);
     void cancelPair();
     bool preparing() const
     {
@@ -22,7 +24,7 @@ public:
     }
     bool busy() const
     {
-        return derivingClient_ || outbound_;
+        return lookup_ || derivingClient_ || outbound_;
     }
     QString code() const
     {
@@ -37,16 +39,19 @@ signals:
     void stateChanged();
     void notice(const QString &message);
     void pairedWithHost(const wwmm::NearbyDevice &host);
+    void pairedWithEndpoint(const QByteArray &key, const wwmm::Endpoint &endpoint);
 
 private:
     void incoming(QTcpSocket *socket, const LanAddress &link);
     void clearOffer();
-    bool eligible(const NearbyDevice &target) const;
+    bool reachable(const NearbyDevice &target) const;
+    void startPair(const NearbyDevice &target, const QString &code, const QByteArray &serverIdentity);
     LanProbe &probe_;
     DeviceStore &store_;
     QString name_, code_;
     const int lifetimeMs_;
     PairContext server_;
+    QTcpSocket *lookup_ = nullptr;
     PairSession *inbound_ = nullptr;
     PairSession *outbound_ = nullptr;
     std::optional<LanAddress> inboundLink_, outboundLink_;

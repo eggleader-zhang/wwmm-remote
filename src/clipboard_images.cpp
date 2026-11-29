@@ -39,6 +39,7 @@ ClipboardImages::ClipboardImages(SessionData &data, Install install, QObject *pa
     });
     connect(&data, &SessionData::changed, this, [this] {
         if (!data_.clipboardEnabled()) {
+            ++generation_;
             nextEncode_.reset();
             nextDecode_.reset();
         }
@@ -71,9 +72,10 @@ void ClipboardImages::encode()
     nextEncode_.reset();
     encoding_ = true;
     auto *watch = new QFutureWatcher<QByteArray>(this);
-    connect(watch, &QFutureWatcher<QByteArray>::finished, this, [this, watch, rev = job.revision] {
+    connect(watch, &QFutureWatcher<QByteArray>::finished, this, [this, watch, rev = job.revision, generation = generation_] {
         encoding_ = false;
-        data_.encodedImage(rev, watch->result());
+        if (generation == generation_)
+            data_.encodedImage(rev, watch->result());
         watch->deleteLater();
         encode();
     });
@@ -103,9 +105,9 @@ void ClipboardImages::decode()
     nextDecode_.reset();
     decoding_ = true;
     auto *watch = new QFutureWatcher<QImage>(this);
-    connect(watch, &QFutureWatcher<QImage>::finished, this, [this, watch, rev = job.revision] {
+    connect(watch, &QFutureWatcher<QImage>::finished, this, [this, watch, rev = job.revision, generation = generation_] {
         decoding_ = false;
-        if (data_.expectsImage(rev)) {
+        if (generation == generation_ && data_.expectsImage(rev)) {
             auto image = watch->result();
             const bool installed = !image.isNull() && install_(rev, image);
             data_.finishImage(rev, installed);

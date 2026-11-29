@@ -1,6 +1,9 @@
 #include "discovery.h"
 #include "device_store.h"
+#include "native_desktop.h"
 #include <QCryptographicHash>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include <tuple>
 
 namespace wwmm
@@ -24,6 +27,18 @@ Discovery::Discovery(LanProbe &probe, QByteArray key, QString name, Factory fact
     : probe_(probe), key_(std::move(key)), name_(std::move(name)), factory_(std::move(factory))
 {
     connect(&probe_, &LanProbe::networkRefreshed, this, &Discovery::refreshOn);
+    auto *probeCodecs = new QFutureWatcher<VideoCodecCapabilities>(this);
+    connect(probeCodecs, &QFutureWatcherBase::finished, this, [this, probeCodecs] {
+        const auto caps = probeCodecs->result();
+        probeCodecs->deleteLater();
+        capabilitiesReady_ = true;
+        hevc_ = caps.hevcEncode;
+        hevc444_ = hevc_ && caps.hevc444Encode;
+        // 只补发本机记录，让正在浏览的服务和已解析的对端继续有效。
+        if (backend_ && !listening_.isEmpty())
+            backend_->start({}, advertisements());
+    });
+    probeCodecs->setFuture(QtConcurrent::run(localVideoCapabilities));
     refresh();
 }
 
@@ -74,8 +89,14 @@ void Discovery::refreshOn(const QList<LanAddress> &links)
     for (const auto &link : links)
         if (!indices.contains(link.interfaceIndex))
             indices.append(link.interfaceIndex);
+    backend_->start(indices, advertisements());
+    emit changed();
+}
+
+QList<Advertisement> Discovery::advertisements() const
+{
     QList<Advertisement> ads;
-    for (const auto &local : listening) {
+    for (const auto &local : listening_) {
         const auto endpoint = formatEndpoint({local.link.address, local.port});
         const auto id =
             QCryptographicHash::hash(key_ + endpoint.toUtf8(), QCryptographicHash::Sha256).toHex().left(32);
@@ -91,14 +112,16 @@ void Discovery::refreshOn(const QList<LanAddress> &links)
                      {"cursor", "1"},
                      {"rtt", "1"},
                      {"fps", "1"},
+                     {"hevc", hevc_ ? "1" : "0"},
                      {"pk", QString::fromLatin1(key_.toHex())},
                      {"addr", local.link.address.toString()},
                      {"name", QString::fromLatin1(name_.toUtf8().toBase64(QByteArray::Base64UrlEncoding |
                                                                           QByteArray::OmitTrailingEquals))},
-                     {"os", osName(localOS())}}});
+                     {"os", osName(localOS())}}, !capabilitiesReady_});
+        if (hevc444_)
+            ads.last().fields.insert("yuv444", "1");
     }
-    backend_->start(indices, ads);
-    emit changed();
+    return ads;
 }
 
 void Discovery::resolved(unsigned index, const QString &instance, quint16 port, const ServiceFields &fields)
@@ -144,7 +167,10 @@ void Discovery::resolved(unsigned index, const QString &instance, quint16 port, 
                       fields.value("mackeys") == "1",
                       fields.value("cursor") == "1",
                       fields.value("rtt") == "1",
-                      fields.value("fps") == "1"};
+                      fields.value("fps") == "1",
+                      fields.value("hevc") == "1",
+                      fields.value("hevc") == "1" && fields.value("yuv444") == "1",
+                      fields.value("hevc") == "0" || fields.value("hevc") == "1"};
     const auto previous = seen_.constFind(source);
     if (previous == seen_.cend() ? seen_.size() >= 256 : *previous == peer)
         return;
@@ -165,7 +191,7 @@ const QMap<QByteArray, NearbyDevice> &Discovery::devicesByKey() const
     auto &unique = byKey_.emplace();
     auto preference = [](const NearbyDevice &d) {
         return std::tuple{d.desktop, d.extendedDesktop, d.richMedia, d.adaptiveVideo, d.cursorVisibility, d.macKeyboard,
-                          d.rttProbe, d.frameRateControl,
+                          d.rttProbe, d.frameRateControl, d.codecNegotiation, d.hevc, d.hevc444,
                           d.endpoint.address.protocol() == QAbstractSocket::IPv4Protocol};
     };
     for (const auto &peer : seen_) {

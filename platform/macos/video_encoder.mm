@@ -1,12 +1,12 @@
 #import <Foundation/Foundation.h>
 #include "video_encoder.h"
+#include "video_decoder.h"
 #include "video_packets.h"
-#include <QtEndian>
 
 namespace wwmm
 {
-MacVideoEncoder::MacVideoEncoder(EncodedFrame output, MediaError failure)
-    : output_(std::move(output)), failure_(std::move(failure))
+MacVideoEncoder::MacVideoEncoder(EncodedFrame output, MediaError failure, VideoCodec codec, VideoChroma chroma)
+    : output_(std::move(output)), failure_(std::move(failure)), codec_(codec), chroma_(chroma)
 {
 }
 MacVideoEncoder::~MacVideoEncoder()
@@ -21,12 +21,25 @@ MacVideoEncoder::~MacVideoEncoder()
 bool MacVideoEncoder::open(QSize size, int bitrate, int fps)
 {
     pendingLimit_ = fps > videoFps ? 3 : 2;
-    NSDictionary *spec = @{
-        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
-        (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES
-    };
-    OSStatus status = VTCompressionSessionCreate(nullptr, size.width(), size.height(), kCMVideoCodecType_H264,
-                                                 (__bridge CFDictionaryRef)spec, nullptr, nullptr, encoded,
+    const bool hevc = codec_ == VideoCodec::HEVC;
+    const bool fullChroma = chroma_ == VideoChroma::YUV444;
+    if (!hevc && fullChroma) {
+        failure_(QStringLiteral("全色度编码需要 HEVC。"));
+        return false;
+    }
+    if (encoder_)
+        return false;
+    NSMutableDictionary *spec = [NSMutableDictionary dictionary];
+    spec[(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
+    if (!hevc)
+        spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    CFStringRef profile = hevc ? (fullChroma ? CFSTR("HEVC_Main444_AutoLevel") : kVTProfileLevel_HEVC_Main_AutoLevel)
+                               : kVTProfileLevel_H264_Main_AutoLevel;
+    NSDictionary *source = fullChroma
+        ? @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)} : nil;
+    OSStatus status = VTCompressionSessionCreate(nullptr, size.width(), size.height(),
+                                                 hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                                                 (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)source, nullptr, encoded,
                                                  this, &encoder_);
     if (!status) {
         NSDictionary *properties = @{
@@ -36,7 +49,7 @@ bool MacVideoEncoder::open(QSize size, int bitrate, int fps)
             (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @(bitrate),
             (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval : @(fps),
             (__bridge NSString *)
-            kVTCompressionPropertyKey_ProfileLevel : (__bridge NSString *)kVTProfileLevel_H264_Main_AutoLevel,
+            kVTCompressionPropertyKey_ProfileLevel : (__bridge NSString *)profile,
             (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries :
                 (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
             (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix :
@@ -44,13 +57,21 @@ bool MacVideoEncoder::open(QSize size, int bitrate, int fps)
         };
         status = VTSessionSetProperties(encoder_, (__bridge CFDictionaryRef)properties);
         if (!status) {
+            if (hevc)
+                VTSessionSetProperty(encoder_, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef) @0);
             VTSessionSetProperty(encoder_, kVTCompressionPropertyKey_ReferenceBufferCount,
                                  (__bridge CFNumberRef) @1);
             status = VTCompressionSessionPrepareToEncodeFrames(encoder_);
         }
     }
-    if (status)
-        failure_(QStringLiteral("无法启动 VideoToolbox H.264 硬件编码（%1）。").arg(status));
+    if (status) {
+        if (encoder_) {
+            VTCompressionSessionInvalidate(encoder_);
+            CFRelease(encoder_);
+            encoder_ = nullptr;
+        }
+        failure_(QStringLiteral("无法启动 VideoToolbox 硬件编码（%1）。").arg(status));
+    }
     return !status;
 }
 void MacVideoEncoder::setBitrate(int rate)
@@ -80,11 +101,14 @@ void MacVideoEncoder::encoded(void *context, void *, OSStatus status, VTEncodeIn
     auto *self = static_cast<MacVideoEncoder *>(context);
     --self->pending_;
     if (status) {
-        self->failure_(QStringLiteral("H.264 编码失败（%1）。").arg(status));
+        self->failure_(QStringLiteral("视频编码失败（%1）。").arg(status));
         return;
     }
-    if (!sample || flags & kVTEncodeInfo_FrameDropped)
+    if (flags & kVTEncodeInfo_FrameDropped)
         return;
+    auto malformed = [self] { self->failure_(QStringLiteral("硬件编码器返回了无效的视频样本。")); };
+    if (!sample)
+        return malformed();
     @autoreleasepool {
         auto format = CMSampleBufferGetFormatDescription(sample);
         auto attrs = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
@@ -93,50 +117,80 @@ void MacVideoEncoder::encoded(void *context, void *, OSStatus status, VTEncodeIn
         const uint8_t *param = nullptr;
         size_t bytes = 0, count = 0;
         int header = 0;
-        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, &param, &bytes, &count, &header) !=
-                noErr ||
-            header < 1 || header > 4 || count > 8)
+        const auto parameterSet = self->codec_ == VideoCodec::HEVC ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                                                                   : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+        if (!format || parameterSet(format, 0, &param, &bytes, &count, &header) ||
+            header < 1 || header > 4 || !count || count > 16) {
+            self->failure_(QStringLiteral("硬件编码器未提供可用的视频参数集。"));
             return;
+        }
         constexpr char prefix[] = {0, 0, 0, 1};
         QByteArray result;
         if (key)
             for (size_t i = 0; i < count; ++i) {
-                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &param, &bytes, nullptr,
-                                                                       nullptr) ||
-                    bytes > 65536)
-                    return;
+                if (parameterSet(format, i, &param, &bytes, nullptr, nullptr) || !param || !bytes || bytes > 65536)
+                    return malformed();
                 result.append(prefix, 4).append(reinterpret_cast<const char *>(param), qsizetype(bytes));
             }
         auto block = CMSampleBufferGetDataBuffer(sample);
         if (!block)
-            return;
+            return malformed();
         size_t n = CMBlockBufferGetDataLength(block);
         if (!n || n > maxAccessUnit)
-            return;
+            return malformed();
         char *data = nullptr;
         size_t contiguous = 0;
         QByteArray storage;
         if (CMBlockBufferGetDataPointer(block, 0, &contiguous, nullptr, &data) || contiguous < n) {
             storage.resize(qsizetype(n));
             if (CMBlockBufferCopyDataBytes(block, 0, n, storage.data()))
-                return;
+                return malformed();
             data = storage.data();
         }
-        result.reserve(result.size() + qsizetype(n));
-        for (size_t i = 0; i < n;) {
-            if (i + size_t(header) > n)
-                return;
-            quint32 size = 0;
-            for (int j = 0; j < header; ++j)
-                size = size * 256 + quint8(data[i++]);
-            if (!size || size > n - i)
-                return;
-            result.append(prefix, 4).append(data + i, size);
-            i += size;
-        }
+        if (!appendLengthPrefixedNals(result, QByteArrayView(data, qsizetype(n)), header))
+            return malformed();
         const auto pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), 1000000,
                                             kCMTimeRoundingMethod_Default);
         self->output_(std::move(result), rtpTime(pts.value), key);
     }
+}
+
+static bool probeHevcEncoder(VideoChroma chroma)
+{
+    const QSize size(640, 360);
+    const bool full = chroma == VideoChroma::YUV444;
+    const auto pixel = full ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    CVPixelBufferRef image = nullptr;
+    if (CVPixelBufferCreate(nullptr, size.width(), size.height(), pixel, (__bridge CFDictionaryRef)attrs, &image))
+        return false;
+    std::atomic_bool matches{false};
+    {
+        MacVideoEncoder probe([&](QByteArray data, quint32, bool) {
+            bool key = false;
+            matches = validAccessUnit(data, key, VideoCodec::HEVC, chroma) && key;
+        }, [](QString) {}, VideoCodec::HEVC, chroma);
+        if (probe.open(size, 2000000, 30))
+            probe.encode(image, 0, true);
+    }
+    CVPixelBufferRelease(image);
+    return matches.load();
+}
+
+VideoCodecCapabilities localVideoCapabilities()
+{
+    static const auto caps = [] {
+        @autoreleasepool {
+            VideoCodecCapabilities found;
+            found.hevcDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+            if (found.hevcDecode)
+                found.hevc444Decode = MacVideoDecoder::supportsHevc444();
+            // 后台只编码一个样本并检查 SPS，拒绝驱动悄悄降为 4:2:0 的配置。
+            found.hevcEncode = probeHevcEncoder(VideoChroma::YUV420);
+            found.hevc444Encode = found.hevcEncode && probeHevcEncoder(VideoChroma::YUV444);
+            return found;
+        }
+    }();
+    return caps;
 }
 } // namespace wwmm

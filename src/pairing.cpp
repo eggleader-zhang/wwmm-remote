@@ -3,6 +3,7 @@
 #include <QRandomGenerator>
 #include <QTimer>
 #include <QtConcurrentRun>
+#include <utility>
 
 namespace wwmm
 {
@@ -21,6 +22,18 @@ Pairing::Pairing(LanProbe &probe, DeviceStore &store, QString name, int lifetime
     };
     connect(&probe_, &LanProbe::endpointsChanged, this, checkNetwork);
     connect(&probe_, &LanProbe::receivingChanged, this, checkNetwork);
+    connect(&probe_, &LanProbe::networkRefreshed, this, checkNetwork);
+    connect(&probe_, &LanProbe::scopeChanged, this, [this] {
+        if (busy())
+            cancelPair();
+        if (server_ || derivingOffer_)
+            cancelOffer();
+    });
+}
+
+Pairing::~Pairing()
+{
+    probe_.setPairingIdentity({});
 }
 
 int Pairing::secondsLeft() const
@@ -51,6 +64,7 @@ void Pairing::offer(bool allowDirectAccess)
         if (epoch == offerEpoch_ && probe_.receiving() && probe_.endpoints() == offeredOn_) {
             if (ctx) {
                 server_ = ctx;
+                probe_.setPairingIdentity(store_.publicKey());
                 code_ = code;
                 attempts_ = 5;
                 deadline_ = QDeadlineTimer(lifetimeMs_, Qt::PreciseTimer);
@@ -74,6 +88,7 @@ void Pairing::clearOffer()
 {
     ++offerEpoch_;
     server_.reset();
+    probe_.setPairingIdentity({});
     offerDirectAccess_ = false;
     code_.clear();
     offeredOn_.clear();
@@ -87,25 +102,25 @@ void Pairing::cancelOffer()
     emit stateChanged();
 }
 
-bool Pairing::eligible(const NearbyDevice &target) const
+bool Pairing::reachable(const NearbyDevice &target) const
 {
-    return target.key.size() == 32 && target.key != store_.publicKey() && target.endpoint.port &&
-           probe_.links().contains(target.link) && isOnLink(target.endpoint.address, target.link);
+    return target.endpoint.port && probe_.links().contains(target.link) &&
+           isAllowedPeer(target.endpoint.address, target.link, probe_.scope());
 }
 
 void Pairing::incoming(QTcpSocket *socket, const LanAddress &link)
 {
     if (!server_ || inbound_ || attempts_ <= 0 || deadline_.hasExpired() || !probe_.receiving() ||
-        !probe_.links().contains(link) || !isOnLink(socket->peerAddress(), link)) {
+        !probe_.links().contains(link) || !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
         socket->abort();
         socket->deleteLater();
         return;
     }
     --attempts_;
     const auto epoch = offerEpoch_;
-    auto save = [this, epoch, link](const QByteArray &key, const QString &name, QString &error) {
+    auto save = [this, epoch, link, peer = socket->peerAddress()](const QByteArray &key, const QString &name, QString &error) {
         if (epoch != offerEpoch_ || deadline_.hasExpired() || !probe_.receiving() ||
-            probe_.endpoints() != offeredOn_ || !probe_.links().contains(link)) {
+            probe_.endpoints() != offeredOn_ || !probe_.links().contains(link) || !isAllowedPeer(peer, link, probe_.scope())) {
             error = tr("本次配对码已失效。");
             return false;
         }
@@ -134,10 +149,39 @@ void Pairing::pair(const NearbyDevice &target, const QString &code)
 {
     if (busy())
         return;
-    if (store_.publicKey().isEmpty() || !eligible(target)) {
-        emit notice(tr("设备已离开本机直连网段。"));
+    if (store_.publicKey().isEmpty() || target.key.size() != 32 || target.key == store_.publicKey() || !reachable(target)) {
+        emit notice(tr("设备身份或网络地址已失效。"));
         return;
     }
+    startPair(target, code, target.key);
+}
+
+void Pairing::pairEndpoint(const Endpoint &endpoint, const QString &code)
+{
+    if (busy())
+        return;
+    const auto link = selectLink(endpoint.address, probe_.links(), probe_.scope());
+    if (store_.publicKey().isEmpty() || !validPairCode(code) || !endpoint.port || !link) {
+        emit notice(tr("请检查设备地址、当前网络范围和 8 位配对码。"));
+        return;
+    }
+    auto *socket = lookup_ = new QTcpSocket(this);
+    probe_.queryEndpoint(socket, endpoint, *link, [this, socket, endpoint, link = *link, code](auto info) {
+        if (lookup_ != socket)
+            return;
+        lookup_ = nullptr;
+        if (!info || info->pairingIdentity.size() != 32) {
+            emit notice(tr("未取得配对身份，请确认对方已开启手动地址配对。"));
+            emit stateChanged();
+            return;
+        }
+        startPair({{}, {}, info->os, endpoint, link}, code, info->pairingIdentity);
+    });
+    emit stateChanged();
+}
+
+void Pairing::startPair(const NearbyDevice &target, const QString &code, const QByteArray &serverIdentity)
+{
     derivingClient_ = true;
     const auto epoch = ++clientEpoch_;
     auto *job = new QFutureWatcher<PairContext>(this);
@@ -145,47 +189,61 @@ void Pairing::pair(const NearbyDevice &target, const QString &code)
         const auto ctx = job->result();
         job->deleteLater();
         derivingClient_ = false;
-        if (epoch != clientEpoch_ || !ctx || !eligible(target)) {
+        if (epoch != clientEpoch_ || !ctx || !reachable(target)) {
             if (epoch == clientEpoch_)
                 emit notice(tr("请检查 8 位配对码和当前网络。"));
             emit stateChanged();
             return;
         }
         auto *socket = new QTcpSocket(this);
-        if (!bindLanClient(*socket, target.link)) {
+        if (!bindLanClient(*socket, target.link, probe_.scope())) {
             socket->deleteLater();
             emit notice(tr("无法使用选定的局域网接口。"));
             emit stateChanged();
             return;
         }
         auto save = [this, target](const QByteArray &key, const QString &name, QString &error) {
-            if (key != target.key || !eligible(target)) {
+            if ((!target.key.isEmpty() && key != target.key) || !reachable(target)) {
                 error = tr("设备或网络已改变。");
                 return false;
             }
-            return store_.remember(key, name, error);
+            if (!store_.remember(key, name, error))
+                return false;
+            if (target.key.isEmpty())
+                store_.saveEndpoint(key, target.endpoint);
+            return true;
         };
         auto *session = new PairSession(socket, ctx, store_, name_, target.key, save, this);
         outbound_ = session;
         outboundLink_ = target.link;
-        connect(session, &PairSession::finished, this, [this, target](bool ok, const QString &message) {
+        connect(session, &PairSession::finished, this, [this, session, target](bool ok, const QString &message) {
             outbound_ = nullptr;
             outboundLink_.reset();
             emit stateChanged();
             emit notice(message);
-            if (ok)
-                emit pairedWithHost(target);
+            if (ok) {
+                if (target.key.isEmpty())
+                    emit pairedWithEndpoint(session->peerKey(), target.endpoint);
+                else
+                    emit pairedWithHost(target);
+            }
         });
         connect(socket, &QTcpSocket::connected, session, &PairSession::start);
         socket->connectToHost(socketAddress(target.endpoint.address, target.link), target.endpoint.port);
         emit stateChanged();
     });
-    job->setFuture(QtConcurrent::run([code, key = target.key] { return pairingContext(code, key, false); }));
+    job->setFuture(QtConcurrent::run([code, serverIdentity] { return pairingContext(code, serverIdentity, false); }));
     emit stateChanged();
 }
 void Pairing::cancelPair()
 {
     ++clientEpoch_;
+    if (lookup_) {
+        auto *socket = std::exchange(lookup_, nullptr);
+        socket->abort();
+        socket->deleteLater();
+        emit notice(tr("已取消配对。"));
+    }
     if (outbound_)
         outbound_->stop(tr("已取消配对。"));
     else if (derivingClient_)

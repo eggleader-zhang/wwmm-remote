@@ -133,8 +133,10 @@ class MacInput final : public InputSink {
 
     bool pointer(ScreenPoint p, MouseButton button, InputKind kind) override
     {
-        int index = int(button) - 1;
         const bool down = kind == InputKind::ButtonDown, move = kind == InputKind::Move;
+        int index = move ? 0 : int(button) - 1;
+        if (index < 0 || index >= int(clicks_.size()))
+            return false;
         if (move && buttons_)
             for (index = 0; !(buttons_ & (1u << index)); ++index) {
             }

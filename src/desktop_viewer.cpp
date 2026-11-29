@@ -937,13 +937,16 @@ class StatsOverlay final : public QWidget {
         }
         if (!stats.frameSize.isEmpty())
             frameRate += tr(" · %1 × %2").arg(stats.frameSize.width()).arg(stats.frameSize.height());
-        QString encoder = tr("H.264 硬件编码");
+        const auto codec = stats.codec == VideoCodec::HEVC ? QStringLiteral("HEVC") : QStringLiteral("H.264");
+        const auto format = stats.codec == VideoCodec::HEVC
+            ? codec + (stats.chroma == VideoChroma::YUV444 ? QStringLiteral(" 4:4:4") : QStringLiteral(" 4:2:0")) : codec;
+        QString encoder = tr("%1 硬件编码").arg(format);
         if (stats.peerOS == DesktopOS::macOS)
-            encoder = tr("H.264 硬编 (VideoToolbox)");
+            encoder = tr("%1 硬编 (VideoToolbox)").arg(format);
         else if (stats.peerOS == DesktopOS::windows)
-            encoder = tr("H.264 硬编 (Media Foundation)");
-        const auto decoder = localOS() == DesktopOS::macOS ? tr("H.264 硬解 (VideoToolbox · Metal)")
-                                                          : tr("H.264 硬解 (Media Foundation · D3D11)");
+            encoder = tr("%1 硬编 (Media Foundation)").arg(format);
+        const auto decoder = localOS() == DesktopOS::macOS ? tr("%1 硬解 (VideoToolbox · Metal)").arg(codec)
+                                                          : tr("%1 硬解 (Media Foundation · D3D11)").arg(codec);
         auto video = tr("%1 · %2").arg(formatBitrate(stats.videoBitsPerSecond), qualityText(stats.quality));
         if (stats.adaptiveReduced)
             video += tr(" · 自适应降档");

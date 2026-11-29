@@ -1,3 +1,11 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "lan_address.h"
 
 #include <QNetworkInterface>
@@ -6,10 +14,7 @@
 #include <algorithm>
 #include <limits>
 
-#ifdef Q_OS_WIN
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
+#ifndef Q_OS_WIN
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
@@ -43,6 +48,52 @@ bool isUnicast(const QHostAddress &address)
     return !mapped;
 }
 
+enum class PrivateRange { None, Rfc1918_10, Rfc1918_172, Rfc1918_192, Cgnat, Ula, LinkLocal };
+
+PrivateRange privateRange(const QHostAddress &address)
+{
+    if (isV4(address)) {
+        const quint32 ip = address.toIPv4Address();
+        const auto first = ip >> 24, second = (ip >> 16) & 255u;
+        if (first == 10)
+            return PrivateRange::Rfc1918_10;
+        if (first == 172 && second >= 16 && second <= 31)
+            return PrivateRange::Rfc1918_172;
+        if (first == 192 && second == 168)
+            return PrivateRange::Rfc1918_192;
+        if (first == 100 && second >= 64 && second <= 127)
+            return PrivateRange::Cgnat;
+        if (first == 169 && second == 254)
+            return PrivateRange::LinkLocal;
+    } else if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+        const auto ip = address.toIPv6Address();
+        if ((ip[0] & 0xfe) == 0xfc)
+            return PrivateRange::Ula;
+        if (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80)
+            return PrivateRange::LinkLocal;
+    }
+    return PrivateRange::None;
+}
+
+bool matchesInterface(const QString &zone, const LanAddress &link)
+{
+    return zone.isEmpty() || zone == link.interfaceName || zone == QString::number(link.interfaceIndex);
+}
+
+int routePreference(const QHostAddress &peer, PrivateRange target, const LanAddress &link)
+{
+    const auto local = privateRange(link.address);
+    if (target == PrivateRange::Cgnat)
+        return (local == target ? 2 : 0) + int(link.pointToPoint);
+    if (target == PrivateRange::Ula) {
+        // ULA 的 /48 标识站点，也能区分组网隧道与本地 ULA。
+        return (peer.isInSubnet(link.address, 48) ? 2 : 0) + int(link.pointToPoint);
+    }
+    if (local == PrivateRange::Cgnat)
+        return 0;
+    return 1 + (link.pointToPoint ? 0 : 2) + int(local == target);
+}
+
 std::optional<quint16> parsePort(QStringView text)
 {
     if (text.isEmpty() || text.size() > 5)
@@ -59,22 +110,46 @@ std::optional<quint16> parsePort(QStringView text)
 
 } // namespace
 
-QList<LanAddress> systemLanAddresses()
+bool isPrivateAddress(const QHostAddress &address)
+{
+    return privateRange(address) != PrivateRange::None;
+}
+
+bool isAllowedBindAddress(const QHostAddress &address, NetworkScope scope)
+{
+    if (scope == NetworkScope::PrivateRouted && !address.isLoopback())
+        return isPrivateAddress(address);
+    return isUnicast(address);
+}
+
+QList<LanAddress> systemLanAddresses(NetworkScope scope)
 {
     QList<LanAddress> result;
     for (const auto &iface : QNetworkInterface::allInterfaces()) {
         const auto flags = iface.flags();
-        if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning)
-            || flags.testFlag(QNetworkInterface::IsLoopBack) || flags.testFlag(QNetworkInterface::IsPointToPoint))
+        const auto type = iface.type();
+        const int index = iface.index();
+        if (index <= 0 || !flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning)
+            || flags.testFlag(QNetworkInterface::IsLoopBack) || type == QNetworkInterface::Loopback)
             continue;
-        if (iface.type() != QNetworkInterface::Ethernet && iface.type() != QNetworkInterface::Wifi)
+        const bool physical = type == QNetworkInterface::Ethernet || type == QNetworkInterface::Wifi;
+        if (scope == NetworkScope::DirectLinkOnly && (!physical || flags.testFlag(QNetworkInterface::IsPointToPoint)))
+            continue;
+        const auto name = iface.name();
+        const auto label = iface.humanReadableName();
+        const bool tunnel = flags.testFlag(QNetworkInterface::IsPointToPoint)
+                            || type == QNetworkInterface::Ppp || type == QNetworkInterface::Slip
+                            || name.startsWith("utun") || name.startsWith("tun") || name.startsWith("wg")
+                            || label.contains("WireGuard", Qt::CaseInsensitive)
+                            || label.contains("Tailscale", Qt::CaseInsensitive);
+        if (!physical && !tunnel && type != QNetworkInterface::Virtual && type != QNetworkInterface::Unknown)
             continue;
         for (const auto &entry : iface.addressEntries()) {
             const auto address = unscoped(entry.ip());
-            if (iface.index() <= 0 || !isUnicast(address) || address.isLoopback()
+            if (!isAllowedBindAddress(address, scope) || address.isLoopback()
                 || entry.prefixLength() <= 0 || entry.prefixLength() > (isV4(address) ? 32 : 128))
                 continue;
-            LanAddress link{address, entry.prefixLength(), static_cast<unsigned int>(iface.index()), iface.name()};
+            LanAddress link{address, entry.prefixLength(), static_cast<unsigned int>(index), name, tunnel};
             if (!result.contains(link))
                 result.append(link);
         }
@@ -134,8 +209,7 @@ bool isOnLink(const QHostAddress &peer, const LanAddress &link)
     if (!isUnicast(peer) || link.prefixLength <= 0 || link.prefixLength > bits
         || peer.protocol() != link.address.protocol() || peer.isLoopback() != link.address.isLoopback())
         return false;
-    const auto scope = peer.scopeId();
-    if (!scope.isEmpty() && scope != link.interfaceName && scope != QString::number(link.interfaceIndex))
+    if (!matchesInterface(peer.scopeId(), link))
         return false;
     if (!unscoped(peer).isInSubnet(unscoped(link.address), link.prefixLength))
         return false;
@@ -148,7 +222,22 @@ bool isOnLink(const QHostAddress &peer, const LanAddress &link)
     return true;
 }
 
-std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAddress> &links)
+bool isAllowedPeer(const QHostAddress &peer, const LanAddress &link, NetworkScope scope)
+{
+    if (isOnLink(peer, link))
+        return true;
+    if (scope != NetworkScope::PrivateRouted || peer.protocol() != link.address.protocol()
+        || link.prefixLength <= 0 || link.prefixLength > (isV4(peer) ? 32 : 128)
+        || !matchesInterface(peer.scopeId(), link) || !matchesInterface(link.address.scopeId(), link))
+        return false;
+    const auto target = privateRange(peer), local = privateRange(link.address);
+    // 同一子网内被拒的网络地址和广播地址不能借跨网段规则放行。
+    return target != PrivateRange::None && target != PrivateRange::LinkLocal
+           && local != PrivateRange::None && local != PrivateRange::LinkLocal
+           && !unscoped(peer).isInSubnet(unscoped(link.address), link.prefixLength);
+}
+
+std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAddress> &links, NetworkScope scope)
 {
     std::optional<LanAddress> best;
     bool ambiguous = false;
@@ -162,9 +251,32 @@ std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAd
             ambiguous = true;
         }
     }
-    if (ambiguous)
+    if (best)
+        return ambiguous ? std::nullopt : best;
+    const auto target = privateRange(peer);
+    if (scope != NetworkScope::PrivateRouted || target == PrivateRange::None || target == PrivateRange::LinkLocal)
         return {};
-    return best;
+    int bestRank = -1;
+    for (const auto &link : links) {
+        if (!isAllowedPeer(peer, link, scope)) {
+            if (isV4(peer) && isV4(link.address) && link.prefixLength > 0
+                && peer.isInSubnet(link.address, link.prefixLength))
+                return {};
+            continue;
+        }
+        const int rank = routePreference(peer, target, link);
+        if (rank > bestRank) {
+            bestRank = rank;
+            best = link;
+            ambiguous = false;
+        } else if (rank == bestRank) {
+            if (link.interfaceIndex != best->interfaceIndex)
+                ambiguous = true;
+            else if (link.address.toString() < best->address.toString())
+                best = link;
+        }
+    }
+    return ambiguous ? std::nullopt : best;
 }
 
 QHostAddress socketAddress(QHostAddress address, const LanAddress &link)
@@ -174,8 +286,10 @@ QHostAddress socketAddress(QHostAddress address, const LanAddress &link)
     return address;
 }
 
-bool pinToLink(qintptr descriptor, const LanAddress &link)
+bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope)
 {
+    if (!isAllowedBindAddress(link.address, scope))
+        return false;
     const bool v4 = isV4(link.address);
 #ifdef Q_OS_WIN
     const auto fd = static_cast<SOCKET>(descriptor);
@@ -183,9 +297,9 @@ bool pinToLink(qintptr descriptor, const LanAddress &link)
     const auto fd = static_cast<int>(descriptor);
 #endif
     const int level = v4 ? IPPROTO_IP : IPPROTO_IPV6;
-    const int oneHop = 1;
+    const int hops = scope == NetworkScope::PrivateRouted ? 32 : 1;
     if (::setsockopt(fd, level, v4 ? IP_TTL : IPV6_UNICAST_HOPS,
-                     reinterpret_cast<const char *>(&oneHop), sizeof(oneHop)) != 0)
+                     reinterpret_cast<const char *>(&hops), sizeof(hops)) != 0)
         return false;
 #ifdef Q_OS_MACOS
     const unsigned int index = link.interfaceIndex;
@@ -197,12 +311,35 @@ bool pinToLink(qintptr descriptor, const LanAddress &link)
 #else
 #error A unicast interface binding is required on this platform
 #endif
-    return ::setsockopt(fd, level, option, reinterpret_cast<const char *>(&index), sizeof(index)) == 0;
+    if (::setsockopt(fd, level, option, reinterpret_cast<const char *>(&index), sizeof(index)) == 0)
+        return true;
+    if (scope != NetworkScope::PrivateRouted)
+        return false;
+    if (link.pointToPoint)
+        return true;
+    // 部分虚拟适配器不支持接口选项。仅在套接字已绑定选定源地址时回退。
+    sockaddr_storage local{};
+#ifdef Q_OS_WIN
+    int size = sizeof(local);
+#else
+    socklen_t size = sizeof(local);
+#endif
+    auto *address = reinterpret_cast<sockaddr *>(&local);
+    if (::getsockname(fd, address, &size) != 0 || unscoped(QHostAddress(address)) != unscoped(link.address))
+        return false;
+    if (local.ss_family == AF_INET6 && link.address.isLinkLocal())
+        return reinterpret_cast<const sockaddr_in6 *>(&local)->sin6_scope_id == link.interfaceIndex;
+    return true;
 }
 
-bool bindLanClient(QTcpSocket &socket, const LanAddress &link)
+bool bindLanClient(QTcpSocket &socket, const LanAddress &link, NetworkScope scope)
 {
     socket.setProxy(QNetworkProxy::NoProxy);
-    return socket.bind(socketAddress(link.address, link), 0) && pinToLink(socket.socketDescriptor(), link);
+    if (!isAllowedBindAddress(link.address, scope) || !socket.bind(socketAddress(link.address, link), 0))
+        return false;
+    if (pinToLink(socket.socketDescriptor(), link, scope))
+        return true;
+    socket.abort();
+    return false;
 }
 } // namespace wwmm

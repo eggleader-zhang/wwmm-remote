@@ -1,3 +1,11 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "main_window.h"
 
 #include <QApplication>
@@ -9,10 +17,16 @@
 #include <QNetworkInterface>
 #include <QNetworkProxy>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTest>
+#ifndef Q_OS_WIN
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace wwmm;
 
@@ -122,6 +136,107 @@ private slots:
         }
     }
 
+    void endpointNegotiationWire()
+    {
+        const auto request = endpointProbeRequest();
+        const auto nonce = request.last(probeNonceSize);
+        QCOMPARE(request.size(), probeMessageSize);
+        const EndpointInfo offer{DesktopOS::windows, 19, QByteArray(32, 'k')};
+        const auto plain = probeRequest(QByteArray(probeNonceSize, 'x'));
+        QCOMPARE(endpointProbeReply(plain, offer), probeReply(plain, offer.os));
+        const auto legacy = readEndpointInfo(probeReply(request, offer.os), nonce);
+        QVERIFY(legacy && legacy->desktopVersion == 0 && legacy->pairingIdentity.isEmpty());
+        QCOMPARE(legacy->os, offer.os);
+        const auto wire = endpointProbeReply(request, offer);
+        const auto modern = readEndpointInfo(wire, nonce);
+        QVERIFY(modern);
+        QCOMPARE(modern->os, offer.os);
+        QCOMPARE(modern->desktopVersion, offer.desktopVersion);
+        QCOMPARE(modern->pairingIdentity, offer.pairingIdentity);
+        const auto closed = readEndpointInfo(endpointProbeReply(request, {offer.os, 19, {}}), nonce);
+        QVERIFY(closed && closed->desktopVersion == 19 && closed->pairingIdentity.isEmpty());
+        auto wrongNonce = nonce;
+        wrongNonce.back() ^= 1;
+        QVERIFY(!readEndpointInfo(wire, wrongNonce));
+        QVERIFY(!readEndpointInfo(wire.chopped(1), nonce));
+        QVERIFY(!readEndpointInfo(wire + 'x', nonce));
+        auto bad = wire;
+        bad[7] = 2;
+        QVERIFY(!readEndpointInfo(bad.first(probeMessageSize + 2), nonce));
+    }
+
+    void privateRoutedPolicy()
+    {
+        const auto routed = NetworkScope::PrivateRouted;
+        for (const char *ip : {"10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254",
+                               "192.168.0.1", "192.168.255.254", "100.64.0.1", "100.127.255.254",
+                               "169.254.1.2", "fc00::1", "fdff::1", "fe80::1", "febf::1"})
+            QVERIFY2(isPrivateAddress(QHostAddress(ip)), ip);
+        for (const char *ip : {"8.8.8.8", "203.0.113.1", "172.15.255.255", "172.32.0.1", "100.63.255.255",
+                               "100.128.0.1", "192.169.0.1", "169.255.0.1", "224.0.0.1", "255.255.255.255",
+                               "127.0.0.1", "0.0.0.0", "::", "::1", "2001:db8::1", "fec0::1", "ff02::1",
+                               "::ffff:192.168.1.1", "::ffff:100.64.0.1", "::ffff:127.0.0.1"})
+            QVERIFY2(!isPrivateAddress(QHostAddress(ip)), ip);
+        QVERIFY(!isPrivateAddress({}));
+        const LanAddress lan{QHostAddress("192.168.1.20"), 24, 4, "en0"};
+        const LanAddress vpn{QHostAddress("100.100.2.8"), 32, 8, "utun2", true};
+        const LanAddress wireguard{QHostAddress("10.10.10.1"), 32, 9, "wg0", true};
+        const LanAddress autoIp{QHostAddress("169.254.20.4"), 24, 4, "en0"};
+        for (const char *ip : {"10.0.2.30", "100.64.1.2"}) {
+            const QHostAddress peer(ip);
+            QVERIFY(!isAllowedPeer(peer, lan));
+            QVERIFY(!selectLink(peer, {lan}));
+            QVERIFY(isAllowedPeer(peer, lan, routed));
+            QCOMPARE(selectLink(peer, {lan}, routed), std::optional(lan));
+            QVERIFY(!isAllowedPeer(peer, autoIp, routed));
+        }
+        for (const char *ip : {"8.8.8.8", "203.0.113.9", "169.254.30.4", "192.168.1.0", "192.168.1.255",
+                               "127.0.0.1", "::ffff:192.168.1.1", "fd00::2"}) {
+            QVERIFY2(!isAllowedPeer(QHostAddress(ip), lan, routed), ip);
+            QVERIFY2(!selectLink(QHostAddress(ip), {lan, vpn}, routed), ip);
+        }
+        QVERIFY(isAllowedPeer(QHostAddress("169.254.20.9"), autoIp, routed));
+        QVERIFY(!isAllowedPeer(QHostAddress("169.254.30.9"), autoIp, routed));
+        QCOMPARE(selectLink(QHostAddress("100.64.1.2"), {lan, wireguard, vpn}, routed), std::optional(vpn));
+        QCOMPARE(selectLink(QHostAddress("100.64.1.2"), {lan, wireguard}, routed), std::optional(wireguard));
+        QCOMPARE(selectLink(QHostAddress("10.0.2.30"), {wireguard, vpn, lan}, routed), std::optional(lan));
+        const LanAddress direct{QHostAddress("100.64.1.1"), 24, 3, "en1"};
+        QCOMPARE(selectLink(QHostAddress("100.64.1.2"), {vpn, direct}, routed), std::optional(direct));
+        auto other = lan;
+        other.interfaceIndex = 5;
+        QVERIFY(!selectLink(QHostAddress("192.168.1.42"), {lan, other, vpn}, routed));
+        QVERIFY(!selectLink(QHostAddress("10.0.2.30"), {lan, other}, routed));
+        QVERIFY(!selectLink(QHostAddress("10.0.2.30"), {other, lan}, routed));
+
+        const LanAddress ula{QHostAddress("fd11:22::1"), 64, 4, "en0"};
+        const LanAddress tail{QHostAddress("fd7a:115c:a1e0::5"), 128, 8, "utun2", true};
+        const LanAddress local6{QHostAddress("fe80::1"), 64, 4, "en0"};
+        const QHostAddress target6("fd7a:115c:a1e0:4::9");
+        QVERIFY(!isAllowedPeer(target6, ula));
+        QVERIFY(isAllowedPeer(target6, ula, routed));
+        QVERIFY(!isAllowedPeer(target6, local6, routed));
+        QVERIFY(!isAllowedPeer(QHostAddress("fe80::2"), ula, routed));
+        QVERIFY(!isAllowedPeer(QHostAddress("fe80:1::9"), local6, routed));
+        QVERIFY(isAllowedPeer(QHostAddress("fe80::2%en0"), local6, routed));
+        QCOMPARE(selectLink(target6, {ula, local6, tail}, routed), std::optional(tail));
+        QCOMPARE(selectLink(QHostAddress("fd11:22::2"), {tail, ula}, routed), std::optional(ula));
+        QVERIFY(!isAllowedPeer(QHostAddress("fd11:33::2%en1"), ula, routed));
+        auto scoped = ula;
+        scoped.address.setScopeId("en0");
+        QVERIFY(isAllowedPeer(QHostAddress("fd11:33::2%en0"), scoped, routed));
+        QVERIFY(!isAllowedPeer(QHostAddress("fd11:33::2%utun2"), scoped, routed));
+        for (const auto &link : systemLanAddresses(routed))
+            QVERIFY(isPrivateAddress(link.address));
+        LanProbe probe([lan, vpn] { return QList<LanAddress>{lan, vpn, {QHostAddress("203.0.113.1"), 24, 6, "en3"}}; });
+        QSignalSpy changes(&probe, &LanProbe::scopeChanged), refreshes(&probe, &LanProbe::networkRefreshed);
+        QCOMPARE(probe.scope(), NetworkScope::DirectLinkOnly);
+        probe.setScope(routed);
+        probe.setScope(routed);
+        QCOMPARE(probe.links(), QList<LanAddress>({lan, vpn}));
+        QCOMPARE(changes.size(), 1);
+        QCOMPARE(refreshes.size(), 1);
+    }
+
     void directions_data()
     {
         QTest::addColumn<DesktopOS>("from");
@@ -130,6 +245,46 @@ private slots:
         QTest::newRow("win-mac") << DesktopOS::windows << DesktopOS::macOS;
         QTest::newRow("mac-mac") << DesktopOS::macOS << DesktopOS::macOS;
         QTest::newRow("win-win") << DesktopOS::windows << DesktopOS::windows;
+    }
+
+    void unicastHopLimits_data()
+    {
+        QTest::addColumn<bool>("v4");
+        QTest::newRow("IPv4") << true;
+        QTest::newRow("IPv6") << false;
+    }
+
+    void unicastHopLimits()
+    {
+        QFETCH(bool, v4);
+        const auto link = testLink(v4 ? QHostAddress::LocalHost : QHostAddress::LocalHostIPv6);
+        if (!link.interfaceIndex)
+            QSKIP("本机未启用该协议族的回环接口");
+#ifdef Q_OS_WIN
+        WSADATA data{};
+        QCOMPARE(WSAStartup(MAKEWORD(2, 2), &data), 0);
+        const auto cleanup = qScopeGuard([] { WSACleanup(); });
+#endif
+        const auto fd = ::socket(v4 ? AF_INET : AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+#ifdef Q_OS_WIN
+        QVERIFY(fd != INVALID_SOCKET);
+        const auto closeSocket = qScopeGuard([fd] { closesocket(fd); });
+#else
+        QVERIFY(fd >= 0);
+        const auto closeSocket = qScopeGuard([fd] { ::close(fd); });
+#endif
+        for (auto scope : {NetworkScope::DirectLinkOnly, NetworkScope::PrivateRouted, NetworkScope::DirectLinkOnly}) {
+            QVERIFY(pinToLink(static_cast<qintptr>(fd), link, scope));
+            int hops = 0;
+#ifdef Q_OS_WIN
+            int size = sizeof(hops);
+#else
+            socklen_t size = sizeof(hops);
+#endif
+            QCOMPARE(::getsockopt(fd, v4 ? IPPROTO_IP : IPPROTO_IPV6, v4 ? IP_TTL : IPV6_UNICAST_HOPS,
+                                  reinterpret_cast<char *>(&hops), &size), 0);
+            QCOMPARE(hops, scope == NetworkScope::PrivateRouted ? 32 : 1);
+        }
     }
 
     void directions()

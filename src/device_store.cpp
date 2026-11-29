@@ -8,6 +8,7 @@
 #include <QSettings>
 #include <QSysInfo>
 #include <QtConcurrentRun>
+#include <algorithm>
 #include <memory>
 #include <openssl/curve25519.h>
 #include <openssl/mem.h>
@@ -20,6 +21,22 @@ namespace
 {
 auto bytes(const QByteArray &a) { return reinterpret_cast<const uint8_t *>(a.constData()); }
 auto writable(QByteArray &a) { return reinterpret_cast<uint8_t *>(a.data()); }
+
+bool validSigningKeyEncoding(QByteArray key)
+{
+    if (key.size() != ED25519_PUBLIC_KEY_LEN)
+        return false;
+    // 压缩点以小端存放 y，最高位是 x 的符号。按大端比较，排除非规范编码与全部小阶点。
+    key.back() = char(quint8(key.back()) & 0x7f);
+    std::reverse(key.begin(), key.end());
+    static const auto one = QByteArray(31, '\0') + char(1);
+    static const auto minusOne = QByteArray::fromHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffec");
+    // 除 y 为 0、1 或 p−1 外，八阶点只有以下两个 y 坐标，两种符号都须拒绝。
+    static const auto orderEightY = QByteArray::fromHex("05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826");
+    static const auto negOrderEightY = QByteArray::fromHex("7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7");
+    return key > one && key < minusOne && key != orderEightY && key != negOrderEightY;
+}
+
 struct OpenedStore {
     QByteArray publicKey, signingKey;
     QMap<QByteArray, QString> peers;
@@ -113,7 +130,7 @@ void DeviceStore::openAsync()
 
 bool DeviceStore::remember(const QByteArray &key, const QString &name, QString &error, bool allowDirectAccess)
 {
-    if (key.size() != 32 || key == publicKey_ || !validDeviceName(name)) {
+    if (!validSigningKeyEncoding(key) || key == publicKey_ || !validDeviceName(name)) {
         error = tr("设备身份无效。");
         return false;
     }
@@ -151,6 +168,29 @@ void DeviceStore::savePreferredDisplay(const QByteArray &peer, const QString &di
         settings.remove(key);
     else if (peers_.contains(peer))
         settings.setValue(key, display);
+}
+
+std::optional<Endpoint> DeviceStore::savedEndpoint(const QByteArray &peer) const
+{
+    if (!peers_.contains(peer))
+        return {};
+    QSettings settings(QDir(directory_).filePath("endpoints.ini"), QSettings::IniFormat);
+    return parseEndpoint(settings.value(QString::fromLatin1(publicKey_.toHex() + '/' + peer.toHex())).toString());
+}
+
+void DeviceStore::saveEndpoint(const QByteArray &peer, const std::optional<Endpoint> &endpoint) const
+{
+    if (publicKey_.size() != 32 || peer.size() != 32)
+        return;
+    QSettings settings(QDir(directory_).filePath("endpoints.ini"), QSettings::IniFormat);
+    const auto key = QString::fromLatin1(publicKey_.toHex() + '/' + peer.toHex());
+    if (!endpoint) {
+        settings.remove(key);
+    } else if (peers_.contains(peer)) {
+        const auto value = formatEndpoint(*endpoint);
+        if (parseEndpoint(value))
+            settings.setValue(key, value);
+    }
 }
 
 bool DeviceStore::update(Change change, const QByteArray &key, const QString &name, QString &error)
@@ -252,6 +292,8 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
     const bool notify = peers_ != verified || directAccess_ != direct;
     peers_ = std::move(verified);
     directAccess_ = std::move(direct);
+    if (change == Change::Forget)
+        saveEndpoint(key, {});
     ++revision_;
     lock.unlock();
     if (notify)
@@ -270,7 +312,7 @@ QByteArray DeviceStore::sign(const QByteArray &message) const
 
 bool DeviceStore::verify(const QByteArray &key, const QByteArray &message, const QByteArray &signature)
 {
-    return key.size() == 32 && signature.size() == 64 &&
+    return validSigningKeyEncoding(key) && signature.size() == ED25519_SIGNATURE_LEN &&
            ED25519_verify(bytes(message), message.size(), bytes(signature), bytes(key)) == 1;
 }
 } // namespace wwmm

@@ -62,6 +62,8 @@ public:
             op->watch(DNSServiceBrowse(&op->ref, 0, i, type, "local.", browse, this));
         }
         for (const auto &ad : ads) {
+            if (ad.awaitingCapabilities)
+                continue;
             TXTRecordRef txt;
             TXTRecordCreate(&txt, 0, nullptr);
             DNSServiceErrorType error = kDNSServiceErr_NoError;
@@ -129,7 +131,7 @@ private:
         }
         ServiceFields fields;
         for (auto key : {"v", "pk", "name", "addr", "os", "desk", "input", "office", "media", "adapt",
-                         "mackeys", "cursor", "rtt", "fps"}) {
+                         "mackeys", "cursor", "rtt", "fps", "hevc", "yuv444"}) {
             uint8_t size = 0;
             auto data = static_cast<const char *>(TXTRecordGetValuePtr(length, txt, key, &size));
             if (data)

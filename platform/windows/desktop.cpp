@@ -11,8 +11,8 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
-#include <codecapi.h>
 #include <strmif.h>
+#include <codecapi.h>
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
 #include <QtEndian>
@@ -40,19 +40,25 @@ void check(HRESULT hr, const char *where)
             QStringLiteral("%1（0x%2）").arg(QString::fromUtf8(where)).arg(quint32(hr), 8, 16, QChar('0'))};
 }
 struct Runtime {
+    bool initialized = false;
     Runtime()
     {
-        check(RoInitialize(RO_INIT_MULTITHREADED), "Windows 运行时初始化失败");
+        const auto init = RoInitialize(RO_INIT_MULTITHREADED);
+        if (init != RPC_E_CHANGED_MODE)
+            check(init, "Windows 运行时初始化失败");
+        initialized = SUCCEEDED(init);
         auto hr = MFStartup(MF_VERSION);
         if (FAILED(hr)) {
-            RoUninitialize();
+            if (initialized)
+                RoUninitialize();
             check(hr, "Media Foundation 启动失败");
         }
     }
     ~Runtime()
     {
         MFShutdown();
-        RoUninitialize();
+        if (initialized)
+            RoUninitialize();
     }
 };
 ComPtr<IMFMediaType> videoType(GUID subtype, QSize size, int fps = videoFps)
@@ -61,7 +67,7 @@ ComPtr<IMFMediaType> videoType(GUID subtype, QSize size, int fps = videoFps)
     check(MFCreateMediaType(&mt), "创建视频格式失败");
     check(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "设置视频格式失败");
     check(mt->SetGUID(MF_MT_SUBTYPE, subtype), "设置视频子类型失败");
-    check(MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, size.width(), size.height()), "设置视频尺寸失败");
+    check(MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, UINT32(size.width()), UINT32(size.height())), "设置视频尺寸失败");
     check(MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, UINT32(fps), 1), "设置视频帧率失败");
     MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
@@ -236,15 +242,21 @@ ComPtr<IMFSample> makeSample(IMFMediaBuffer *buf, LONGLONG time, int fps = video
     ComPtr<IMFSample> s;
     check(MFCreateSample(&s), "创建视频样本失败");
     check(s->AddBuffer(buf), "添加视频缓冲失败");
-    s->SetSampleTime(time);
-    s->SetSampleDuration(10000000 / fps);
+    check(s->SetSampleTime(time), "设置视频时间戳失败");
+    check(s->SetSampleDuration(10000000 / fps), "设置视频时长失败");
     return s;
 }
 struct Transform {
+    ComPtr<IMFActivate> activation;
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> events;
     DWORD inID = 0, outID = 0;
     unsigned inputs = 0, outputs = 0;
+    ~Transform()
+    {
+        if (activation)
+            activation->ShutdownObject();
+    }
     void setup(IMFTransform *transform, Gpu &gpu)
     {
         mft = transform;
@@ -317,7 +329,7 @@ struct Transform {
                                                   info.cbAlignment ? info.cbAlignment - 1 : 0, &buf),
                       "分配硬件输出失败");
                 check(MFCreateSample(&supplied), "创建硬件输出失败");
-                supplied->AddBuffer(buf.Get());
+                check(supplied->AddBuffer(buf.Get()), "添加硬件输出缓冲失败");
             }
             MFT_OUTPUT_DATA_BUFFER out{};
             out.dwStreamID = outID;
@@ -359,23 +371,18 @@ QByteArray sampleBytes(IMFSample *sample)
 constexpr char prefix[] = {0, 0, 0, 1};
 QByteArray annexB(QByteArray bytes, int lengthSize)
 {
-    if (bytes.startsWith(QByteArrayView(prefix, 4)) || bytes.startsWith(QByteArrayView(prefix + 1, 3)))
+    if (bytes.size() > maxAccessUnit)
+        return {};
+    const bool startCode = bytes.startsWith(QByteArrayView(prefix, 4)) || bytes.startsWith(QByteArrayView(prefix + 1, 3));
+    if (!lengthSize && startCode)
         return bytes;
+    // 长度为 256 至 511 的四字节长度前缀也以 00 00 01 起始，优先采用配置记录给出的长度。
     QByteArray out;
-    for (qsizetype i = 0; i < bytes.size();) {
-        if (i + lengthSize > bytes.size())
-            return {};
-        quint32 len = 0;
-        for (int j = 0; j < lengthSize; ++j)
-            len = len * 256 + quint8(bytes[i++]);
-        if (!len || len > bytes.size() - i)
-            return {};
-        out.append(prefix, 4).append(bytes.constData() + i, len);
-        i += len;
-    }
-    return out;
+    if (appendLengthPrefixedNals(out, bytes, lengthSize ? lengthSize : 4))
+        return out;
+    return startCode ? bytes : QByteArray{};
 }
-QByteArray parameterSets(IMFTransform *mft, DWORD id, int &lengthSize)
+QByteArray parameterSets(IMFTransform *mft, DWORD id, VideoCodec codec, int &lengthSize)
 {
     ComPtr<IMFMediaType> mt;
     if (FAILED(mft->GetOutputCurrentType(id, &mt)))
@@ -386,74 +393,78 @@ QByteArray parameterSets(IMFTransform *mft, DWORD id, int &lengthSize)
     QByteArray data(n, Qt::Uninitialized);
     if (FAILED(mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<BYTE *>(data.data()), n, nullptr)))
         return {};
-    if (quint8(data[0]) != 1)
-        return annexB(data, lengthSize);
-    if (n < 7)
-        return {};
-    lengthSize = (quint8(data[4]) & 3) + 1;
-    QByteArray out;
-    qsizetype pos = 6;
-    int count = quint8(data[5]) & 31;
-    for (int group = 0; group < 2; ++group) {
-        if (group) {
-            if (pos >= n)
-                return {};
-            count = quint8(data[pos++]);
-        }
-        for (int i = 0; i < count; ++i) {
-            if (pos + 2 > n)
-                return {};
-            auto len = qFromBigEndian<quint16>(data.constData() + pos);
-            pos += 2;
-            if (!len || pos + len > n)
-                return {};
-            out.append(prefix, 4).append(data.constData() + pos, len);
-            pos += len;
-        }
-    }
-    return out;
+    return videoParameterSets(data, codec, lengthSize);
 }
 
-std::unique_ptr<Transform> hardwareEncoder(Gpu &gpu, QSize size, int bitrate, int fps = videoFps)
-{
-    MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12},
-        output{MFMediaType_Video, MFVideoFormat_H264};
+struct HardwareTransforms {
     IMFActivate **items = nullptr;
     UINT count = 0;
-    check(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &input,
-                    &output, &items, &count),
-          "枚举 H.264 硬件编码器失败");
-    std::unique_ptr<Transform> result;
-    for (UINT i = 0; i < count; ++i) {
-        if (!result) {
+    HardwareTransforms(GUID category, const MFT_REGISTER_TYPE_INFO *input, const MFT_REGISTER_TYPE_INFO *output)
+    {
+        check(MFTEnumEx(category, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, input, output, &items, &count),
+              "枚举硬件编解码器失败");
+    }
+    HardwareTransforms(const HardwareTransforms &) = delete;
+    HardwareTransforms &operator=(const HardwareTransforms &) = delete;
+    ~HardwareTransforms()
+    {
+        for (UINT i = 0; i < count; ++i)
+            items[i]->Release();
+        CoTaskMemFree(items);
+    }
+    template<class Configure> std::unique_ptr<Transform> open(Gpu &gpu, Configure configure) const
+    {
+        for (UINT i = 0; i < count; ++i) {
             ComPtr<IMFTransform> candidate;
-            if (SUCCEEDED(items[i]->ActivateObject(IID_PPV_ARGS(&candidate)))) {
-                try {
-                    auto t = std::make_unique<Transform>();
-                    t->setup(candidate.Get(), gpu);
-                    auto compressed = videoType(MFVideoFormat_H264, size, fps);
-                    compressed->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
-                    compressed->SetUINT32(MF_MT_MPEG2_PROFILE, 77);
-                    auto raw = videoType(MFVideoFormat_NV12, size, fps);
-                    codecValue(candidate.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-                    codecValue(candidate.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps));
-                    check(candidate->SetOutputType(t->outID, compressed.Get(), 0), "H.264 输出格式不可用");
-                    check(candidate->SetInputType(t->inID, raw.Get(), 0), "硬件 NV12 输入不可用");
-                    t->start();
-                    result = std::move(t);
-                } catch (const Failure &) {
-                    items[i]->ShutdownObject();
-                }
+            if (FAILED(items[i]->ActivateObject(IID_PPV_ARGS(&candidate))))
+                continue;
+            try {
+                auto t = std::make_unique<Transform>();
+                t->activation = items[i];
+                t->setup(candidate.Get(), gpu);
+                configure(*t);
+                t->start();
+                return t;
+            } catch (const Failure &) {
+                // 同一机器上的不同显卡可能只支持部分输入格式。
             }
         }
-        items[i]->Release();
+        throw Failure{QStringLiteral("当前显卡没有接受所选格式的 D3D11 硬件编解码器。")};
     }
-    CoTaskMemFree(items);
-    if (!result)
-        throw Failure{QStringLiteral("当前显卡没有可用的 D3D11 H.264 硬件编码器。请检查显卡驱动。")};
-    return result;
+};
+
+GUID rawSubtype(VideoChroma chroma)
+{
+    return chroma == VideoChroma::YUV444 ? MFVideoFormat_AYUV : MFVideoFormat_NV12;
 }
-ComPtr<IMFVideoSampleAllocatorEx> encoderSurfaces(Gpu &gpu, Transform &encoder, QSize size, int fps = videoFps)
+
+UINT32 hevcProfile(VideoChroma chroma)
+{
+    // 旧版 SDK 未命名 Main_444_8，codecapi.h 为该配置保留的数值是 6。
+    return chroma == VideoChroma::YUV444 ? 6u : UINT32(eAVEncH265VProfile_Main_420_8);
+}
+
+std::unique_ptr<Transform> hardwareEncoder(Gpu &gpu, QSize size, int bitrate, int fps, VideoCodec codec, VideoChroma chroma)
+{
+    if (codec != VideoCodec::HEVC && chroma == VideoChroma::YUV444)
+        throw Failure{QStringLiteral("全色度编码需要 HEVC。")};
+    MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, rawSubtype(chroma)};
+    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, codec == VideoCodec::HEVC ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+    HardwareTransforms candidates(MFT_CATEGORY_VIDEO_ENCODER, &input, &output);
+    return candidates.open(gpu, [&](Transform &t) {
+        auto compressed = videoType(output.guidSubtype, size, fps);
+        check(compressed->SetUINT32(MF_MT_AVG_BITRATE, UINT32(bitrate)), "设置编码码率失败");
+        const auto profile = codec == VideoCodec::HEVC ? hevcProfile(chroma) : UINT32(eAVEncH264VProfile_Main);
+        check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, profile), "设置编码配置失败");
+        auto raw = videoType(input.guidSubtype, size, fps);
+        codecValue(t.mft.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        codecValue(t.mft.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps));
+        check(t.mft->SetOutputType(t.outID, compressed.Get(), 0), "硬件编码输出格式不可用");
+        check(t.mft->SetInputType(t.inID, raw.Get(), 0), "硬件编码输入格式不可用");
+    });
+}
+
+ComPtr<IMFVideoSampleAllocatorEx> encoderSurfaces(Gpu &gpu, Transform &encoder, QSize size, int fps, VideoChroma chroma)
 {
     ComPtr<IMFVideoSampleAllocatorEx> pool;
     check(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&pool)), "创建编码纹理池失败");
@@ -464,8 +475,8 @@ ComPtr<IMFVideoSampleAllocatorEx> encoderSurfaces(Gpu &gpu, Transform &encoder, 
         hints->GetUINT32(MF_SA_D3D11_BINDFLAGS, &flags);
     check(MFCreateAttributes(&attrs, 1), "创建编码纹理属性失败");
     check(attrs->SetUINT32(MF_SA_D3D11_BINDFLAGS, flags | D3D11_BIND_RENDER_TARGET), "设置编码纹理属性失败");
-    auto raw = videoType(MFVideoFormat_NV12, size, fps);
-    check(pool->InitializeSampleAllocatorEx(2, 8, attrs.Get(), raw.Get()), "分配 NV12 编码纹理失败");
+    auto raw = videoType(rawSubtype(chroma), size, fps);
+    check(pool->InitializeSampleAllocatorEx(2, 8, attrs.Get(), raw.Get()), "分配编码纹理失败");
     return pool;
 }
 class WinCapture final : public DesktopCapture
@@ -474,6 +485,8 @@ class WinCapture final : public DesktopCapture
     MediaError failure_;
     quint64 display_;
     VideoQuality quality_;
+    VideoCodec codec_;
+    VideoChroma chroma_;
     bool showCursor_;
     std::function<void()> cursorUnavailable_;
     int fps_;
@@ -517,27 +530,34 @@ class WinCapture final : public DesktopCapture
         auto rect = gpu.screen.DesktopCoordinates;
         auto size = desktopSize({int(rect.right - rect.left), int(rect.bottom - rect.top)}, quality_);
         DesktopPointer pointer(gpu.device.Get(), gpu.context.Get(), gpu.screen.Rotation);
-        const int bitrateLimit = qualityBitrate(quality_, actualFps);
-        auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps);
-        auto pool = encoderSurfaces(gpu, *encoder, size, actualFps);
-        int lengthSize = 4;
-        auto params = parameterSets(encoder->mft.Get(), encoder->outID, lengthSize);
+        const int bitrateLimit = qualityBitrate(quality_, actualFps, codec_, chroma_);
+        auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, codec_, chroma_);
+        auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, chroma_);
+        int lengthSize = 0;
+        QByteArray params;
+        bool firstSample = true;
         auto encoded = [&](IMFSample *sample) {
+            if (firstSample) {
+                params = parameterSets(encoder->mft.Get(), encoder->outID, codec_, lengthSize);
+                firstSample = false;
+            }
             auto data = annexB(sampleBytes(sample), lengthSize);
             if (data.isEmpty())
-                return;
-            bool idr = false, hasSps = false, hasPps = false;
-            for (auto nal : h264Units(data)) {
-                int type = quint8(nal[0]) & 31;
-                idr |= type == 5;
-                hasSps |= type == 7;
-                hasPps |= type == 8;
+                throw Failure{QStringLiteral("编码器返回了无效的压缩数据。")};
+            const bool hevc = codec_ == VideoCodec::HEVC;
+            bool idr = false, hasVps = !hevc, hasSps = false, hasPps = false;
+            for (auto nal : nalUnits(data)) {
+                int type = hevc ? (quint8(nal[0]) >> 1) & 63 : quint8(nal[0]) & 31;
+                idr |= hevc ? type >= 19 && type <= 21 : type == 5;
+                hasVps |= hevc && type == 32;
+                hasSps |= type == (hevc ? 33 : 7);
+                hasPps |= type == (hevc ? 34 : 8);
             }
-            if (idr && (!hasSps || !hasPps)) {
+            if (idr && (!hasVps || !hasSps || !hasPps)) {
                 if (params.isEmpty())
-                    params = parameterSets(encoder->mft.Get(), encoder->outID, lengthSize);
+                    params = parameterSets(encoder->mft.Get(), encoder->outID, codec_, lengthSize);
                 if (params.isEmpty())
-                    throw Failure{QStringLiteral("硬件编码器没有返回 H.264 参数集。")};
+                    throw Failure{QStringLiteral("硬件编码器没有返回参数集。")};
                 data.prepend(params);
             }
             LONGLONG time = 0;
@@ -594,20 +614,27 @@ class WinCapture final : public DesktopCapture
             check(hr, "获取可用编码纹理失败");
             ComPtr<IMFMediaBuffer> buf;
             ComPtr<IMFDXGIBuffer> dx;
-            ComPtr<ID3D11Texture2D> nv12;
+            ComPtr<ID3D11Texture2D> raw;
             UINT slice = 0;
             check(sample->GetBufferByIndex(0, &buf), "读取编码缓冲失败");
             check(buf.As(&dx), "编码纹理池未提供 GPU 表面");
-            check(dx->GetResource(IID_PPV_ARGS(&nv12)), "读取 NV12 编码纹理失败");
+            check(dx->GetResource(IID_PPV_ARGS(&raw)), "读取编码纹理失败");
+            if (chroma_ == VideoChroma::YUV444) {
+                D3D11_TEXTURE2D_DESC desc{};
+                raw->GetDesc(&desc);
+                if (desc.Format != DXGI_FORMAT_AYUV)
+                    throw Failure{QStringLiteral("编码纹理池未提供 AYUV 全色度表面。")};
+            }
             check(dx->GetSubresourceIndex(&slice), "读取编码纹理层失败");
             if (showCursor_)
                 check(pointer.draw(desktop.Get()), "绘制桌面指针失败");
             const auto rotation = showCursor_ ? gpu.screen.Rotation : DXGI_MODE_ROTATION_IDENTITY;
-            gpu.blit(desktop.Get(), 0, inputSize, nv12.Get(), size, true, rotation, slice, {}, actualFps);
+            gpu.blit(desktop.Get(), 0, inputSize, raw.Get(), size, true, rotation, slice, {}, actualFps);
             if (showCursor_)
                 pointer.restore(desktop.Get());
-            check(buf->SetCurrentLength(DWORD(size.width() * size.height() * 3 / 2)),
-                  "设置 NV12 视频长度失败");
+            const auto pixels = DWORD(size.width() * size.height());
+            check(buf->SetCurrentLength(chroma_ == VideoChroma::YUV444 ? pixels * 4 : pixels * 3 / 2),
+                  "设置编码视频长度失败");
             check(sample->SetSampleTime(now * 10), "设置视频时间失败");
             check(sample->SetSampleDuration(10000000 / actualFps), "设置视频时长失败");
             const bool key = refresh_.exchange(false);
@@ -623,9 +650,10 @@ class WinCapture final : public DesktopCapture
 
   public:
     WinCapture(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
-               std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback)
+               std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
+               VideoCodec codec, VideoChroma chroma)
         : output_(std::move(output)), failure_(std::move(failure)), display_(display), quality_(quality),
-          showCursor_(showCursor), cursorUnavailable_(std::move(cursorUnavailable)),
+          codec_(codec), chroma_(chroma), showCursor_(showCursor), cursorUnavailable_(std::move(cursorUnavailable)),
           fps_(validFrameRate(fps) ? fps : videoFps), frameRateFallback_(std::move(frameRateFallback)),
           thread_([this] {
               try {
@@ -651,6 +679,59 @@ class WinCapture final : public DesktopCapture
             thread_.join();
     }
 };
+void decoderOutput(Transform &decoder, VideoCodec codec, VideoChroma chroma)
+{
+    for (DWORD i = 0;; ++i) {
+        ComPtr<IMFMediaType> mt;
+        auto hr = decoder.mft->GetOutputAvailableType(decoder.outID, i, &mt);
+        if (hr == MF_E_NO_MORE_TYPES)
+            break;
+        check(hr, "枚举 GPU 解码输出失败");
+        GUID subtype{};
+        check(mt->GetGUID(MF_MT_SUBTYPE, &subtype), "读取 GPU 解码输出格式失败");
+        const bool usable = chroma == VideoChroma::YUV444 ? subtype == MFVideoFormat_AYUV :
+            subtype == MFVideoFormat_NV12 || (codec == VideoCodec::HEVC &&
+                (subtype == MFVideoFormat_P010 || subtype == MFVideoFormat_AYUV));
+        if (usable && SUCCEEDED(decoder.mft->SetOutputType(decoder.outID, mt.Get(), 0)))
+            return;
+    }
+    throw Failure{QStringLiteral("系统解码器没有所需色度的 GPU 输出。")};
+}
+
+std::unique_ptr<Transform> hardwareDecoder(Gpu &gpu, QSize size, int fps, VideoCodec codec, VideoChroma chroma,
+                                           const QByteArray &keyframe)
+{
+    const bool hevc = codec == VideoCodec::HEVC;
+    if (!hevc && chroma == VideoChroma::YUV444)
+        throw Failure{QStringLiteral("全色度解码需要 HEVC。")};
+    MFT_REGISTER_TYPE_INFO compressed{MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+    auto input = videoType(compressed.guidSubtype, size, fps);
+    if (hevc)
+        check(input->SetUINT32(MF_MT_MPEG2_PROFILE, hevcProfile(chroma)), "设置 HEVC 解码配置失败");
+    QByteArray config;
+    for (auto unit : nalUnits(keyframe)) {
+        const int type = hevc ? (quint8(unit[0]) >> 1) & 63 : quint8(unit[0]) & 31;
+        if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8)
+            config.append(prefix, 4).append(unit);
+    }
+    check(input->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<const BYTE *>(config.constData()),
+                         UINT32(config.size())), "设置视频解码参数集失败");
+    auto configure = [&](Transform &decoder) {
+        check(decoder.mft->SetInputType(decoder.inID, input.Get(), 0), "硬件解码输入格式不可用");
+        decoderOutput(decoder, codec, chroma);
+    };
+    if (hevc)
+        return HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &compressed, nullptr).open(gpu, configure);
+    auto decoder = std::make_unique<Transform>();
+    ComPtr<IMFTransform> system;
+    check(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&system)),
+          "系统 H.264 解码器不可用");
+    decoder->setup(system.Get(), gpu);
+    configure(*decoder);
+    decoder->start();
+    return decoder;
+}
+
 class WinPlayer final : public DesktopPlayer
 {
     struct Frame {
@@ -665,6 +746,9 @@ class WinPlayer final : public DesktopPlayer
     std::deque<Frame> queue_;
     bool stopped_ = false, needIdr_ = true;
     bool repaint_ = false;
+    VideoCodec codec_;
+    VideoChroma chroma_;
+    quint64 generation_ = 0;
     std::atomic_int fps_{videoFps};
     std::atomic_bool failed_{false};
     VideoViewport viewport_;
@@ -675,45 +759,35 @@ class WinPlayer final : public DesktopPlayer
         Gpu gpu(false);
         QSize display;
         ComPtr<IDXGISwapChain1> swap;
-        int decoderFps = fps_.load();
         for (;;) {
-            try {
-                decode(gpu, swap, display, decoderFps);
+            std::unique_lock lock(mutex_);
+            if (stopped_)
                 return;
+            const auto generation = generation_;
+            const auto codec = codec_;
+            const auto chroma = chroma_;
+            int decoderFps = fps_.load();
+            lock.unlock();
+            try {
+                decode(gpu, swap, display, decoderFps, codec, chroma, generation);
             } catch (const Failure &error) {
-                if (decoderFps <= videoFps)
-                    throw;
-                if (decoderFps == fps_)
+                lock.lock();
+                if (!stopped_ && decoderFps == fps_ && generation == generation_) {
+                    lock.unlock();
                     failure_(error.text);
-                // 等待共享端确认降帧。交换链在重试期间继续显示最后一帧。
-                std::unique_lock lock(mutex_);
-                available_.wait(lock, [&] { return stopped_ || fps_ != decoderFps; });
-                if (stopped_)
-                    return;
-                decoderFps = fps_.load();
+                    lock.lock();
+                }
+                // 销毁失败的 MFT 后等待新的协商参数，交换链继续显示最后一帧。
+                available_.wait(lock, [&] { return stopped_ || fps_ != decoderFps || generation != generation_; });
             }
         }
     }
-    void decode(Gpu &gpu, ComPtr<IDXGISwapChain1> &swap, QSize &display, int &decoderFps)
+    void decode(Gpu &gpu, ComPtr<IDXGISwapChain1> &swap, QSize &display, int &decoderFps,
+                VideoCodec codec, VideoChroma chroma, quint64 generation)
     {
-        ComPtr<IMFTransform> codec;
-        Transform decoder;
+        std::unique_ptr<Transform> decoder;
         QSize picture;
-        auto nv12 = [&] {
-            for (DWORD i = 0;; ++i) {
-                ComPtr<IMFMediaType> mt;
-                auto hr = codec->GetOutputAvailableType(decoder.outID, i, &mt);
-                if (hr == MF_E_NO_MORE_TYPES)
-                    break;
-                check(hr, "枚举 GPU 解码输出失败");
-                GUID subtype{};
-                mt->GetGUID(MF_MT_SUBTYPE, &subtype);
-                if (subtype == MFVideoFormat_NV12 &&
-                    SUCCEEDED(codec->SetOutputType(decoder.outID, mt.Get(), 0)))
-                    return;
-            }
-            throw Failure{QStringLiteral("系统解码器没有可用的 NV12 GPU 输出。")};
-        };
+        auto selectOutput = [&] { decoderOutput(*decoder, codec, chroma); };
         VideoViewport viewport;
         bool redraw = false;
         ComPtr<IMFSample> latest;
@@ -726,6 +800,12 @@ class WinPlayer final : public DesktopPlayer
             ComPtr<ID3D11Texture2D> tex;
             UINT slice = 0;
             check(dx->GetResource(IID_PPV_ARGS(&tex)), "读取 GPU 视频纹理失败");
+            if (chroma == VideoChroma::YUV444) {
+                D3D11_TEXTURE2D_DESC desc{};
+                tex->GetDesc(&desc);
+                if (desc.Format != DXGI_FORMAT_AYUV)
+                    throw Failure{QStringLiteral("硬件解码器未输出 AYUV 全色度表面。")};
+            }
             check(dx->GetSubresourceIndex(&slice), "读取解码纹理层失败");
             RECT bounds{};
             if (!GetClientRect(view_, &bounds) || bounds.right < 1 || bounds.bottom < 1)
@@ -767,13 +847,13 @@ class WinPlayer final : public DesktopPlayer
         while (true) {
             {
                 std::unique_lock lock(mutex_);
-                if (!pending && queue_.empty() && !stopped_ && !repaint_) {
-                    if (decoder.events)
+                if (!pending && queue_.empty() && !stopped_ && !repaint_ && generation == generation_) {
+                    if (decoder && decoder->events)
                         available_.wait_for(lock, std::chrono::milliseconds(3));
                     else
-                        available_.wait(lock, [&] { return stopped_ || !queue_.empty() || repaint_; });
+                        available_.wait(lock, [&] { return stopped_ || !queue_.empty() || repaint_ || generation != generation_; });
                 }
-                if (stopped_)
+                if (stopped_ || generation != generation_)
                     break;
                 viewport = viewport_;
                 redraw = repaint_;
@@ -783,71 +863,56 @@ class WinPlayer final : public DesktopPlayer
                     queue_.pop_front();
                 }
             }
-            if (!picture.isEmpty()) {
-                decoder.poll();
-                decoder.drain(nv12, decoded);
+            if (decoder) {
+                decoder->poll();
+                decoder->drain(selectOutput, decoded);
                 if (redraw && latest)
                     draw(latest.Get());
             }
             if (!pending)
                 continue;
-            if (picture.isValid() && !decoder.inputReady()) {
+            if (decoder && !decoder->inputReady()) {
                 std::unique_lock lock(mutex_);
                 available_.wait_for(lock, std::chrono::milliseconds(2), [&] { return stopped_; });
                 continue;
             }
-            auto size = h264PictureSize(pending->data);
+            auto size = videoPictureSize(pending->data, codec);
             const int fps = fps_.load();
             if (size.isValid() && (size != picture || fps != decoderFps)) {
-                if (picture.isValid() && size != picture)
-                    throw Failure{QStringLiteral("远端显示尺寸已改变，请重新请求桌面。")};
                 // 在新关键帧处重建解码格式，保留交换链上的上一幅画面。
                 decoderFps = fps;
                 latest.Reset();
-                decoder = {};
-                codec.Reset();
-                check(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&codec)),
-                      "系统 H.264 解码器不可用");
-                decoder.setup(codec.Get(), gpu);
+                decoder.reset();
                 picture = size;
-                auto input = videoType(MFVideoFormat_H264, picture, decoderFps);
-                QByteArray config;
-                for (auto unit : h264Units(pending->data))
-                    if ((quint8(unit[0]) & 31) == 7 || (quint8(unit[0]) & 31) == 8)
-                        config.append(prefix, 4).append(unit.data(), unit.size());
-                input->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<const BYTE *>(config.constData()),
-                               UINT(config.size()));
-                check(codec->SetInputType(decoder.inID, input.Get(), 0), "硬件解码输入格式不可用");
-                nv12();
-                decoder.start();
-                decoder.poll();
+                decoder = hardwareDecoder(gpu, picture, decoderFps, codec, chroma, pending->data);
+                decoder->poll();
             }
             if (!picture.isValid()) {
                 pending.reset();
                 continue;
             }
-            if (!decoder.inputReady())
+            if (!decoder->inputReady())
                 continue;
             ComPtr<IMFMediaBuffer> buf;
             check(MFCreateMemoryBuffer(DWORD(pending->data.size()), &buf), "分配压缩数据缓冲失败");
             BYTE *ptr = nullptr;
             check(buf->Lock(&ptr, nullptr, nullptr), "复制压缩数据失败");
             memcpy(ptr, pending->data.constData(), pending->data.size());
-            buf->Unlock();
-            buf->SetCurrentLength(DWORD(pending->data.size()));
+            check(buf->Unlock(), "解锁压缩视频缓冲失败");
+            check(buf->SetCurrentLength(DWORD(pending->data.size())), "设置压缩视频长度失败");
             // Convert the 90 kHz RTP timestamp to Media Foundation's 100 ns timebase.
             auto sample = makeSample(buf.Get(), (LONGLONG(pending->stamp) * 1000 + 8) / 9, decoderFps);
-            if (decoder.submit(sample.Get()))
+            if (decoder->submit(sample.Get()))
                 pending.reset();
-            decoder.poll();
-            decoder.drain(nv12, decoded);
+            decoder->poll();
+            decoder->drain(selectOutput, decoded);
         }
     }
 
   public:
-    WinPlayer(quintptr view, PresentedFrame present, MediaError failure)
+    WinPlayer(quintptr view, PresentedFrame present, MediaError failure, VideoCodec codec, VideoChroma chroma)
         : view_(reinterpret_cast<HWND>(view)), presented_(std::move(present)), failure_(std::move(failure)),
-          thread_([this] {
+          codec_(codec), chroma_(chroma), thread_([this] {
               try {
                   run();
               } catch (const Failure &e) {
@@ -861,6 +926,17 @@ class WinPlayer final : public DesktopPlayer
     {
         std::lock_guard lock(mutex_);
         fps_ = fps;
+        available_.notify_one();
+        return !failed_;
+    }
+    bool setVideoFormat(VideoCodec codec, VideoChroma chroma) override
+    {
+        std::lock_guard lock(mutex_);
+        codec_ = codec;
+        chroma_ = chroma;
+        ++generation_;
+        queue_.clear();
+        needIdr_ = true;
         available_.notify_one();
         return !failed_;
     }
@@ -880,7 +956,7 @@ class WinPlayer final : public DesktopPlayer
         }
         if (needIdr_) {
             bool key = false;
-            if (!validAccessUnit(data, key) || !key)
+            if (!validAccessUnit(data, key, codec_, chroma_) || !key)
                 return;
             needIdr_ = false;
         }
@@ -934,15 +1010,50 @@ QList<DesktopDisplay> desktopDisplays()
     return displays;
 }
 
+VideoCodecCapabilities localVideoCapabilities()
+{
+    static const auto caps = [] {
+        VideoCodecCapabilities found;
+        try {
+            Runtime runtime;
+            MFT_REGISTER_TYPE_INFO hevc{MFMediaType_Video, MFVideoFormat_HEVC};
+            MFT_REGISTER_TYPE_INFO nv12{MFMediaType_Video, MFVideoFormat_NV12};
+            found.hevcEncode = HardwareTransforms(MFT_CATEGORY_VIDEO_ENCODER, &nv12, &hevc).count != 0;
+            found.hevcDecode = HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &hevc, nullptr).count != 0;
+            if (found.hevcEncode || found.hevcDecode) {
+                Gpu gpu(false);
+                if (found.hevcEncode) {
+                    try {
+                        auto encoder = hardwareEncoder(gpu, {1280, 720}, videoBitrate, videoFps,
+                                                       VideoCodec::HEVC, VideoChroma::YUV444);
+                        found.hevc444Encode = bool(encoderSurfaces(gpu, *encoder, {1280, 720}, videoFps, VideoChroma::YUV444));
+                    } catch (const Failure &) {
+                        // 仅接受 NV12 的驱动仍能编码普通 HEVC。
+                    }
+                }
+                if (found.hevcDecode)
+                    found.hevc444Decode = bool(hardwareDecoder(gpu, {128, 96}, 30, VideoCodec::HEVC,
+                                                               VideoChroma::YUV444, hevc444ProbeFrame()));
+            }
+        } catch (const Failure &) {
+            // 保留已验证的方向和格式。
+        }
+        return found;
+    }();
+    return caps;
+}
+
 std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError error, quint64 display,
                                                VideoQuality quality, bool showCursor, std::function<void()> cursorUnavailable,
-                                               int fps, std::function<void(int, QString)> frameRateFallback)
+                                               int fps, std::function<void(int, QString)> frameRateFallback,
+                                               VideoCodec codec, VideoChroma chroma)
 {
     return std::make_unique<WinCapture>(std::move(output), std::move(error), display, quality, showCursor,
-                                        std::move(cursorUnavailable), fps, std::move(frameRateFallback));
+                                        std::move(cursorUnavailable), fps, std::move(frameRateFallback), codec, chroma);
 }
-std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present, MediaError failure)
+std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present, MediaError failure,
+                                          VideoCodec codec, VideoChroma chroma)
 {
-    return std::make_unique<WinPlayer>(view, std::move(present), std::move(failure));
+    return std::make_unique<WinPlayer>(view, std::move(present), std::move(failure), codec, chroma);
 }
 } // namespace wwmm

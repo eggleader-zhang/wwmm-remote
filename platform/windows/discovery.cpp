@@ -1,7 +1,7 @@
-#include "discovery.h"
-#include <QSysInfo>
 #include <winsock2.h>
 #include <windns.h>
+#include "discovery.h"
+#include <QSysInfo>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -111,7 +111,8 @@ public:
                 lasting_.append(op);
         }
         for (const auto &ad : ads)
-            advertise(ad);
+            if (!ad.awaitingCapabilities)
+                advertise(ad);
     }
 
 private:
@@ -153,8 +154,10 @@ private:
                 if (r->wType != DNS_TYPE_PTR || !r->Data.PTR.pNameHost)
                     continue;
                 QString name;
-                if (r->Flags.S.CharSet == DnsCharSetUtf8 || r->Flags.S.CharSet == DnsCharSetAnsi)
+                if (r->Flags.S.CharSet == DnsCharSetUtf8)
                     name = QString::fromUtf8(reinterpret_cast<const char *>(r->Data.PTR.pNameHost));
+                else if (r->Flags.S.CharSet == DnsCharSetAnsi)
+                    name = QString::fromLocal8Bit(reinterpret_cast<const char *>(r->Data.PTR.pNameHost));
                 else
                     name = QString::fromWCharArray(r->Data.PTR.pNameHost);
                 name = name.toLower();
@@ -208,7 +211,7 @@ private:
             }
             ServiceFields fields;
             quint16 port = 0;
-            if (status == ERROR_SUCCESS && instance && instance->dwPropertyCount <= 16 && instance->keys &&
+            if (status == ERROR_SUCCESS && instance && instance->dwPropertyCount <= 32 && instance->keys &&
                 instance->values) {
                 port = instance->wPort;
                 for (DWORD i = 0; i < instance->dwPropertyCount; ++i)

@@ -9,6 +9,7 @@
 #include <QtEndian>
 #include <array>
 #include <deque>
+#include <utility>
 #include <srtp.h>
 #include "modules/pacing/interval_budget.h"
 #include "modules/remote_bitrate_estimator/aimd_rate_control.h"
@@ -25,6 +26,8 @@ struct DefaultTrials : webrtc::FieldTrialsView {
 };
 
 constexpr quint32 audioSsrc = 0x57415531;
+constexpr int historyMs = 100;
+constexpr size_t maxHistory = 1536;
 struct CachedPacket {
     quint16 seq;
     qint64 sent;
@@ -32,12 +35,13 @@ struct CachedPacket {
 };
 struct Assembly {
     quint32 timestamp;
+    VideoCodec codec;
     qint64 arrived, lastNack = -100;
     std::optional<quint16> first, last;
     QHash<quint16, QByteArray> parts;
     qsizetype size = 0;
     qint64 lastPart = 0;
-    bool keyframe = false;
+    bool keyframe = false, mixed = false;
 };
 bool configure(srtp_t &ctx, const char *key, quint32 ssrc)
 {
@@ -75,12 +79,16 @@ struct VideoLink::Impl {
     srtp_t audioContext = nullptr;
     quint16 audioSequence = quint16(QRandomGenerator::global()->generate());
     QElapsedTimer clock;
-    LanAddress link;
+    LanAddress link{};
+    quint16 localPort = 0;
+    NetworkScope scope = NetworkScope::DirectLinkOnly;
     Endpoint peer;
     srtp_t outbound = nullptr, inbound = nullptr;
     DefaultTrials trials;
     webrtc::AimdRateControl rate{trials, true};
     int bitrate = videoBitrate, ceiling = videoBitrate;
+    VideoCodec codec = VideoCodec::H264, deliveredCodec = VideoCodec::H264;
+    VideoChroma chroma = VideoChroma::YUV420;
     bool backlogged = false;
     qint64 sentBytes = 0, reportTime = 0;
     std::optional<quint32> highest, lastTransit;
@@ -90,7 +98,7 @@ struct VideoLink::Impl {
     qint64 mediaBytes = 0, videoBytes = 0;
     quint32 statsExpected = 0, statsReceived = 0;
     webrtc::IntervalBudget budget{140000, false};
-    quint16 sequence = quint16(QRandomGenerator::system()->generate());
+    quint16 sequence = 0;
     std::deque<QByteArray> pending;
     std::deque<CachedPacket> history;
     QList<Assembly> frames;
@@ -104,10 +112,6 @@ struct VideoLink::Impl {
         if (!timer.isActive())
             timer.start();
     }
-    bool write(const QByteArray &data)
-    {
-        return udp.writeDatagram(data, peer.address, peer.port) == data.size();
-    }
     ~Impl()
     {
         if (audioContext)
@@ -119,17 +123,22 @@ struct VideoLink::Impl {
     }
 };
 
-VideoLink::VideoLink(bool sender, QObject *parent) : QObject(parent), p_(std::make_unique<Impl>(sender))
+VideoLink::VideoLink(bool sender, QObject *parent)
+    : VideoLink(sender, parent, quint16(QRandomGenerator::system()->generate())) {}
+
+VideoLink::VideoLink(bool sender, QObject *parent, quint16 initialSequence)
+    : QObject(parent), p_(std::make_unique<Impl>(sender))
 {
+    p_->sequence = initialSequence;
     p_->historyExpiry.setSingleShot(true);
     connect(&p_->historyExpiry, &QTimer::timeout, this, [this] {
         if (p_->history.empty())
             return;
-        const auto age = p_->clock.elapsed() - p_->history.back().sent;
-        if (age >= 100)
+        const auto age = nowMs() - p_->history.back().sent;
+        if (age >= historyMs)
             p_->history.clear();
         else if (!p_->timer.isActive())
-            p_->historyExpiry.start(int(101 - age));
+            p_->historyExpiry.start(int(historyMs + 1 - age));
     });
     p_->audioTimer.setTimerType(Qt::PreciseTimer);
     p_->audioTimer.setInterval(10);
@@ -142,13 +151,44 @@ VideoLink::VideoLink(bool sender, QObject *parent) : QObject(parent), p_(std::ma
     connect(&p_->udp, &QUdpSocket::readyRead, this, &VideoLink::receive);
 }
 VideoLink::~VideoLink() = default;
-quint16 VideoLink::bind(const LanAddress &link)
+qint64 VideoLink::nowMs() const
 {
+    return p_->clock.elapsed();
+}
+
+bool VideoLink::writeDatagram(const QByteArray &wire)
+{
+    return p_->udp.writeDatagram(wire, p_->peer.address, p_->peer.port) == wire.size();
+}
+
+VideoLink::BufferUsage VideoLink::bufferUsage() const
+{
+    BufferUsage usage{p_->pending.size(), p_->history.size(), p_->frames.size(), 0, 0};
+    for (const auto &frame : std::as_const(p_->frames)) {
+        usage.fragments += frame.parts.size();
+        usage.bytes += frame.size;
+    }
+    return usage;
+}
+
+quint16 VideoLink::bind(const LanAddress &link, NetworkScope scope)
+{
+    if (p_->localPort || !isAllowedBindAddress(link.address, scope))
+        return 0;
+    p_->localPort = openSocket(link, scope);
     p_->link = link;
+    p_->scope = scope;
+    return p_->localPort;
+}
+
+quint16 VideoLink::openSocket(const LanAddress &link, NetworkScope scope)
+{
     p_->udp.setProxy(QNetworkProxy::NoProxy);
     if (!p_->udp.bind(socketAddress(link.address, link), 0, QUdpSocket::DontShareAddress) ||
-        !pinToLink(p_->udp.socketDescriptor(), link))
+        !pinToLink(p_->udp.socketDescriptor(), link, scope)) {
+        p_->udp.close();
         return 0;
+    }
     p_->udp.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 2 * 1024 * 1024);
     p_->udp.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 512 * 1024);
     return p_->udp.localPort();
@@ -157,34 +197,39 @@ quint16 VideoLink::bind(const LanAddress &link)
 bool VideoLink::connectPeer(const Endpoint &peer, const QByteArray &keys, const QByteArray &audioKey)
 {
     static const auto initialized = srtp_init();
-    if (initialized != srtp_err_status_ok || keys.size() != 60 || !peer.port ||
-        !isOnLink(peer.address, p_->link) || !p_->udp.localPort() || p_->outbound || p_->inbound)
+    if (initialized != srtp_err_status_ok || keys.size() != 60 || (!audioKey.isEmpty() && audioKey.size() != 30) ||
+        !peer.port || !p_->localPort || !isAllowedPeer(peer.address, p_->link, p_->scope) || p_->outbound || p_->inbound)
         return false;
-    p_->peer = {socketAddress(peer.address, p_->link), peer.port};
     const auto *senderKey = keys.constData(), *viewerKey = senderKey + 30;
-    if (!audioKey.isEmpty() &&
-        (audioKey.size() != 30 || !configure(p_->audioContext, audioKey.constData(), audioSsrc)))
+    if (!configure(p_->outbound, p_->sending ? senderKey : viewerKey, p_->sending ? videoSsrc : viewerSsrc) ||
+        !configure(p_->inbound, p_->sending ? viewerKey : senderKey, p_->sending ? viewerSsrc : videoSsrc) ||
+        (!audioKey.isEmpty() && !configure(p_->audioContext, audioKey.constData(), audioSsrc))) {
+        for (auto *ctx : {&p_->outbound, &p_->inbound, &p_->audioContext})
+            if (*ctx)
+                srtp_dealloc(std::exchange(*ctx, nullptr));
         return false;
-    const bool configured = configure(p_->outbound, p_->sending ? senderKey : viewerKey,
-                                      p_->sending ? videoSsrc : viewerSsrc) &&
-                            configure(p_->inbound, p_->sending ? viewerKey : senderKey,
-                                      p_->sending ? viewerSsrc : videoSsrc);
-    if (configured && !p_->sending) {
+    }
+    p_->peer = {socketAddress(peer.address, p_->link), peer.port};
+    if (!p_->sending) {
         p_->statsClock.start();
         p_->statsTimer.start();
     }
-    return configured;
+    return true;
 }
 
-void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps)
+void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, VideoCodec codec, VideoChroma chroma)
 {
-    const auto ceiling = qualityBitrate(quality, fps);
-    if (ceiling == p_->ceiling)
+    const auto ceiling = qualityBitrate(quality, fps, codec, chroma);
+    if (ceiling == p_->ceiling && codec == p_->codec && chroma == p_->chroma)
         return;
+    if (codec != p_->codec || chroma != p_->chroma)
+        p_->history.clear();
+    p_->codec = codec;
+    p_->chroma = chroma;
     p_->ceiling = ceiling;
     p_->bitrate = keepEstimate ? std::min(p_->bitrate, ceiling) : ceiling;
     p_->rate.SetEstimate(webrtc::DataRate::BitsPerSec(p_->bitrate),
-                         webrtc::Timestamp::Millis(p_->clock.elapsed()));
+                         webrtc::Timestamp::Millis(nowMs()));
     p_->budget.set_target_rate_kbps(std::max(40000, p_->bitrate * 7 / 1000));
     p_->pending.clear();
     p_->pendingIdr.reset();
@@ -224,17 +269,17 @@ void VideoLink::pumpAudio()
         qToBigEndian(p_->audio->generation(), packet.data() + 12);
         packet += next->payload;
         if (seal(p_->audioContext, packet, false))
-            p_->write(packet);
+            writeDatagram(packet);
     }
 }
 
-void VideoLink::submit(const QByteArray &annexB, quint32 timestamp)
+void VideoLink::submit(const QByteArray &annexB, quint32 timestamp, VideoCodec codec)
 {
     if (!p_->sending || !p_->outbound)
         return;
     bool key = false;
-    if (!validAccessUnit(annexB, key)) {
-        emit failed(tr("硬件编码器返回了无效或不支持的 H.264 画面。"), timestamp);
+    if (!validAccessUnit(annexB, key, codec, codec == p_->codec ? std::optional(p_->chroma) : std::nullopt)) {
+        emit failed(tr("硬件编码器返回的画面与协商的视频格式不符。"), timestamp);
         return;
     }
     // Limit queued motion to a short burst. Complete an in-flight reference picture before
@@ -255,7 +300,7 @@ void VideoLink::submit(const QByteArray &annexB, quint32 timestamp)
         p_->wake();
         return;
     }
-    auto packets = packetizeVideo(annexB, key, p_->sequence, timestamp, SRTP_MAX_TRAILER_LEN + 4);
+    auto packets = packetizeVideo(annexB, key, p_->sequence, timestamp, SRTP_MAX_TRAILER_LEN + 4, codec);
     if (packets.isEmpty()) {
         p_->needIdr = true;
         emit keyframeNeeded();
@@ -273,7 +318,7 @@ void VideoLink::submit(const QByteArray &annexB, quint32 timestamp)
 
 void VideoLink::tick()
 {
-    const auto now = p_->clock.elapsed();
+    const auto now = nowMs();
     if (!p_->sending) {
         deliver();
         if (p_->frames.isEmpty())
@@ -289,15 +334,17 @@ void VideoLink::tick()
         if (p_->pendingIdr && (quint8(packet[1]) & 0x80) &&
             qFromBigEndian<quint32>(packet.constData() + 4) == *p_->pendingIdr)
             p_->pendingIdr.reset();
-        if (!seal(p_->outbound, packet, false) || !p_->write(packet)) {
+        if (!seal(p_->outbound, packet, false) || !writeDatagram(packet)) {
             emit transportLost(tr("无法发送局域网视频。"));
             return;
         }
         p_->budget.UseBudget(size_t(packet.size()));
         p_->sentBytes += packet.size();
+        if (p_->history.size() == maxHistory)
+            p_->history.pop_front();
         p_->history.push_back({qFromBigEndian<quint16>(packet.constData() + 2), now, std::move(packet)});
     }
-    while (!p_->history.empty() && (now - p_->history.front().sent > 100 || p_->history.size() > 1536))
+    while (!p_->history.empty() && now - p_->history.front().sent > historyMs)
         p_->history.pop_front();
     if (p_->refreshAfterDrain && !p_->pendingIdr && now - p_->lastRefresh >= 100) {
         p_->lastRefresh = now;
@@ -307,7 +354,7 @@ void VideoLink::tick()
     if (p_->pending.empty() && !p_->refreshAfterDrain) {
         p_->timer.stop();
         if (!p_->history.empty() && !p_->historyExpiry.isActive())
-            p_->historyExpiry.start(101);
+            p_->historyExpiry.start(historyMs + 1);
     }
 }
 
@@ -318,82 +365,114 @@ void VideoLink::receive()
     quint16 port = 0;
     for (int i = 0; i < 256 && p_->udp.hasPendingDatagrams(); ++i) {
         const int wireSize = int(p_->udp.readDatagram(wire.data(), wire.size(), &source, &port));
-        int len = wireSize;
-        if (!p_->inbound || len < 14 || len > 1350 || port != p_->peer.port ||
-            !source.isEqual(p_->peer.address, QHostAddress::ConvertV4MappedToIPv4))
-            continue;
-        if (!p_->sending && quint8(wire[0]) == 0x80 && quint8(wire[1]) == 111) {
-            if (p_->audio && p_->audioContext && len > 20 &&
-                qFromBigEndian<quint32>(wire.data() + 8) == audioSsrc &&
-                srtp_unprotect(p_->audioContext, wire.data(), &len) == srtp_err_status_ok && len > 20 &&
-                qFromBigEndian<quint64>(wire.data() + 12) == p_->audio->generation()) {
-                p_->mediaBytes += wireSize;
-                p_->audio->receive(qFromBigEndian<quint32>(wire.data() + 4), QByteArray(wire.data() + 20, len - 20));
-            }
-            continue;
-        }
-        auto status = p_->sending ? srtp_unprotect_rtcp(p_->inbound, wire.data(), &len)
-                                  : srtp_unprotect(p_->inbound, wire.data(), &len);
-        if (status != srtp_err_status_ok)
-            continue;
-        const QByteArrayView data(wire.data(), len);
-        if (p_->sending)
-            onFeedback(data);
-        else
-            onRtp(data, wireSize);
+        if (port == p_->peer.port && source.isEqual(p_->peer.address, p_->scope == NetworkScope::PrivateRouted
+                ? QHostAddress::StrictConversion : QHostAddress::ConvertV4MappedToIPv4))
+            receiveDatagram(wire.data(), wireSize);
     }
     if (p_->udp.hasPendingDatagrams())
         QTimer::singleShot(0, this, &VideoLink::receive);
 }
 
+void VideoLink::receiveDatagram(char *wire, int wireSize)
+{
+    if (!p_->inbound || wireSize < 14 || wireSize > 1350)
+        return;
+    int len = wireSize;
+    if (!p_->sending && quint8(wire[0]) == 0x80 && quint8(wire[1]) == 111) {
+        if (p_->audio && p_->audioContext && len > 20 &&
+            qFromBigEndian<quint32>(wire + 8) == audioSsrc &&
+            srtp_unprotect(p_->audioContext, wire, &len) == srtp_err_status_ok && len > 20 &&
+            qFromBigEndian<quint64>(wire + 12) == p_->audio->generation()) {
+            p_->mediaBytes += wireSize;
+            p_->audio->receive(qFromBigEndian<quint32>(wire + 4), QByteArray(wire + 20, len - 20));
+        }
+        return;
+    }
+    auto status = p_->sending ? srtp_unprotect_rtcp(p_->inbound, wire, &len)
+                              : srtp_unprotect(p_->inbound, wire, &len);
+    if (status != srtp_err_status_ok)
+        return;
+    const QByteArrayView data(wire, len);
+    if (p_->sending)
+        onFeedback(data);
+    else
+        onRtp(data, wireSize);
+}
+
 void VideoLink::onRtp(QByteArrayView data, int wireSize)
 {
-    if (data.size() <= 20 || quint8(data[0]) != 0x90 || (quint8(data[1]) & 127) != 96 ||
+    if (data.size() <= 20 || quint8(data[0]) != 0x90 ||
         qFromBigEndian<quint32>(data.constData() + 8) != videoSsrc ||
         qFromBigEndian<quint32>(data.constData() + 12) != 0xbede0001 || data[16] != 0x10)
         return;
-    p_->mediaBytes += wireSize;
-    p_->videoBytes += data.size() - 20;
+    const int pt = quint8(data[1]) & 127;
+    if (pt != 96 && pt != 97)
+        return;
+    const auto codec = pt == 97 ? VideoCodec::HEVC : VideoCodec::H264;
     const auto timestamp = qFromBigEndian<quint32>(data.constData() + 4);
     const auto seq = qFromBigEndian<quint16>(data.constData() + 2);
-    reportReception(seq, timestamp);
     const int flags = quint8(data[17]);
-    if (bool(flags & 0x40) != bool(quint8(data[1]) & 0x80) ||
-        (p_->delivered && qint32(timestamp - *p_->delivered) <= 0))
+    if (bool(flags & 0x40) != bool(quint8(data[1]) & 0x80))
+        return;
+    p_->mediaBytes += wireSize;
+    p_->videoBytes += data.size() - 20;
+    reportReception(seq, timestamp);
+    if (p_->delivered && qint32(timestamp - *p_->delivered) <= 0)
         return;
     auto f = std::find_if(p_->frames.begin(), p_->frames.end(),
                           [timestamp](const Assembly &a) { return a.timestamp == timestamp; });
     if (f == p_->frames.end()) {
         if (p_->frames.size() >= 4) {
+            if (qint32(timestamp - p_->frames.first().timestamp) < 0)
+                return;
+            p_->delivered = p_->frames.first().timestamp;
             p_->frames.removeFirst();
             requestKeyframe();
         }
         f = p_->frames.insert(
             std::find_if(p_->frames.begin(), p_->frames.end(),
                          [timestamp](const Assembly &a) { return qint32(timestamp - a.timestamp) < 0; }),
-            Assembly{timestamp, p_->clock.elapsed(), -100, {}, {}, {}, 0});
+            Assembly{timestamp, codec, nowMs(), -100, {}, {}, {}, 0});
     }
-    if (f->parts.contains(seq) || f->parts.size() >= maxFragments ||
-        f->size + data.size() - 20 > maxAccessUnit)
+    if (f->parts.contains(seq))
         return;
+    // 分片的传输头也占接收缓冲，实际重组后的字节数在 assembleVideo 中单独限制。
+    const auto limit = maxAccessUnit + (codec == VideoCodec::HEVC ? 3 : 2) * maxFragments;
+    if (f->codec != codec || f->mixed || (!f->parts.isEmpty() && f->keyframe != bool(flags & 0x20)) ||
+        ((flags & 0x80) && f->first) || ((flags & 0x40) && f->last) ||
+        f->parts.size() >= maxFragments || f->size + data.size() - 20 > limit) {
+        f->mixed = true;
+        deliver();
+        return;
+    }
     if (flags & 0x80)
         f->first = seq;
     if (flags & 0x40)
         f->last = seq;
     f->parts.insert(seq, data.sliced(20).toByteArray());
     f->size += data.size() - 20;
-    f->lastPart = p_->clock.elapsed();
+    f->lastPart = nowMs();
     f->keyframe = (flags & 0x20) != 0;
     p_->wake();
-    if (f->first && f->last && f->parts.size() == int(quint16(*f->last - *f->first)) + 1)
-        deliver();
+    if (f->first && f->last) {
+        const int count = int(quint16(*f->last - *f->first)) + 1;
+        f->mixed = count > maxFragments || f->parts.size() > count;
+        if (f->mixed || f->parts.size() == count)
+            deliver();
+    }
 }
 
 void VideoLink::deliver()
 {
-    const auto now = p_->clock.elapsed();
+    const auto now = nowMs();
     while (!p_->frames.isEmpty()) {
         auto &f = p_->frames.first();
+        if (f.mixed) {
+            p_->delivered = f.timestamp;
+            p_->frames.removeFirst();
+            requestKeyframe();
+            continue;
+        }
         int count = f.first && f.last ? int(quint16(*f.last - *f.first)) + 1 : 0;
         if (count && count <= maxFragments && f.parts.size() == count) {
             QList<QByteArray> parts;
@@ -405,8 +484,9 @@ void VideoLink::deliver()
                 parts.append(*p);
             }
             bool key = false;
-            auto frame = assembleVideo(parts);
-            bool valid = parts.size() == count && validAccessUnit(frame, key);
+            const auto codec = f.codec;
+            auto frame = assembleVideo(parts, codec);
+            bool valid = parts.size() == count && validAccessUnit(frame, key, codec);
             bool gap = p_->nextSeq && *p_->nextSeq != *f.first;
             auto ts = f.timestamp;
             if (gap && !key && now - f.arrived < 12)
@@ -414,12 +494,13 @@ void VideoLink::deliver()
             p_->nextSeq = quint16(*f.last + 1);
             p_->delivered = ts;
             p_->frames.removeFirst();
-            if (!valid || (!key && (gap || p_->needIdr))) {
+            if (!valid || (!key && (gap || p_->needIdr || codec != p_->deliveredCodec))) {
                 requestKeyframe();
                 continue;
             }
             p_->needIdr = false;
-            emit frameReady(frame, ts);
+            p_->deliveredCodec = codec;
+            emit frameReady(frame, ts, codec);
             continue;
         }
         const auto fresh = std::find_if(p_->frames.crbegin(), p_->frames.crend(), [](const Assembly &a) {
@@ -431,7 +512,9 @@ void VideoLink::deliver()
                 p_->frames.removeFirst();
             continue;
         }
-        if (now - f.lastPart >= 35 || now - f.arrived >= 180) {
+        // 反馈和重传各要经过一次链路，给一次带抖动的往返留出时间。
+        if (now - f.lastPart >= 65 || now - f.arrived >= 180) {
+            p_->delivered = f.timestamp;
             p_->frames.removeFirst();
             requestKeyframe();
             continue;
@@ -439,6 +522,11 @@ void VideoLink::deliver()
         auto first = f.first ? f.first : p_->nextSeq;
         if (first && now - f.arrived >= 3 && now - f.lastNack >= 7) {
             int extent = 0;
+            if (!f.last && p_->frames.size() > 1 && p_->frames[1].first) {
+                const int span = quint16(*p_->frames[1].first - *first);
+                if (span > 0 && span <= maxFragments)
+                    extent = span - 1;
+            }
             for (auto it = f.parts.keyBegin(); it != f.parts.keyEnd(); ++it) {
                 const int distance = quint16(*it - *first);
                 if (distance < maxFragments)
@@ -463,9 +551,9 @@ void VideoLink::deliver()
 void VideoLink::requestKeyframe()
 {
     p_->needIdr = true;
-    if (p_->sending || !p_->outbound || p_->clock.elapsed() - p_->lastPli < 100)
+    if (p_->sending || !p_->outbound || nowMs() - p_->lastPli < 100)
         return;
-    p_->lastPli = p_->clock.elapsed();
+    p_->lastPli = nowMs();
     sendFeedback(true);
 }
 void VideoLink::sendFeedback(bool pli, quint16 seq, quint16 mask)
@@ -481,11 +569,11 @@ void VideoLink::sendFeedback(bool pli, quint16 seq, quint16 mask)
         qToBigEndian(mask, msg.data() + 14);
     }
     if (seal(p_->outbound, msg, true))
-        p_->write(msg);
+        writeDatagram(msg);
 }
 void VideoLink::reportReception(quint16 seq, quint32 stamp)
 {
-    const auto now = p_->clock.elapsed();
+    const auto now = nowMs();
     if (!p_->highest) {
         p_->base = seq;
         p_->highest = seq;
@@ -515,7 +603,7 @@ void VideoLink::reportReception(quint16 seq, quint32 stamp)
     qToBigEndian(*p_->highest, rr.data() + 16);
     qToBigEndian(quint32(p_->jitter), rr.data() + 20);
     if (seal(p_->outbound, rr, true))
-        p_->write(rr);
+        writeDatagram(rr);
     p_->previousCount = p_->receivedCount;
     p_->previousExpected = expected;
     p_->reportTime = now;
@@ -555,7 +643,7 @@ void VideoLink::sendPointer(const QByteArray &input)
     memcpy(packet.data() + 8, "WMI4", 4);
     memcpy(packet.data() + 12, input.constData(), 14);
     if (seal(p_->outbound, packet, true))
-        p_->write(packet);
+        writeDatagram(packet);
 }
 void VideoLink::onFeedback(QByteArrayView data)
 {
@@ -571,7 +659,7 @@ void VideoLink::onFeedback(QByteArrayView data)
         qFromBigEndian<quint32>(data.constData() + 8) != videoSsrc ||
         (qFromBigEndian<quint16>(data.constData() + 2) + 1) * 4 != data.size())
         return;
-    const auto now = p_->clock.elapsed();
+    const auto now = nowMs();
     if (quint8(data[1]) == 201 && data.size() == 32) {
         auto elapsed = now - p_->reportTime;
         if (elapsed < 250)
@@ -609,8 +697,8 @@ void VideoLink::onFeedback(QByteArrayView data)
                    mask = qFromBigEndian<quint16>(data.constData() + 14);
         for (const auto &entry : p_->history) {
             const int offset = quint16(entry.seq - base);
-            if (now - entry.sent <= 35 && (offset == 0 || (offset <= 16 && (mask & (1u << (offset - 1))))))
-                p_->write(entry.wire);
+            if (now - entry.sent <= historyMs && (offset == 0 || (offset <= 16 && (mask & (1u << (offset - 1))))))
+                writeDatagram(entry.wire);
         }
     }
 }

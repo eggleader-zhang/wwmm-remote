@@ -5,6 +5,7 @@
 #include <utility>
 #include <QThread>
 #include <QMutex>
+#include <QtConcurrentRun>
 #include <QtEndian>
 #include <atomic>
 #include <openssl/mem.h>
@@ -16,6 +17,23 @@ QByteArray portMessage(char op, quint16 port)
     QByteArray msg(3, op);
     qToBigEndian(port, msg.data() + 1);
     return msg;
+}
+
+int desktopVersion(const NearbyDevice &peer)
+{
+    if (!peer.extendedDesktop)
+        return 0;
+    if (!peer.richMedia)
+        return 12;
+    if (!peer.adaptiveVideo)
+        return 13;
+    if (!peer.cursorVisibility)
+        return peer.macKeyboard ? 15 : 14;
+    if (!peer.rttProbe)
+        return 16;
+    if (!peer.frameRateControl)
+        return 17;
+    return peer.codecNegotiation || peer.hevc ? 19 : 18;
 }
 } // namespace
 
@@ -43,7 +61,7 @@ struct DesktopSession::Network {
         return std::exchange(pendingPointer, {});
     }
 
-    Network(bool host, const LanAddress &local)
+    Network(bool host, const LanAddress &local, NetworkScope scope, const MediaFactory &create)
     {
         worker->moveToThread(&thread);
         QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
@@ -51,8 +69,8 @@ struct DesktopSession::Network {
         QMetaObject::invokeMethod(
             worker,
             [&] {
-                link = new VideoLink(host, worker);
-                port = link->bind(local);
+                link = create ? create(host, worker) : new VideoLink(host, worker);
+                port = link->bind(local, scope);
             },
             Qt::BlockingQueuedConnection);
     }
@@ -65,18 +83,19 @@ struct DesktopSession::Network {
 };
 
 DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::function<bool(QString &)> allowInput,
-                               QObject *parent)
+                               QObject *parent, std::function<VideoCodecCapabilities()> probeCodecs)
     : QObject(parent), probe_(probe), store_(store), allowInput_(std::move(allowInput)), data_(store, this)
 {
+    capabilityProbe_.setFuture(QtConcurrent::run(std::move(probeCodecs)));
     connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
-        if (installing_ || state_ != Idle || store_.peers().isEmpty() || !probe_.receiving() ||
-            !isOnLink(socket->peerAddress(), link)) {
+        if (installing_ || state_ != Idle || store_.peers().isEmpty() || !probe_.receiving() || !probe_.links().contains(link) ||
+            !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
             socket->abort();
             socket->deleteLater();
             return;
         }
         attach(socket, link, {});
-        control_->start();
+        startControl();
     });
     pasteTimer_.setSingleShot(true);
     pasteTimer_.setInterval(3000);
@@ -96,7 +115,38 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     connect(&store, &DeviceStore::changed, this, &DesktopSession::check);
     connect(&probe, &LanProbe::endpointsChanged, this, &DesktopSession::check);
     connect(&probe, &LanProbe::receivingChanged, this, &DesktopSession::check);
+    connect(&probe, &LanProbe::scopeChanged, this, [this] {
+        if (control_)
+            stop(tr("网络范围已改变，请重新连接桌面。"));
+    });
     connect(this, &DesktopSession::displaySwitched, this, &DesktopSession::retryDisplayFrameRate);
+    firstVideoFrame_.setSingleShot(true);
+    firstVideoFrame_.setInterval(900);
+    retryVideo_.setSingleShot(true);
+    connect(&retryVideo_, &QTimer::timeout, this, [this] {
+        if (!codecProtocol_ || !display_ || format_ != Avc420 || frameRate_ > videoFps || quality_ != VideoQuality::HD)
+            return;
+        if (state_ == Sharing)
+            startDisplay(display_);
+        else if (state_ == Viewing) {
+            QByteArray request(5, 'z');
+            qToBigEndian(boundary_, request.data() + 1);
+            if (!control_->send(request))
+                interrupt(tr("视频重试连接已断开。"));
+        }
+    });
+    connect(this, &DesktopSession::displaySwitched, this, [this] {
+        retryVideo_.stop();
+        awaitFormatBoundary_ = false;
+        if (state_ == Viewing && codec() == VideoCodec::HEVC)
+            firstVideoFrame_.start();
+        else
+            firstVideoFrame_.stop();
+    });
+    connect(&firstVideoFrame_, &QTimer::timeout, this, [this] {
+        if (state_ == Viewing && !received_)
+            recoverVideo();
+    });
     stillFrame_.setSingleShot(true);
     stillFrame_.setInterval(140);
     connect(&stillFrame_, &QTimer::timeout, this, [this] {
@@ -109,8 +159,11 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     });
     timer_.setInterval(1000);
     connect(&timer_, &QTimer::timeout, this, &DesktopSession::check);
-    rttTimer_.setInterval(2000);
-    connect(&rttTimer_, &QTimer::timeout, this, &DesktopSession::probeRtt);
+    connect(&rttTimer_, &QTimer::timeout, this, [this] {
+        if (rttTimer_.interval() != 2000)
+            rttTimer_.setInterval(2000);
+        probeRtt();
+    });
     settlePointer_.setSingleShot(true);
     settlePointer_.setInterval(35);
     connect(&settlePointer_, &QTimer::timeout, this, [this] {
@@ -138,6 +191,8 @@ ConnectionStats DesktopSession::connectionStats() const
 {
     auto stats = stats_;
     stats.quality = quality_;
+    stats.codec = codec();
+    stats.chroma = chroma();
     stats.targetFrameRate = frameRate_;
     stats.frameRateLimit = frameRateLimit_;
     stats.adaptiveReduced = quality_ < qualityLimit_;
@@ -152,19 +207,43 @@ void DesktopSession::setState(State s)
 {
     state_ = s;
     stateClock_.start();
-    if (s == Viewing && rttProtocol_) {
-        rttTimer_.start();
-        QTimer::singleShot(400, this, [this, epoch = epoch_] {
-            if (epoch == epoch_)
-                probeRtt();
-        });
-    }
+    if (s == Viewing && rttProtocol_)
+        rttTimer_.start(400);
     emit changed();
     if (frameRateProtocol_ && (s == Sharing || s == Viewing))
         emit frameRateChanged();
 }
 
 void DesktopSession::view(const NearbyDevice &peer, bool withInput)
+{
+    requestView(peer, withInput, false);
+}
+
+void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput)
+{
+    const auto link = selectLink(endpoint.address, probe_.links(), probe_.scope());
+    if (!endpoint.port || !link) {
+        emit notice(tr("在当前网络范围内无法确定桌面地址或接口。"));
+        return;
+    }
+    requestView({peerKey, store_.peers().value(peerKey), localOS(), endpoint, *link}, withInput, true);
+}
+
+void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
+{
+    peerOS_ = os;
+    extended_ = version >= 12;
+    rich_ = version >= 13;
+    adaptive_ = version >= 14;
+    cursorProtocol_ = version >= 16;
+    rttProtocol_ = version >= 17;
+    frameRateProtocol_ = version >= 18;
+    codecProtocol_ = version >= 19;
+    captureCursor_ = !cursorProtocol_ || preferCursor_;
+    macKeyboardProtocol_ = version >= 15 && withInput && localOS() == DesktopOS::windows && os == DesktopOS::macOS;
+}
+
+void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint)
 {
     if (installing_ || control_ || (state_ == Interrupted && (peer.key != selected_ || withInput != interactive_)))
         return;
@@ -176,39 +255,60 @@ void DesktopSession::view(const NearbyDevice &peer, bool withInput)
         emit notice(tr("设备的配对记录已改变。请重新选中设备。"));
         return;
     }
-    if (!peer.endpoint.port || !probe_.links().contains(peer.link) || !isOnLink(peer.endpoint.address, peer.link)) {
+    if (!peer.endpoint.port || !probe_.links().contains(peer.link) || !isAllowedPeer(peer.endpoint.address, peer.link, probe_.scope())) {
         emit notice(tr("对方的局域网地址已失效。设备重新上线后请再连接。"));
         return;
     }
     auto *socket = new QTcpSocket(this);
-    if (!bindLanClient(*socket, peer.link)) {
+    if (!bindLanClient(*socket, peer.link, probe_.scope())) {
         socket->deleteLater();
         emit notice(tr("无法在选定的局域网接口请求桌面。"));
         return;
     }
     peerName_ = peer.name;
-    peerOS_ = peer.os;
-    extended_ = peer.extendedDesktop;
-    rich_ = extended_ && peer.richMedia;
-    adaptive_ = rich_ && peer.adaptiveVideo;
-    cursorProtocol_ = adaptive_ && peer.cursorVisibility;
-    rttProtocol_ = cursorProtocol_ && peer.rttProbe;
-    frameRateProtocol_ = rttProtocol_ && peer.frameRateControl;
-    captureCursor_ = !cursorProtocol_ || preferCursor_;
-    macKeyboardProtocol_ = adaptive_ && withInput && localOS() == DesktopOS::windows &&
-                           peer.os == DesktopOS::macOS && (peer.macKeyboard || cursorProtocol_);
+    setPeerProtocol(peer.os, desktopVersion(peer), withInput);
     retrying_ = state_ == Interrupted;
     attach(socket, peer.link, peer.key, withInput);
     auto *channel = control_;
-    QElapsedTimer tcpConnect;
-    tcpConnect.start();
-    connect(socket, &QTcpSocket::connected, channel, [this, channel, tcpConnect] {
+    if (!channel || socket->parent() != channel)
+        return;
+    remote_.address = peer.endpoint.address;
+    auto dial = [this, channel, socket, peer] {
+        QElapsedTimer tcpConnect;
+        tcpConnect.start();
+        connect(socket, &QTcpSocket::connected, channel, [this, channel, tcpConnect] {
+            if (control_ == channel) {
+                stats_.tcpConnectMs = double(tcpConnect.nsecsElapsed()) / 1000000.0;
+                startControl();
+            }
+        });
+        socket->connectToHost(socketAddress(peer.endpoint.address, peer.link), peer.endpoint.port);
+    };
+    if (!queryEndpoint)
+        return dial();
+    probe_.queryEndpoint(new QTcpSocket(channel), peer.endpoint, peer.link, [this, channel, withInput, dial](auto info) {
         if (control_ != channel)
             return;
-        stats_.tcpConnectMs = double(tcpConnect.nsecsElapsed()) / 1000000.0;
-        channel->start();
+        if (!info)
+            return interrupt(tr("无法取得对方的桌面协议信息。"));
+        setPeerProtocol(info->os, info->desktopVersion, withInput);
+        dial();
     });
-    socket->connectToHost(socketAddress(peer.endpoint.address, peer.link), peer.endpoint.port);
+}
+
+void DesktopSession::startControl()
+{
+    if ((!host_ && !codecProtocol_) || capabilityProbe_.isFinished()) {
+        control_->start();
+        return;
+    }
+    auto start = [this, channel = control_] {
+        if (control_ == channel)
+            channel->start();
+    };
+    connect(&capabilityProbe_, &QFutureWatcherBase::finished, control_, start, Qt::SingleShotConnection);
+    // 冷启动时允许驱动短暂探测，超时后仍按基础格式建立连接。
+    QTimer::singleShot(450, control_, start);
 }
 
 void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteArray expected, bool withInput)
@@ -216,7 +316,9 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
     ++epoch_;
     host_ = expected.isEmpty();
     interactive_ = withInput;
+    format_ = preferredFormat_ = formatLimit_ = Avc420;
     if (host_) {
+        codecProtocol_ = false;
         frameRateProtocol_ = false;
         rttProtocol_ = cursorProtocol_ = macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
@@ -237,7 +339,8 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
     connect(control_, &TrustedChannel::authenticated, this, [this, socket] {
         selected_ = control_->peerKey();
         remote_.address = socket->peerAddress();
-        if (!isOnLink(remote_.address, link_) || !store_.peers().contains(selected_))
+        if (!probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()) ||
+            !store_.peers().contains(selected_))
             return stop(tr("对方已离开局域网或信任已撤销。"));
         if (!host_) {
             stats_.peer = {remote_.address, socket->peerPort()};
@@ -249,6 +352,10 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
             auto request = portMessage(op, network_->port);
             if (interactive_)
                 request.append(char(localOS()));
+            if (codecProtocol_) {
+                formatLimit_ = localFormatLimit(false);
+                preferredFormat_ = qMin(initialFormat_.value_or(Hevc420), formatLimit_);
+            }
             appendMediaOptions(request);
             if (!control_->send(request))
                 return stop(tr("无法准备局域网视频接收。"));
@@ -264,7 +371,9 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
 
 bool DesktopSession::prepareNetwork()
 {
-    network_ = std::make_unique<Network>(host_, link_);
+    if (!probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
+        return false;
+    network_ = std::make_unique<Network>(host_, link_, probe_.scope(), mediaFactory_);
     if (!network_->port)
         return false;
     auto *n = network_.get();
@@ -323,8 +432,7 @@ bool DesktopSession::prepareNetwork()
         [this, e](const QString &error, quint32 stamp) {
             if (epoch_ != e)
                 return;
-            if (frameRateProtocol_ && ((display_ && qint32(stamp - boundary_) < 0) ||
-                                       reduceFrameRate() || reduceQuality()))
+            if (frameRateProtocol_ && ((display_ && qint32(stamp - boundary_) < 0) || recoverVideo(error)))
                 return;
             stop(error);
         },
@@ -334,7 +442,7 @@ bool DesktopSession::prepareNetwork()
             interrupt(reason);
     }, Qt::QueuedConnection);
     // Keep at most three compressed pictures in flight to the UI/decoder.
-    connect(n->link, &VideoLink::frameReady, n->link, [this, n, e](const QByteArray &frame, quint32 stamp) {
+    connect(n->link, &VideoLink::frameReady, n->link, [this, n, e](const QByteArray &frame, quint32 stamp, VideoCodec codec) {
         if (n->pendingReceive.load() >= 3) {
             n->receiveNeedsIdr = true;
             n->link->requestKeyframe();
@@ -342,25 +450,27 @@ bool DesktopSession::prepareNetwork()
         }
         if (n->receiveNeedsIdr) {
             bool idr = false;
-            validAccessUnit(frame, idr);
-            if (!idr)
+            if (!validAccessUnit(frame, idr, codec) || !idr)
                 return;
             n->receiveNeedsIdr = false;
         }
         ++n->pendingReceive;
         QMetaObject::invokeMethod(
             this,
-            [this, e, frame, stamp] {
+            [this, e, frame, stamp, codec] {
                 if (epoch_ != e || !network_)
                     return;
                 --network_->pendingReceive;
+                if (state_ != Viewing || codec != this->codec() || awaitFormatBoundary_)
+                    return;
                 if (extended_ && (!display_ || needDisplayIdr_)) {
                     bool idr = false;
-                    if (!display_ || qint32(stamp - boundary_) < 0 || !validAccessUnit(frame, idr) || !idr)
+                    if (!display_ || qint32(stamp - boundary_) < 0 || !validAccessUnit(frame, idr, codec, chroma()) || !idr)
                         return;
                     needDisplayIdr_ = false;
                 }
                 received_ = true;
+                firstVideoFrame_.stop();
                 lastReceived_ = stamp;
                 if (wanted_ && qint32(stamp - *wanted_) >= 0)
                     wanted_.reset();
@@ -377,12 +487,11 @@ bool DesktopSession::startNetwork()
     if (keys.size() != 60)
         return false;
     auto audioKey = rich_ ? control_->mediaKeys(true) : QByteArray{};
-    if (rich_ && audioKey.size() != 30)
-        return false;
     bool ok = false;
-    QMetaObject::invokeMethod(
-        network_->worker, [&] { ok = network_->link->connectPeer(remote_, keys, audioKey); },
-        Qt::BlockingQueuedConnection);
+    if (!rich_ || audioKey.size() == 30)
+        QMetaObject::invokeMethod(
+            network_->worker, [&] { ok = network_->link->connectPeer(remote_, keys, audioKey); },
+            Qt::BlockingQueuedConnection);
     OPENSSL_cleanse(keys.data(), keys.size());
     if (!audioKey.isEmpty())
         OPENSSL_cleanse(audioKey.data(), audioKey.size());
@@ -398,11 +507,14 @@ void DesktopSession::handle(const QByteArray &data)
         if (rich_ && mediaMessage(data))
             return;
         if (state_ == Viewing && interactive_ && data.size() == 19 && data[0] == 'B') {
-            data_.join(link_, remote_.address, selected_, data, rich_);
+            data_.join(link_, remote_.address, selected_, data, rich_, probe_.scope(), codecProtocol_);
             return;
         }
-        if (displayMessage(data))
+        if (displayMessage(data)) {
+            if (state_ == Sharing && data.startsWith('R') && displayReady_)
+                retryVideoDelay_ = 350;
             return;
+        }
     }
     if (state_ == Viewing && data.size() == 5 && data[0] == 'F') {
         const auto stamp = qFromBigEndian<quint32>(data.constData() + 1);
@@ -436,7 +548,10 @@ void DesktopSession::handle(const QByteArray &data)
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool frameRateOffer = cursorOptions && data[baseSize] == 18;
+    const bool codecOffer = modern && data.size() == baseSize + 4 && data[baseSize] == 19 &&
+                            quint8(data[baseSize + 1]) <= 1 && quint8(data[baseSize + 2]) <= Hevc444 &&
+                            quint8(data.back()) <= quint8(data[baseSize + 2]);
+    const bool frameRateOffer = codecOffer || (cursorOptions && data[baseSize] == 18);
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
     const bool v15 = modern && data.size() == baseSize + 1 && data.back() == 15;
@@ -450,7 +565,7 @@ void DesktopSession::handle(const QByteArray &data)
          quint8(data[3]) != quint8(DesktopOS::windows)))
         return stop(tr("对方发送了无效的桌面消息。"));
     remote_.port = qFromBigEndian<quint16>(data.constData() + 1);
-    if (!remote_.port || !store_.peers().contains(selected_))
+    if (!remote_.port || !store_.peers().contains(selected_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
         return stop(tr("桌面端口或设备身份无效。"));
     if (host_ && state_ == Connecting &&
         (op == 'V' || op == 'v' || (controlOffer && (op == 'C' || op == 'c')))) {
@@ -461,7 +576,12 @@ void DesktopSession::handle(const QByteArray &data)
         cursorProtocol_ = cursorOffer;
         rttProtocol_ = rttOffer;
         frameRateProtocol_ = frameRateOffer;
-        captureCursor_ = !cursorOffer || data.back() != 0;
+        codecProtocol_ = codecOffer;
+        if (codecOffer) {
+            formatLimit_ = qMin(localFormatLimit(true), Format(quint8(data[baseSize + 2])));
+            format_ = preferredFormat_ = qMin(formatLimit_, Format(quint8(data.back())));
+        }
+        captureCursor_ = !cursorOffer || data[baseSize + 1] != 0;
         interactive_ = controlOffer;
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[3]));
@@ -473,11 +593,19 @@ void DesktopSession::handle(const QByteArray &data)
         }
     } else if (!host_ && state_ == Waiting && modern == extended_ && richOffer == rich_ && adaptiveOffer == adaptive_ &&
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
-               frameRateOffer == frameRateProtocol_ && (!cursorOffer || (data.back() != 0) == captureCursor_) &&
+               frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
+               (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[3]));
+        if (codecOffer) {
+            const auto limit = Format(quint8(data[baseSize + 2]));
+            if (limit > formatLimit_ || quint8(data.back()) != qMin(limit, preferredFormat_))
+                return stop(tr("对方确认了未协商的视频格式。"));
+            formatLimit_ = limit;
+            format_ = preferredFormat_ = Format(quint8(data.back()));
+        }
         if (!startNetwork())
             return stop(tr("无法启动加密视频接收。"));
         retrying_ = false;
@@ -495,7 +623,8 @@ void DesktopSession::accept(bool rememberDevice)
 
 void DesktopSession::startSharing(bool rememberDevice)
 {
-    if (!probe_.receiving() || !probe_.links().contains(link_) || !store_.peers().contains(selected_))
+    if (!probe_.receiving() || !probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope())
+        || !store_.peers().contains(selected_))
         return stop(tr("无法在当前局域网共享桌面。"));
     QString reason;
     if (interactive_ && !allowInput_(reason))
@@ -514,9 +643,11 @@ void DesktopSession::startSharing(bool rememberDevice)
     appendMediaOptions(reply);
     if (!control_->send(reply))
         return stop(tr("无法在当前局域网共享桌面。"));
+    if (codecProtocol_)
+        updateVideoBitrate();
     setState(Sharing);
     if (state_ == Sharing && extended_ && interactive_) {
-        const auto offer = data_.listen(link_, remote_.address, selected_, rich_);
+        const auto offer = data_.listen(link_, remote_.address, selected_, rich_, probe_.scope(), codecProtocol_);
         if (!offer.isEmpty() && !control_->send(offer))
             interrupt(tr("桌面连接已断开。"));
     }
@@ -667,9 +798,9 @@ void DesktopSession::sendFrame(QByteArray frame, quint32 stamp, bool key)
     ++n->pendingSend;
     QMetaObject::invokeMethod(
         n->link,
-        [n, frame = std::move(frame), stamp] {
+        [n, frame = std::move(frame), stamp, codec = codec()] {
             --n->pendingSend;
-            n->link->submit(frame, stamp);
+            n->link->submit(frame, stamp, codec);
         },
         Qt::QueuedConnection);
 }
@@ -705,8 +836,8 @@ void DesktopSession::applyQuality(VideoQuality quality, bool keepEstimate)
 void DesktopSession::updateVideoBitrate(bool keepEstimate)
 {
     auto *link = network_->link;
-    QMetaObject::invokeMethod(link, [link, quality = quality_, fps = frameRate_, keepEstimate] {
-        link->setQuality(quality, keepEstimate, fps);
+    QMetaObject::invokeMethod(link, [link, quality = quality_, fps = frameRate_, keepEstimate, codec = codec(), chroma = chroma()] {
+        link->setQuality(quality, keepEstimate, fps, codec, chroma);
     }, Qt::QueuedConnection);
 }
 
@@ -740,7 +871,7 @@ void DesktopSession::check()
         return stop(tr("设备信任或接收开关已改变。"));
     if (!control_)
         return;
-    if (!probe_.links().contains(link_))
+    if (!probe_.links().contains(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope())))
         return interrupt(tr("本机局域网接口已改变。"));
     if (state_ == Connecting && stateClock_.elapsed() > 7000)
         return interrupt(tr("桌面连接超时。"));
@@ -762,8 +893,8 @@ void DesktopSession::check()
     }
     if (state_ == Viewing && !received_) {
         refreshVideo();
-        if (stateClock_.elapsed() > 6500 &&
-            ((!frameRateFallbackPending_ && reduceFrameRate()) || reduceQuality())) {
+        if (stateClock_.elapsed() > 6500 && (codecProtocol_ ? recoverVideo() :
+                ((!frameRateFallbackPending_ && reduceFrameRate()) || reduceQuality()))) {
             stateClock_.restart();
             return;
         }
@@ -800,6 +931,9 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     timer_.stop();
     pasteTimer_.stop();
     stillFrame_.stop();
+    firstVideoFrame_.stop();
+    retryVideo_.stop();
+    retryVideoDelay_ = 350;
     settlePointer_.stop();
     rttTimer_.stop();
     pendingRttToken_.reset();
@@ -814,6 +948,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     rememberOnPresent_.clear();
     const bool hadFrameRateControl = frameRateProtocol_;
     frameRateProtocol_ = frameRateFallbackPending_ = false;
+    codecProtocol_ = formatFallbackPending_ = awaitFormatBoundary_ = false;
+    format_ = preferredFormat_ = formatLimit_ = Avc420;
     frameRate_ = frameRateLimit_ = videoFps;
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};

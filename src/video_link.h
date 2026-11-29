@@ -15,22 +15,23 @@ struct VideoReceptionStats {
     std::optional<double> jitterMs, lossPercent;
 };
 
-class VideoLink final : public QObject
+class VideoLink : public QObject
 {
     Q_OBJECT
 public:
     explicit VideoLink(bool sender, QObject *parent = nullptr);
     ~VideoLink() override;
-    quint16 bind(const LanAddress &link);
+    quint16 bind(const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);
     bool connectPeer(const Endpoint &peer, const QByteArray &keys, const QByteArray &audioKey = {});
-    void setQuality(VideoQuality quality, bool keepEstimate = false, int fps = videoFps);
+    void setQuality(VideoQuality quality, bool keepEstimate = false, int fps = videoFps,
+                    VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420);
     void setAudio(std::shared_ptr<AudioStream> stream);
-    void submit(const QByteArray &annexB, quint32 timestamp);
+    void submit(const QByteArray &annexB, quint32 timestamp, VideoCodec codec = VideoCodec::H264);
     void requestKeyframe();
     void sendPointer(const QByteArray &input);
 signals:
     void pointerReceived(const QByteArray &input);
-    void frameReady(const QByteArray &annexB, quint32 timestamp);
+    void frameReady(const QByteArray &annexB, quint32 timestamp, wwmm::VideoCodec codec);
     void keyframeNeeded();
     void bitrateChanged(int bitsPerSecond);
     void receptionSample(qint64 nowMs, int loss256, int jitterMs, bool queued);
@@ -39,6 +40,17 @@ signals:
     void transportLost(const QString &reason);
 
 private:
+  friend struct DesktopTransportTest;
+  VideoLink(bool sender, QObject *parent, quint16 initialSequence);
+  virtual quint16 openSocket(const LanAddress &link, NetworkScope scope);
+  virtual bool writeDatagram(const QByteArray &wire);
+  virtual qint64 nowMs() const;
+  void receiveDatagram(char *wire, int wireSize);
+  struct BufferUsage {
+      size_t pending, history;
+      qsizetype frames, fragments, bytes;
+  };
+  BufferUsage bufferUsage() const;
   void pumpAudio();
   void receive();
   void tick();

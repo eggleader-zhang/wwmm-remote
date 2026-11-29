@@ -7,7 +7,9 @@
 
 namespace wwmm
 {
-using PairContext = std::shared_ptr<SSL_CTX>;
+struct PairCredentials;
+using PairContext = std::shared_ptr<const PairCredentials>;
+bool validPairCode(const QString &code);
 PairContext pairingContext(const QString &code, const QByteArray &serverKey, bool server);
 
 class PairSession final : public QObject
@@ -17,8 +19,10 @@ public:
     using Save = std::function<bool(const QByteArray &, const QString &, QString &)>;
     PairSession(QTcpSocket *socket, const PairContext &ctx, DeviceStore &store, QString localName,
                 QByteArray expectedServer, Save save, QObject *parent);
+    ~PairSession() override;
     void start();
     void stop(const QString &reason);
+    const QByteArray &peerKey() const { return peerKey_; }
 signals:
     void finished(bool ok, const QString &message);
 
@@ -36,7 +40,7 @@ private:
     bssl::UniquePtr<SSL> tls_;
     DeviceStore &store_;
     QString localName_;
-    QByteArray expected_, binding_, peerKey_, plaintext_;
+    QByteArray expected_, serverIdentity_, binding_, peerKey_, plaintext_;
     QString peerName_;
     Save save_;
     char next_;

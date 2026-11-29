@@ -1,20 +1,35 @@
 #include "graphics_capture.h"
-#if defined(_MSC_VER) || (__has_include(<winrt/Windows.Graphics.Capture.h>) && __has_include(<windows.graphics.capture.interop.h>))
+#if __has_include(<winrt/Windows.Graphics.Capture.h>) && __has_include(<windows.graphics.capture.interop.h>) && \
+    __has_include(<windows.graphics.directx.direct3d11.interop.h>)
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/Windows.Graphics.DirectX.h>
+#include <QScopeGuard>
 #include <atomic>
+#include <optional>
 #include <utility>
 
 namespace wwmm {
 namespace capture = winrt::Windows::Graphics::Capture;
 namespace directx = winrt::Windows::Graphics::DirectX;
+
+template <typename T> static void closeCaptureObject(const T &object) noexcept
+{
+    if (object) {
+        try {
+            object.Close();
+        } catch (...) {
+            // 显示器断开后，某个对象可能已关闭，仍需继续释放其余资源。
+        }
+    }
+}
+
 struct CursorlessCapture::State {
     struct Wake {
-        winrt::handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        winrt::handle ready;
         std::atomic_bool closed{false};
     };
     std::shared_ptr<Wake> wake = std::make_shared<Wake>();
@@ -22,24 +37,28 @@ struct CursorlessCapture::State {
     capture::Direct3D11CaptureFramePool pool{nullptr};
     capture::GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::SizeInt32 dimensions{};
+    std::optional<winrt::event_token> frameArrived, itemClosed;
     ~State()
     {
-        try {
-            if (session)
-                session.Close();
-            if (pool)
-                pool.Close();
-        } catch (const winrt::hresult_error &) {
-            // A display may already have been removed.
-        }
+        if (itemClosed)
+            item.Closed(*itemClosed);
+        if (frameArrived)
+            pool.FrameArrived(*frameArrived);
+        closeCaptureObject(session);
+        closeCaptureObject(pool);
     }
 };
 
 HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &size)
 {
+    state_.reset();
+    size = {};
+    if (!device || !monitor)
+        return E_INVALIDARG;
     try {
-        state_ = std::make_unique<State>();
-        auto &s = *state_;
+        auto pending = std::make_unique<State>();
+        auto &s = *pending;
+        s.wake->ready.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!s.wake->ready)
             return HRESULT_FROM_WIN32(GetLastError());
         auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -48,7 +67,6 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
         s.dimensions = s.item.Size();
         if (s.dimensions.Width <= 0 || s.dimensions.Height <= 0)
             return DXGI_ERROR_ACCESS_LOST;
-        size = {s.dimensions.Width, s.dimensions.Height};
         winrt::com_ptr<IDXGIDevice> dxgi;
         winrt::check_hresult(device->QueryInterface(IID_PPV_ARGS(dxgi.put())));
         winrt::com_ptr<IInspectable> wrapped;
@@ -61,12 +79,16 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
         if (!cursorSettings)
             return E_NOINTERFACE;
         cursorSettings.IsCursorCaptureEnabled(false);
-        s.pool.FrameArrived([wake = s.wake](auto const &, auto const &) { SetEvent(wake->ready.get()); });
-        s.item.Closed([wake = s.wake](auto const &, auto const &) {
+        s.frameArrived = s.pool.FrameArrived([wake = s.wake](auto const &, auto const &) {
+            SetEvent(wake->ready.get());
+        });
+        s.itemClosed = s.item.Closed([wake = s.wake](auto const &, auto const &) {
             wake->closed = true;
             SetEvent(wake->ready.get());
         });
         s.session.StartCapture();
+        size = {s.dimensions.Width, s.dimensions.Height};
+        state_ = std::move(pending);
         return S_OK;
     } catch (...) {
         return winrt::to_hresult();
@@ -75,6 +97,10 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
 
 HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2D *target, DWORD timeout)
 {
+    if (!state_)
+        return DXGI_ERROR_INVALID_CALL;
+    if (!context || !target)
+        return E_POINTER;
     try {
         auto &s = *state_;
         if (s.wake->closed)
@@ -89,9 +115,10 @@ HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2
             if (wait == WAIT_TIMEOUT || !(frame = s.pool.TryGetNextFrame()))
                 return DXGI_ERROR_WAIT_TIMEOUT;
         }
+        auto closeFrame = qScopeGuard([&] { closeCaptureObject(frame); });
         if (auto latest = s.pool.TryGetNextFrame()) {
-            frame.Close();
-            frame = std::move(latest);
+            std::swap(frame, latest);
+            latest.Close();
         }
         const auto size = frame.ContentSize();
         if (size.Width != s.dimensions.Width || size.Height != s.dimensions.Height)
@@ -100,6 +127,7 @@ HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2
         winrt::com_ptr<ID3D11Texture2D> texture;
         winrt::check_hresult(surface->GetInterface(IID_PPV_ARGS(texture.put())));
         context->CopyResource(target, texture.get());
+        closeFrame.dismiss();
         frame.Close();
         return S_OK;
     } catch (...) {
@@ -109,8 +137,9 @@ HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2
 #else
 namespace wwmm {
 struct CursorlessCapture::State {};
-HRESULT CursorlessCapture::start(ID3D11Device *, HMONITOR, SIZE &)
+HRESULT CursorlessCapture::start(ID3D11Device *, HMONITOR, SIZE &size)
 {
+    size = {};
     return E_NOTIMPL;
 }
 HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *, ID3D11Texture2D *, DWORD)

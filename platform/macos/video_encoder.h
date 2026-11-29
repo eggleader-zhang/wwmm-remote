@@ -9,7 +9,8 @@ namespace wwmm
 class MacVideoEncoder
 {
   public:
-    MacVideoEncoder(EncodedFrame output, MediaError failure);
+    MacVideoEncoder(EncodedFrame output, MediaError failure, VideoCodec codec = VideoCodec::H264,
+                    VideoChroma chroma = VideoChroma::YUV420);
     ~MacVideoEncoder();
     bool open(QSize size, int bitrate = videoBitrate, int fps = videoFps);
     void setBitrate(int rate);
@@ -19,6 +20,8 @@ class MacVideoEncoder
     static void encoded(void *context, void *, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
     EncodedFrame output_;
     MediaError failure_;
+    VideoCodec codec_;
+    VideoChroma chroma_;
     VTCompressionSessionRef encoder_ = nullptr;
     std::atomic_int pending_{0};
     int pendingLimit_ = 2;

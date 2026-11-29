@@ -23,6 +23,7 @@ class ClipboardImages final : public QObject {
     SessionData &data_;
     Install install_;
     std::optional<Job> nextEncode_, nextDecode_;
+    quint64 generation_ = 0;
     bool encoding_ = false, decoding_ = false;
 };
 } // namespace wwmm

@@ -89,13 +89,15 @@ class WinInput final : public InputSink {
     bool pointer(ScreenPoint p, MouseButton b, InputKind kind) override
     {
         MONITORINFO info{sizeof(MONITORINFO)};
-        const bool positioned = GetMonitorInfoW(monitor_, &info);
+        const bool positioned = GetMonitorInfoW(monitor_, &info) != FALSE;
         if (!positioned && kind != InputKind::ButtonUp)
             return false;
         INPUT events[2] = {moveTo(p, info.rcMonitor), {}};
         if (kind == InputKind::Move)
             return SendInput(1, events, sizeof(INPUT)) == 1;
         const int index = int(b) - 1;
+        if (index < 0 || index >= 5)
+            return false;
         constexpr DWORD down[] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN,
                                   MOUSEEVENTF_XDOWN, MOUSEEVENTF_XDOWN};
         constexpr DWORD up[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP,

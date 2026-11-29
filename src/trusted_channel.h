@@ -12,6 +12,7 @@ public:
   enum class Mode { Control, DataClient, DataServer };
   TrustedChannel(QTcpSocket *socket, DeviceStore &store, QByteArray expectedHost, QObject *parent,
                  Mode mode = Mode::Control);
+  ~TrustedChannel() override;
 
   qint64 pendingBytes() const { return socket_->bytesToWrite(); }
   QString tlsVersion() const;

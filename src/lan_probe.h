@@ -18,15 +18,27 @@ struct LocalEndpoint {
     bool operator==(const LocalEndpoint &) const = default;
 };
 
+struct EndpointInfo {
+    DesktopOS os;
+    quint8 desktopVersion;
+    QByteArray pairingIdentity;
+};
+
+QByteArray endpointProbeRequest();
+QByteArray endpointProbeReply(const QByteArray &request, const EndpointInfo &info);
+std::optional<EndpointInfo> readEndpointInfo(const QByteArray &reply, const QByteArray &nonce);
+
 class LanProbe final : public QObject {
     Q_OBJECT
 public:
     using NetworkProvider = std::function<QList<LanAddress>()>;
-    explicit LanProbe(NetworkProvider networks = systemLanAddresses, quint16 port = defaultProbePort,
+    explicit LanProbe(NetworkProvider networks = {}, quint16 port = defaultProbePort,
                       DesktopOS os = localOS(), QObject *parent = nullptr);
     ~LanProbe() override;
     QList<LocalEndpoint> endpoints() const;
-    QList<LanAddress> links() const { return networks_(); }
+    QList<LanAddress> links() const;
+    NetworkScope scope() const { return scope_; }
+    void setScope(NetworkScope scope);
     QString listenIssue() const { return listenIssue_; }
     bool receiving() const { return receiving_; }
     bool busy() const { return outgoing_ != nullptr; }
@@ -34,8 +46,13 @@ public:
     void refresh();
     void check(const QString &destination);
     void cancel();
+    void setPairingIdentity(const QByteArray &key) { pairingIdentity_ = key; }
+    // 接管调用方新建的套接字，完成查询后安排销毁。
+    void queryEndpoint(QTcpSocket *socket, const Endpoint &endpoint, const LanAddress &link,
+                       std::function<void(std::optional<EndpointInfo>)> finished);
 
 signals:
+    void scopeChanged(wwmm::NetworkScope scope);
     void networkRefreshed(const QList<wwmm::LanAddress> &links);
     void endpointsChanged();
     void receivingChanged(bool enabled);
@@ -57,6 +74,8 @@ private:
     void fail(const QString &reason);
 
     NetworkProvider networks_;
+    NetworkScope scope_ = NetworkScope::DirectLinkOnly;
+    QByteArray pairingIdentity_;
     quint16 preferredPort_;
     DesktopOS os_;
     bool receiving_ = false;

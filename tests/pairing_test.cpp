@@ -48,6 +48,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <QUrl>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #ifdef Q_OS_MACOS
@@ -87,6 +88,39 @@ struct MemoryVault {
                     return true;
                 }};
     }
+};
+
+// 用内存字节流单独验证真实的 TLS、SPAKE2+ 和双方签名，无需分配监听端口。
+class PairTestSocket final : public QTcpSocket
+{
+  public:
+    PairTestSocket() { QIODevice::open(ReadWrite | Unbuffered); }
+    PairTestSocket *other = nullptr;
+    qint64 bytesAvailable() const override { return incoming_.size(); }
+
+  protected:
+    qint64 readData(char *data, qint64 size) override
+    {
+        const auto count = qMin<qint64>(size, incoming_.size());
+        std::copy_n(incoming_.constData(), count, data);
+        incoming_.remove(0, count);
+        return count;
+    }
+
+    qint64 writeData(const char *data, qint64 size) override
+    {
+        const QByteArray packet(data, size);
+        if (packet != "WMP2") {
+            QTimer::singleShot(0, other, [peer = other, packet] {
+                peer->incoming_.append(packet);
+                emit peer->readyRead();
+            });
+        }
+        return size;
+    }
+
+  private:
+    QByteArray incoming_;
 };
 class FakeDns final : public DnsSdBackend
 {
@@ -472,6 +506,130 @@ class PairTest : public QObject
         client.pairing.pair(host.target(), code);
         QTRY_VERIFY(!client.pairing.busy());
         QVERIFY(client.store.peers().isEmpty() && host.store.peers().isEmpty());
+    }
+
+    void directEndpointPairingAndSavedAddress()
+    {
+        Node client("手动连接端"), host("接收端");
+        QVERIFY(client.open() && host.open());
+        client.probe.setReceiving(false);
+        client.probe.setScope(NetworkScope::PrivateRouted);
+        host.probe.setScope(NetworkScope::PrivateRouted);
+        const auto listener = host.probe.endpoints().first();
+        const Endpoint endpoint{listener.link.address, listener.port};
+        QSignalSpy paired(&client.pairing, &Pairing::pairedWithEndpoint);
+        host.pairing.offer();
+        QTRY_COMPARE(host.pairing.code().size(), 8);
+        const auto code = host.pairing.code();
+        client.pairing.pairEndpoint(endpoint, "0123456x");
+        client.pairing.pairEndpoint({endpoint.address, 0}, code);
+        client.pairing.pairEndpoint({QHostAddress("203.0.113.9"), endpoint.port}, code);
+        QVERIFY(!client.pairing.busy());
+        QCOMPARE(host.pairing.attemptsLeft(), 5);
+
+        const auto wrong = code == "00000000" ? QStringLiteral("11111111") : QStringLiteral("00000000");
+        client.pairing.pairEndpoint(endpoint, wrong);
+        QTRY_VERIFY(!client.pairing.busy());
+        QCOMPARE(host.pairing.attemptsLeft(), 4);
+        QVERIFY(paired.isEmpty() && client.store.peers().isEmpty() && host.store.peers().isEmpty());
+        QVERIFY(!client.store.savedEndpoint(host.store.publicKey()));
+        client.pairing.pairEndpoint(endpoint, code);
+        QTRY_COMPARE(paired.size(), 1);
+        const auto key = paired.first()[0].toByteArray();
+        QCOMPARE(key, host.store.publicKey());
+        QCOMPARE(paired.first()[1].value<Endpoint>(), endpoint);
+        QCOMPARE(client.store.peers().value(key), host.name);
+        QCOMPARE(host.store.peers().value(client.store.publicKey()), client.name);
+        QCOMPARE(client.store.savedEndpoint(key), std::optional(endpoint));
+        QVERIFY(host.pairing.code().isEmpty());
+        QVERIFY(!host.store.savedEndpoint(client.store.publicKey()));
+        QString error;
+        DeviceStore reopened(client.dir.path(), client.vault.io());
+        QVERIFY(reopened.open(error));
+        QCOMPARE(reopened.savedEndpoint(key), std::optional(endpoint));
+        QVERIFY(reopened.forget(key, error));
+        QVERIFY(!reopened.savedEndpoint(key));
+        QVERIFY(reopened.remember(key, host.name, error));
+        QVERIFY(!reopened.savedEndpoint(key));
+    }
+
+    void endpointSettingsFollowTrust()
+    {
+        Node a("甲"), b("乙");
+        QString error;
+        QVERIFY(a.store.open(error) && b.store.open(error));
+        for (const auto &invalid : {QByteArray(31, 'x'), QByteArray(32, '\0'), QByteArray(32, char(0xff)),
+                                    QByteArray::fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")})
+            QVERIFY(!a.store.remember(invalid, b.name, error));
+        const auto key = b.store.publicKey();
+        const Endpoint endpoint{QHostAddress("fe80::2%en4"), 52002};
+        a.store.saveEndpoint(key, endpoint);
+        QVERIFY(!a.store.savedEndpoint(key));
+        QVERIFY(a.store.remember(key, b.name, error));
+        const auto record = a.vault.record;
+        a.store.saveEndpoint(key, endpoint);
+        QCOMPARE(a.vault.record, record);
+        QCOMPARE(formatEndpoint(a.store.savedEndpoint(key).value()), formatEndpoint(endpoint));
+        DeviceStore isolated(b.dir.path(), a.vault.io());
+        QVERIFY(isolated.open(error));
+        QVERIFY(!isolated.savedEndpoint(key));
+        a.vault.writable = false;
+        QVERIFY(!a.store.forget(key, error));
+        QCOMPARE(a.store.savedEndpoint(key), std::optional(endpoint));
+        a.store.saveEndpoint(key, {});
+        QVERIFY(!a.store.savedEndpoint(key));
+        a.store.saveEndpoint(key, Endpoint{QHostAddress("::ffff:10.0.0.1"), 80});
+        QVERIFY(!a.store.savedEndpoint(key));
+    }
+
+    void pairingIdentityProof_data()
+    {
+        QTest::addColumn<bool>("wrongPin");
+        QTest::addColumn<bool>("self");
+        QTest::newRow("unknown-server-key") << false << false;
+        QTest::newRow("mismatched-pin") << true << false;
+        QTest::newRow("own-key") << false << true;
+    }
+
+    void pairingIdentityProof()
+    {
+        QFETCH(bool, wrongPin);
+        QFETCH(bool, self);
+        Node a("甲"), b("乙");
+        QString error;
+        QVERIFY(a.store.open(error) && b.store.open(error));
+        auto &host = self ? a.store : b.store;
+        const auto id = host.publicKey();
+        const auto server = pairingContext("01234567", id, true);
+        const auto client = pairingContext("01234567", id, false);
+        QVERIFY(server && client);
+        auto save = [](DeviceStore &store) {
+            return [&store](const QByteArray &key, const QString &name, QString &issue) {
+                return store.remember(key, name, issue);
+            };
+        };
+        QObject owner;
+        auto *left = new PairTestSocket, *right = new PairTestSocket;
+        left->other = right;
+        right->other = left;
+        auto *listener = new PairSession(right, server, host, b.name, {}, save(host), &owner);
+        auto *caller = new PairSession(left, client, a.store, a.name, wrongPin ? a.store.publicKey() : QByteArray{},
+                                       save(a.store), &owner);
+        QSignalSpy accepted(listener, &PairSession::finished), dialed(caller, &PairSession::finished);
+        listener->start();
+        caller->start();
+        if (self || wrongPin) {
+            auto &failure = self ? accepted : dialed;
+            QTRY_COMPARE(failure.size(), 1);
+            QVERIFY(!failure.first()[0].toBool());
+            QVERIFY(a.store.peers().isEmpty() && host.peers().isEmpty());
+        } else {
+            QTRY_COMPARE(dialed.size(), 1);
+            QCOMPARE(accepted.size(), 1);
+            QVERIFY(dialed.first()[0].toBool() && accepted.first()[0].toBool());
+            QCOMPARE(a.store.peers().value(id), b.name);
+            QCOMPARE(host.peers().value(a.store.publicKey()), a.name);
+        }
     }
 
     void invitationLifetimeAndNetwork()

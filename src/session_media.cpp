@@ -5,12 +5,101 @@
 namespace wwmm {
 void DesktopSession::appendMediaOptions(QByteArray &message) const
 {
-    if (cursorProtocol_) {
+    if (codecProtocol_) {
+        message.append(char(19)).append(char(captureCursor_)).append(char(formatLimit_)).append(char(preferredFormat_));
+    } else if (cursorProtocol_) {
         message.append(char(frameRateProtocol_ ? 18 : rttProtocol_ ? 17 : 16));
         message.append(char(captureCursor_));
     } else if (rich_) {
         message.append(char(macKeyboardProtocol_ ? 15 : adaptive_ ? 14 : 13));
     }
+}
+
+DesktopSession::Format DesktopSession::localFormatLimit(bool encoding) const
+{
+    if (!capabilityProbe_.isFinished())
+        return Avc420;
+    const auto caps = capabilityProbe_.result();
+    if (!(encoding ? caps.hevcEncode : caps.hevcDecode))
+        return Avc420;
+    return (encoding ? caps.hevc444Encode : caps.hevc444Decode) ? Hevc444 : Hevc420;
+}
+
+void DesktopSession::chooseVideoFormat(VideoCodec codec, VideoChroma chroma)
+{
+    if ((codec != VideoCodec::H264 && codec != VideoCodec::HEVC) ||
+        (chroma != VideoChroma::YUV420 && (codec != VideoCodec::HEVC || chroma != VideoChroma::YUV444)))
+        return;
+    const auto choice = codec == VideoCodec::H264 ? Avc420 : chroma == VideoChroma::YUV444 ? Hevc444 : Hevc420;
+    if (state_ == Idle || state_ == Interrupted) {
+        initialFormat_ = choice;
+        preferredFormat_ = choice;
+        return;
+    }
+    if (!codecProtocol_ || choice > formatLimit_)
+        return;
+    if (state_ == Sharing)
+        applyVideoFormat(choice, choice);
+    else if (state_ == Viewing && !control_->send(QByteArray("E") + char(choice)))
+        interrupt(tr("视频格式设置连接已断开。"));
+}
+
+void DesktopSession::applyVideoFormat(Format active, Format preferred)
+{
+    const bool changed = format_ != active;
+    format_ = active;
+    preferredFormat_ = preferred;
+    formatFallbackPending_ = false;
+    if (state_ == Sharing) {
+        if (!control_->send(QByteArray("e") + char(active) + char(preferred)))
+            return interrupt(tr("视频格式设置连接已断开。"));
+        if (changed) {
+            updateVideoBitrate();
+            if (display_)
+                startDisplay(display_, displayReady_);
+        }
+    } else if (changed) {
+        // 控制消息先于切换边界到达时，暂缓将旧代画面送往播放器。
+        awaitFormatBoundary_ = true;
+    }
+    emit connectionStatsChanged();
+}
+
+bool DesktopSession::reduceVideoFormat(const QString &reason)
+{
+    if (!codecProtocol_ || format_ == Avc420 || (state_ != Sharing && state_ != Viewing))
+        return false;
+    if (state_ == Sharing)
+        applyVideoFormat(Format(int(format_) - 1), preferredFormat_);
+    else {
+        if (formatFallbackPending_)
+            return true;
+        formatFallbackPending_ = true;
+        if (!control_->send(QByteArray("j") + char(format_))) {
+            interrupt(tr("视频格式设置连接已断开。"));
+            return true;
+        }
+    }
+    emit notice(reason.isEmpty() ? tr("正在切换到兼容的视频格式。") : reason);
+    return true;
+}
+
+bool DesktopSession::recoverVideo(const QString &reason)
+{
+    if (extended_ && !display_)
+        return false;
+    if (reduceFrameRate() || reduceVideoFormat(reason) || reduceQuality())
+        return true;
+    if (!codecProtocol_ || (state_ != Sharing && state_ != Viewing))
+        return false;
+    // 最低档也可能遇到驱动暂时繁忙。保留控制通道，退避后在同一档重新创建媒体会话。
+    if (!retryVideo_.isActive()) {
+        retryVideo_.start(retryVideoDelay_);
+        retryVideoDelay_ = qMin(retryVideoDelay_ * 2, 5000);
+        if (!reason.isEmpty())
+            emit notice(reason);
+    }
+    return true;
 }
 
 void DesktopSession::probeRtt()
@@ -169,6 +258,29 @@ void DesktopSession::syncSound()
 
 bool DesktopSession::mediaMessage(const QByteArray &data)
 {
+    if (codecProtocol_ && state_ == Sharing && data.size() == 5 && data[0] == 'z') {
+        if (display_ && format_ == Avc420 && quality_ == VideoQuality::HD && frameRate_ <= videoFps &&
+            qFromBigEndian<quint32>(data.constData() + 1) == boundary_)
+            recoverVideo();
+        return true;
+    }
+    if (codecProtocol_ && data.size() >= 2 && quint8(data[1]) <= formatLimit_) {
+        const auto requested = Format(quint8(data[1]));
+        if (state_ == Sharing && data.size() == 2 && data[0] == 'E') {
+            applyVideoFormat(requested, requested);
+            return true;
+        }
+        if (state_ == Sharing && data.size() == 2 && data[0] == 'j') {
+            if (requested == format_)
+                reduceVideoFormat();
+            return true;
+        }
+        if (state_ == Viewing && data.size() == 3 && data[0] == 'e' &&
+            quint8(data[2]) >= requested && quint8(data[2]) <= formatLimit_) {
+            applyVideoFormat(requested, Format(quint8(data[2])));
+            return true;
+        }
+    }
     if (frameRateProtocol_ && data.size() >= 2) {
         const int fps = quint8(data[1]);
         if (state_ == Sharing && data.size() == 2 && validFrameRate(fps)) {

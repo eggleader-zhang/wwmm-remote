@@ -7,17 +7,37 @@
 #include "native_desktop.h"
 #include "video_packets.h"
 #include "video_link.h"
+#ifdef Q_OS_MACOS
+#include "../platform/macos/video_encoder.h"
+#include "../platform/macos/video_decoder.h"
+#include <QScopeGuard>
+#endif
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QNetworkDatagram>
 #include <QProcess>
 #include <QSaveFile>
+#include <QTcpServer>
 #include <QUdpSocket>
 #include <QtEndian>
 #include <QFile>
 #include <QNetworkInterface>
 #include <QSignalSpy>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUuid>
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <map>
+#include <random>
+#ifdef Q_OS_UNIX
+#include <QSocketNotifier>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace wwmm;
 namespace
@@ -47,12 +67,14 @@ struct Node {
                        }}};
     LanProbe probe;
     bool inputAllowed = true;
-    DesktopSession session{probe, store, [this](QString &reason) {
-        if (!inputAllowed)
-            reason = "Input permission denied";
-        return inputAllowed;
-    }};
-    explicit Node(const QList<LanAddress> &links = loop()) : probe([links] { return links; }, 0)
+    DesktopSession session;
+    explicit Node(const QList<LanAddress> &links = loop(),
+                  std::function<VideoCodecCapabilities()> capabilities = localVideoCapabilities)
+        : probe([links] { return links; }, 0), session(probe, store, [this](QString &reason) {
+              if (!inputAllowed)
+                  reason = "Input permission denied";
+              return inputAllowed;
+          }, nullptr, std::move(capabilities))
     {
         QString e;
         if (!store.open(e))
@@ -75,6 +97,44 @@ struct Node {
         return {store.publicKey(), "Peer", localOS(), {ep.link.address, ep.port}, ep.link};
     }
 };
+
+QByteArray transferBytes()
+{
+    QByteArray data(256 * 1024, Qt::Uninitialized);
+    for (qsizetype i = 0; i < data.size(); ++i)
+        data[i] = char((31 * i + i / 257) & 0xff);
+    return data;
+}
+
+bool writeFile(const QString &path, const QByteArray &bytes)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush();
+}
+
+QByteArray readFile(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+}
+
+bool makeTestLink(const QString &source, const QString &link, bool directory)
+{
+    std::error_code error;
+    const auto from = QFileInfo(source).filesystemFilePath(), to = QFileInfo(link).filesystemFilePath();
+    if (directory)
+        std::filesystem::create_directory_symlink(from, to, error);
+    else
+        std::filesystem::create_symlink(from, to, error);
+    return !error;
+}
+
+template <typename T> QByteArray transferNumber(T value)
+{
+    QByteArray bytes(sizeof(T), Qt::Uninitialized);
+    qToBigEndian(value, bytes.data());
+    return bytes;
+}
 
 class RecordingSink final : public InputSink {
   public:
@@ -121,6 +181,39 @@ QByteArray fixture()
         return {};
     return f.readAll();
 }
+QByteArray hevcKeyframe()
+{
+    // x265 编出的 128×96 Main IDR，附合法填充 NAL 以稳定覆盖跨 MTU 分片。
+    return QByteArray::fromHex(
+        "0000000140010c01ffff01600000030090000003000003001eba0240"
+        "0000000142010101600000030090000003000003001ea010206165ba4a4c2f016808000003000800000300f040"
+        "000000014401c073c089"
+        "000000012801ac218024cbffaf27d9313e340f50c6236cad60"
+        "000000014c01") + QByteArray(3500, char(0xff)) + char(0x80);
+}
+
+QList<QByteArray> weakNetworkGop(VideoCodec codec)
+{
+    // 两组真实的 128×96 编码样本各含一个 IDR 和四个连续 P 帧。
+    const bool hevc = codec == VideoCodec::HEVC;
+    const QList<QByteArray> slices = hevc ? QList<QByteArray>{
+        "0000000140010c01ffff01600000030090000003000003001eba0240"
+        "0000000142010101600000030090000003000003001ea010206165ba4a4c2f016808000003000800000300f040"
+        "000000014401c0718112000000012801ade0c7a7ff86abffbae29775b23ef0f23eb8476e45",
+        "000000010201d00978811c958027a0", "000000010201d011fe2045958027a0",
+        "000000010201d019fe204d93001030", "000000010201d021fe204f93001030"
+    } : QList<QByteArray>{
+        "000000016742c00ada0836c044000003000400000300f23c489a800000000168ce0fc8"
+        "000000016588843a118a000218f1c00040f63800087949c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e0",
+        "00000001419a202e818c", "00000001419a4032818c", "00000001419a6032818c", "00000001419a8032818c"
+    };
+    const auto filler = QByteArray::fromHex(hevc ? "000000014c01" : "000000010c") +
+                        QByteArray(3500, char(0xff)) + char(0x80);
+    QList<QByteArray> gop;
+    for (const auto &slice : slices)
+        gop.append(QByteArray::fromHex(slice) + filler);
+    return gop;
+}
 int servePeer(QCoreApplication &app, const QString &path)
 {
     QFile file(path + "/viewer");
@@ -157,6 +250,153 @@ int servePeer(QCoreApplication &app, const QString &path)
 }
 
 } // namespace
+
+namespace wwmm {
+struct DesktopTransportTest final : VideoLink {
+    DesktopTransportTest(bool sender, QObject *parent = nullptr)
+        : VideoLink(sender, parent, 65530), port(sender ? 10001 : 10002) {}
+
+    quint16 port;
+    std::function<bool(const QByteArray &)> send;
+    const qint64 *clock = nullptr;
+    using VideoLink::bufferUsage;
+    using VideoLink::tick;
+    void acceptWire(QByteArray wire)
+    {
+        receiveDatagram(wire.data(), int(wire.size()));
+    }
+
+    static void factory(DesktopSession &session, DesktopSession::MediaFactory make)
+    {
+        session.mediaFactory_ = std::move(make);
+    }
+
+    static bool stopped(const DesktopSession &s)
+    {
+        return s.state_ == DesktopSession::Idle && !s.network_ && !s.control_ && !s.timer_.isActive() &&
+               !s.stillFrame_.isActive() && !s.pasteTimer_.isActive() && !s.settlePointer_.isActive() &&
+               !s.rttTimer_.isActive() && !s.firstVideoFrame_.isActive() && !s.retryVideo_.isActive();
+    }
+
+    static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
+
+#ifdef Q_OS_UNIX
+    struct SocketPair {
+        int fd[2]{-1, -1};
+        ~SocketPair()
+        {
+            for (int socket : fd)
+                if (socket >= 0)
+                    ::close(socket);
+        }
+    };
+    struct LocalSocket : QTcpSocket {
+        using QTcpSocket::QTcpSocket;
+        bool adopt(int &fd)
+        {
+            if (!setSocketDescriptor(fd))
+                return false;
+            fd = -1;
+            setLocalAddress(QHostAddress::LocalHost);
+            setPeerAddress(QHostAddress::LocalHost);
+            return true;
+        }
+    };
+    static void startLocalViewer(DesktopSession &s, QTcpSocket *socket, const LanAddress &link, const QByteArray &peer)
+    {
+        s.setPeerProtocol(localOS(), 19, true);
+        s.attach(socket, link, peer, true);
+        s.startControl();
+    }
+
+    void useLocalDatagrams(int fd)
+    {
+        send = [fd](const QByteArray &wire) {
+            return ::send(fd, wire.constData(), size_t(wire.size()), MSG_DONTWAIT) == wire.size();
+        };
+        auto *notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+        connect(notifier, &QSocketNotifier::activated, this, [this, fd] {
+            alignas(4) std::array<char, 1600> wire;
+            for (;;) {
+                const auto n = ::recv(fd, wire.data(), wire.size(), MSG_DONTWAIT);
+                if (n <= 0)
+                    break;
+                receiveDatagram(wire.data(), int(n));
+            }
+        });
+    }
+#endif
+  private:
+    quint16 openSocket(const LanAddress &, NetworkScope) override { return port; }
+    bool writeDatagram(const QByteArray &wire) override { return send(wire); }
+    qint64 nowMs() const override { return clock ? *clock : VideoLink::nowMs(); }
+};
+
+struct SessionDataTestLink {
+    SessionData sender, receiver;
+
+    SessionDataTestLink(Node &a, Node &b) : sender(a.store, nullptr), receiver(b.store, nullptr) {}
+
+    static bool stopped(const SessionData &s)
+    {
+        return !s.ready() && !s.channel_ && !s.server_ && !s.diskThread_.isRunning() &&
+               !s.pump_.isActive() && !s.bindTimer_.isActive() && s.fileState() == SessionData::NoFile;
+    }
+
+    static QByteArray transferId(const SessionData &s) { return s.id_; }
+    static void deliver(SessionData &s, const QByteArray &frame) { s.handle(frame); }
+#ifdef Q_OS_UNIX
+    static bool openLocal(SessionData &client, SessionData &host, bool enhanced, bool rich = false)
+    {
+        int sockets[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+            return false;
+        const auto token = QUuid::createUuid().toRfc4122();
+        auto attach = [&](SessionData &side, SessionData &peer, int fd, bool server) {
+            auto *socket = new QTcpSocket(&side);
+            if (!socket->setSocketDescriptor(fd)) {
+                ::close(fd);
+                delete socket;
+                return false;
+            }
+            side.host_ = server;
+            side.rich_ = rich;
+            side.enhanced_ = enhanced;
+            side.peer_ = peer.store_.publicKey();
+            side.token_ = token;
+            side.attach(socket, server);
+            side.channel_->start();
+            return true;
+        };
+        const bool hostOk = attach(host, client, sockets[0], true);
+        const bool clientOk = attach(client, host, sockets[1], false);
+        return hostOk && clientOk && QTest::qWaitFor([&] { return client.ready() && host.ready(); }, 5000);
+    }
+#endif
+
+    bool open(bool enhanced = true)
+    {
+#ifdef Q_OS_UNIX
+        // 禁止绑定回环端口的沙箱也能通过本地套接字对验证真正的 TLS 帧、断链和磁盘线程。
+        QTcpServer probe;
+        if (!probe.listen(QHostAddress::LocalHost, 0))
+            return openLocal(sender, receiver, enhanced);
+        probe.close();
+#endif
+        const auto links = loop();
+        if (links.isEmpty())
+            return false;
+        const auto &link = links.first();
+        const auto scope = NetworkScope::DirectLinkOnly;
+        const auto offer = receiver.listen(link, link.address, sender.store_.publicKey(), false, scope, enhanced);
+        if (offer.isEmpty())
+            return false;
+        sender.join(link, link.address, receiver.store_.publicKey(), offer, false, scope, enhanced);
+        return QTest::qWaitFor([&] { return sender.ready() && receiver.ready(); }, 5000);
+    }
+};
+} // wwmm 命名空间
+
 class DesktopTest final : public QObject
 {
     Q_OBJECT
@@ -381,8 +621,595 @@ class DesktopTest final : public QObject
         QCOMPARE(desktopSize({3840, 2160}), QSize(1920, 1080));
         QCOMPARE(desktopSize({1080, 1920}), QSize(606, 1080));
     }
+    void hevcRtpAndParser()
+    {
+        constexpr auto hevc = VideoCodec::HEVC;
+        const auto idr = hevcKeyframe();
+        const auto delta = QByteArray::fromHex("000000010201d00978810c96dfc0");
+        bool key = false;
+        QVERIFY(validAccessUnit(idr, key, hevc, VideoChroma::YUV420) && key);
+        QCOMPARE(videoPictureSize(idr, hevc), QSize(128, 96));
+        QVERIFY(!validAccessUnit(idr, key, hevc, VideoChroma::YUV444));
+        QVERIFY(validAccessUnit(hevc444ProbeFrame(), key, hevc, VideoChroma::YUV444) && key);
+        QVERIFY(validAccessUnit(delta, key, hevc) && !key);
+        QVERIFY(!videoPictureSize(delta, hevc).isValid());
+        const auto units = nalUnits(idr);
+        QCOMPARE(units.size(), 5);
+        const auto prefix = QByteArray::fromHex("00000001");
+        QByteArray configuration(23, '\0'), parameterSets;
+        configuration[0] = 1;
+        configuration[21] = 3;
+        configuration[22] = 3;
+        for (int i = 0; i < 3; ++i) {
+            const auto nal = units[i];
+            configuration.append(char(0x80 | (32 + i))).append(QByteArray::fromHex("0001"));
+            char length[2];
+            qToBigEndian(quint16(nal.size()), length);
+            configuration.append(length, 2).append(nal);
+            parameterSets.append(prefix).append(nal);
+        }
+        int lengthSize = 0;
+        QCOMPARE(videoParameterSets(configuration, hevc, lengthSize), parameterSets);
+        QCOMPARE(lengthSize, 4);
+        QByteArray box(4, '\0');
+        box.append("hvcC").append(configuration);
+        qToBigEndian(quint32(box.size()), box.data());
+        QCOMPARE(videoParameterSets(box, hevc, lengthSize), parameterSets);
+        QVERIFY(videoParameterSets(configuration.chopped(1), hevc, lengthSize).isEmpty());
+        QVERIFY(videoParameterSets(box.chopped(1), hevc, lengthSize).isEmpty());
+        QCOMPARE(videoParameterSets(parameterSets, hevc, lengthSize), parameterSets);
+        QCOMPARE(lengthSize, 0);
+        auto sample = prefix;
+        qToBigEndian(quint32(units[3].size()), sample.data());
+        sample.append(units[3]);
+        auto combined = parameterSets;
+        QVERIFY(appendLengthPrefixedNals(combined, sample, 4));
+        QCOMPARE(nalUnits(combined), units.first(4));
+        QVERIFY(!appendLengthPrefixedNals(combined, sample + '\0', 4));
+        QCOMPARE(nalUnits(combined), units.first(4));
+        for (int missing = 0; missing < 3; ++missing) {
+            QByteArray without;
+            for (qsizetype i = 0; i < units.size(); ++i)
+                if (i != missing)
+                    without.append(prefix).append(units[i]);
+            QVERIFY(!validAccessUnit(without, key, hevc));
+        }
+        for (auto hex : {"02", "8201ae", "0200ae", "6001ae", "6201ae", "420100"})
+            QVERIFY(!validAccessUnit(prefix + QByteArray::fromHex(hex) + delta, key, hevc));
+        QCOMPARE(qualityBitrate(VideoQuality::FullHD, 60, hevc), 14400000);
+        QCOMPARE(qualityBitrate(VideoQuality::UHD, 120, hevc, VideoChroma::YUV444), 80500000);
+
+        quint16 seq = 65534;
+        const auto single = packetizeVideo(delta, false, seq, 9000, hevc);
+        QCOMPARE(single.size(), 1);
+        QCOMPARE(assembleVideo({single.first().mid(20)}, hevc), delta);
+        QList<QByteArray> payloads, fragments;
+        const auto packets = packetizeVideo(idr, true, seq, 12000, 16, hevc);
+        for (qsizetype i = 0; i < packets.size(); ++i) {
+            const auto &p = packets[i];
+            QCOMPARE(quint8(p[1]) & 127, 97);
+            QCOMPARE(qFromBigEndian<quint16>(p.constData() + 2), quint16(65535 + i));
+            QCOMPARE(qFromBigEndian<quint32>(p.constData() + 4), 12000u);
+            QCOMPARE(quint8(p[17]), 0x20 | (i == 0 ? 0x80 : 0) | (i + 1 == packets.size() ? 0x40 : 0));
+            payloads.append(p.mid(20));
+            if (((quint8(p[20]) >> 1) & 63) == 49)
+                fragments.append(payloads.last());
+        }
+        QVERIFY(!payloads.isEmpty() && ((quint8(payloads.first()[0]) >> 1) & 63) == 48);
+        QVERIFY(fragments.size() >= 3);
+        QCOMPARE(assembleVideo(payloads, hevc), idr);
+        const auto begin = fragments.first(), mid = fragments[1], end = fragments.last();
+        auto bad = begin;
+        bad[2] |= char(0x40);
+        auto wrongType = mid, wrongLayer = end;
+        wrongType[2] ^= 1;
+        wrongLayer[1] ^= 8;
+        const QList<QList<QByteArray>> malformed{
+            {end}, {begin}, {begin, begin, end}, {bad}, {begin, wrongType, end},
+            {begin, wrongLayer}, {begin, single.first().mid(20), end}, {begin.left(3), end},
+            {QByteArray::fromHex("6201b001")}, {QByteArray::fromHex("6001")},
+            {QByteArray::fromHex("6001000000020201")}, {QByteArray::fromHex("600100056001")},
+            {QByteArray::fromHex("60010002600100020201")}, {QByteArray::fromHex("600100020201")}};
+        for (const auto &parts : malformed)
+            QVERIFY(assembleVideo(parts, hevc).isEmpty());
+        auto large = QByteArray(maxAccessUnit - 4, 'x');
+        large[0] = 2;
+        large[1] = 1;
+        QCOMPARE(assembleVideo({large}, hevc).size(), maxAccessUnit);
+        QVERIFY(assembleVideo({large, large}, hevc).isEmpty());
+        QVERIFY(assembleVideo({begin, mid + large, end}, hevc).isEmpty());
+        QVERIFY(assembleVideo(QList<QByteArray>(maxFragments + 1, delta.mid(4)), hevc).isEmpty());
+    }
+
+    void malformedProtocolFuzzBoundaries()
+    {
+        const auto prefix = QByteArray::fromHex("00000001");
+        const auto good = QByteArray::fromHex("419a202e818c");
+        const auto nonce = QByteArray(probeNonceSize, 'n');
+        const auto reply = probeReply(probeRequest(nonce), localOS());
+        InputEvent move;
+        move.kind = InputKind::Move;
+        move.point = {123, 456};
+        const auto input = packInput(move);
+        QVERIFY(readInput(input) && readProbeReply(reply, nonce));
+        for (qsizetype n = 0; n < input.size(); ++n)
+            QVERIFY(!readInput(input.left(n)));
+        for (qsizetype n = 0; n < reply.size(); ++n)
+            QVERIFY(!readProbeReply(reply.left(n), nonce));
+        for (int byte : {0, 5, 6, 7, 12}) {
+            auto bad = reply;
+            bad[byte] = char(0xff);
+            QVERIFY(!readProbeReply(bad, nonce));
+        }
+        const QList<QByteArray> brokenStreams{{}, "abc", prefix, "x" + prefix + good,
+            prefix + good + prefix, prefix + prefix + good, (prefix + good).repeated(257),
+            prefix + QByteArray(maxAccessUnit, 'a')};
+        for (const auto &stream : brokenStreams) {
+            QVERIFY(h264Units(stream).isEmpty());
+            QVERIFY(nalUnits(stream).isEmpty());
+            for (auto codec : {VideoCodec::H264, VideoCodec::HEVC}) {
+                bool key = false;
+                QVERIFY(!validAccessUnit(stream, key, codec));
+                QVERIFY(!videoPictureSize(stream, codec).isValid());
+            }
+        }
+        for (auto codec : {VideoCodec::H264, VideoCodec::HEVC}) {
+            const bool hevc = codec == VideoCodec::HEVC;
+            const auto single = hevc ? QByteArray::fromHex("0201d00978811c958027a0") : good;
+            QCOMPARE(assembleVideo({single}, codec), prefix + single);
+            const auto fu = QByteArray::fromHex(hevc ? "6201" : "5c");
+            const auto begin = fu + char(0x81) + 'a', mid = fu + char(1) + 'b', end = fu + char(0x41) + 'c';
+            const auto ap = QByteArray::fromHex(hevc ? "6001" : "58");
+            const auto member = transferNumber(quint16(single.size())) + single;
+            QCOMPARE(assembleVideo({ap + member + member}, codec), (prefix + single).repeated(2));
+            QVERIFY(!assembleVideo({begin, mid, end}, codec).isEmpty());
+            const QList<QList<QByteArray>> invalid{
+                {{}}, {single.left(hevc ? 2 : 1)}, {ap}, {single, ap}, {ap + member + char(0)},
+                {ap + QByteArray::fromHex("0000") + member}, {ap + member.chopped(1)},
+                {begin}, {mid}, {end}, {begin, begin, end}, {begin, single, end}, {begin, ap + member, end},
+                {fu + char(0xc1) + 'a'}, {begin, fu + char(0x42) + 'b'}, {begin.chopped(1), end}};
+            for (const auto &parts : invalid)
+                QVERIFY(assembleVideo(parts, codec).isEmpty());
+            const auto large = single + QByteArray(maxAccessUnit - 4 - single.size(), char(0xee));
+            QCOMPARE(assembleVideo({large}, codec).size(), maxAccessUnit);
+            QVERIFY(assembleVideo({large + 'a'}, codec).isEmpty());
+            QVERIFY(assembleVideo(QList<QByteArray>(maxFragments + 1, single), codec).isEmpty());
+        }
+        const auto pathLimit = QString(512, u'a');
+        QVERIFY(sanitizeRelativeTransferPath(pathLimit));
+        QVERIFY(!sanitizeRelativeTransferPath(pathLimit + u'a'));
+        std::mt19937 random(0x195eed);
+        for (int i = 0; i < 512; ++i) {
+            QByteArray noise(int(random() % 260), Qt::Uninitialized);
+            for (auto &c : noise)
+                c = char(random() & 255u);
+            // 固定破坏一个结构条件，随机化其余字节，让每条拒绝断言都有明确依据。
+            const auto garbage = 'x' + noise;
+            QVERIFY(!readInput(garbage));
+            QVERIFY(!readProbeReply(garbage, nonce));
+            QVERIFY(nalUnits(garbage).isEmpty() && h264Units(garbage).isEmpty());
+            QVERIFY(!sanitizeRelativeTransferPath(QString::fromUtf8(noise) + u"/../entry"));
+            auto badInput = input;
+            badInput[1] = char(0x7f);
+            badInput.replace(2, input.size() - 2, noise);
+            QVERIFY(!readInput(badInput));
+            for (auto codec : {VideoCodec::H264, VideoCodec::HEVC}) {
+                const auto nal = QByteArray::fromHex(codec == VideoCodec::H264 ? "e7" : "c201") + noise;
+                bool key = false;
+                QVERIFY(!validAccessUnit(prefix + nal, key, codec));
+                QVERIFY(!videoPictureSize(prefix + nal, codec).isValid());
+                QVERIFY(assembleVideo({nal}, codec).isEmpty());
+                const auto ap = QByteArray::fromHex(codec == VideoCodec::H264 ? "78" : "6001");
+                QVERIFY(assembleVideo({ap + transferNumber(quint16(noise.size() + 1)) + noise}, codec).isEmpty());
+            }
+        }
+
+        Node a, b;
+        a.trust(b);
+        b.trust(a);
+        SessionDataTestLink link(a, b);
+        QVERIFY(link.open());
+        auto &side = link.receiver;
+        const auto id = QByteArray(16, 'i');
+        const auto offer = 'O' + id + transferNumber(quint64(3)) + "a.bin";
+        auto feed = [&](const QByteArray &f) { SessionDataTestLink::deliver(side, f); };
+        for (int n = 17; n <= 25; ++n) {
+            feed(offer.left(n));
+            QVERIFY(side.ready() && side.fileState() == SessionData::NoFile);
+        }
+        for (const auto &invalid : QList<QByteArray>{
+                 'O' + id + transferNumber(quint64(-1)) + "a.bin",
+                 'F' + id + transferNumber(quint64(1)) + transferNumber(quint32(0)) + "dir",
+                 'F' + id + transferNumber(quint64(0)) + transferNumber(quint32(20001)) + "dir",
+                 'O' + id + transferNumber(quint64(1)) + QByteArray::fromHex("c0af")}) {
+            feed(invalid);
+            QCOMPARE(side.fileState(), SessionData::NoFile);
+        }
+        for (int i = 0; i < 40; ++i) {
+            feed(offer);
+            QCOMPARE(side.fileState(), SessionData::Offered);
+            feed("D" + QByteArray(16, 'j') + "old");
+            QCOMPARE(side.fileState(), SessionData::Offered);
+            QByteArray payload(int(random() % 96), 'x');
+            for (auto &c : payload)
+                c = char(random() & 255u);
+            const char opcode = QByteArrayView("DPZrmhY")[i % 7];
+            feed(opcode + id + payload);
+            QVERIFY(side.ready() && side.fileState() == SessionData::NoFile);
+            QCOMPARE(side.progress(), 0);
+        }
+        // 接收端逐级拒绝符号链接；macOS 的临时目录可能经由 /var 访问。
+        const auto destinationPath = QFileInfo(b.dir.path()).canonicalFilePath();
+        QVERIFY(!destinationPath.isEmpty());
+        const QDir destination(destinationPath);
+        const auto target = destination.filePath("received.bin");
+        feed(offer);
+        QCOMPARE(side.fileState(), SessionData::Offered);
+        side.acceptFile(target);
+        QVERIFY(QTest::qWaitFor([&] { return side.fileState() == SessionData::Receiving; }, 3000));
+        feed('D' + id + "four");
+        QCOMPARE(side.fileState(), SessionData::NoFile);
+        QVERIFY(!QFileInfo::exists(target));
+        feed('F' + id + transferNumber(quint64(2)) + transferNumber(quint32(1)) + "dir");
+        QCOMPARE(side.fileState(), SessionData::Offered);
+        side.acceptDirectory(destination.filePath("receive"));
+        QVERIFY(QTest::qWaitFor([&] { return side.fileState() == SessionData::Receiving; }, 3000));
+        feed('N' + id + transferNumber(quint64(-1)) + "entry");
+        QCOMPARE(side.fileState(), SessionData::NoFile);
+        const auto source = a.dir.filePath("source.bin");
+        QVERIFY(writeFile(source, "abc"));
+        link.sender.offerFile(source);
+        QVERIFY(QTest::qWaitFor([&] { return side.fileState() == SessionData::Offered; }, 3000));
+        const auto active = SessionDataTestLink::transferId(link.sender);
+        SessionDataTestLink::deliver(link.sender, 'R' + active + transferNumber(quint64(-1)) + QByteArray(32, 'x'));
+        QCOMPARE(link.sender.fileState(), SessionData::NoFile);
+        QVERIFY(QTest::qWaitFor([&] { return side.fileState() == SessionData::NoFile; }, 3000));
+        feed({});
+        QVERIFY(SessionDataTestLink::stopped(side));
+        QVERIFY(!QFileInfo::exists(target + ".wwmm-part"));
+    }
+
+    void repeatedSessionLifecycleStress()
+    {
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{true, true, false, false}; };
+        std::atomic_int workers{0}, finished{0};
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        auto &view = viewer.session;
+        auto &share = host.session;
+        const auto avc = fixture(), hevc = hevcKeyframe();
+        const auto path = host.dir.filePath("round.bin");
+        QVERIFY(writeFile(path, QByteArray(4096, 'x')));
+        QSignalSpy frames(&view, &DesktopSession::frame);
+        QSignalSpy inputs(&share, &DesktopSession::inputReceived);
+        QSignalSpy requests(&view, &DesktopSession::keyframeNeeded);
+        QSignalSpy hostNotices(&share, &DesktopSession::notice), viewerNotices(&view, &DesktopSession::notice);
+        const auto wait = [](auto pred) { return QTest::qWaitFor(pred, 3000); };
+        QTcpServer portProbe;
+        const bool loopback = portProbe.listen(QHostAddress::LocalHost, 0);
+        portProbe.close();
+        for (int round = 0; round < 25; ++round) {
+            VideoLink *viewerLink = nullptr;
+#ifdef Q_OS_UNIX
+            auto localMedia = std::make_shared<DesktopTransportTest::SocketPair>();
+            if (!loopback) {
+                QVERIFY(::socketpair(AF_UNIX, SOCK_DGRAM, 0, localMedia->fd) == 0);
+                const int capacity = 256 * 1024;
+                for (int fd : localMedia->fd)
+                    QVERIFY(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity)) == 0);
+            }
+            auto factory = [&, localMedia](bool sending, QObject *parent) -> VideoLink * {
+#else
+            QVERIFY(loopback);
+            auto factory = [&](bool sending, QObject *parent) -> VideoLink * {
+#endif
+                ++workers;
+                connect(QThread::currentThread(), &QThread::finished, parent, [&] { ++finished; }, Qt::DirectConnection);
+                VideoLink *link;
+#ifdef Q_OS_UNIX
+                if (!loopback) {
+                    auto *media = new DesktopTransportTest(sending, parent);
+                    media->useLocalDatagrams(localMedia->fd[sending ? 0 : 1]);
+                    link = media;
+                } else
+#endif
+                    link = new VideoLink(sending, parent);
+                if (!sending)
+                    viewerLink = link;
+                return link;
+            };
+            DesktopTransportTest::factory(view, factory);
+            DesktopTransportTest::factory(share, factory);
+            if (loopback) {
+                auto peer = host.target();
+                peer.extendedDesktop = peer.richMedia = peer.adaptiveVideo = peer.cursorVisibility = true;
+                peer.rttProbe = peer.frameRateControl = peer.codecNegotiation = true;
+                view.view(peer, true);
+            }
+#ifdef Q_OS_UNIX
+            else {
+                // 系统禁止监听 IP 端口时，在本地套接字对上传输相同的 TLS 记录和 SRTP 数据报。
+                DesktopTransportTest::SocketPair stream;
+                QVERIFY(::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) == 0);
+                auto *server = new DesktopTransportTest::LocalSocket(&share);
+                auto *client = new DesktopTransportTest::LocalSocket(&view);
+                QVERIFY(server->adopt(stream.fd[0]) && client->adopt(stream.fd[1]));
+                DesktopTransportTest::startLocalViewer(view, client, links.first(), host.store.publicKey());
+                QVERIFY(wait([&] { return server->bytesAvailable() >= 4; }));
+                QCOMPARE(server->read(4), QByteArray("WMV3"));
+                emit host.probe.desktopRequested(server, links.first());
+            }
+#endif
+            QVERIFY(wait([&] { return share.state() == DesktopSession::Requested; }));
+            auto *client = DesktopTransportTest::control(view);
+            auto *server = DesktopTransportTest::control(share);
+            QVERIFY(client && server);
+            QCOMPARE(client->tlsVersion(), QStringLiteral("TLS 1.3"));
+            QCOMPARE(server->tlsVersion(), client->tlsVersion());
+            QCOMPARE(client->peerKey(), host.store.publicKey());
+            QCOMPARE(server->peerKey(), viewer.store.publicKey());
+            share.accept();
+            const quint64 display = quint64(round + 1);
+            share.updateHostDisplays({{display, "Main", {2560, 1440}, true, "panel"}});
+            QVERIFY(wait([&] { return view.state() == DesktopSession::Viewing && view.displayId() == display; }));
+            QVERIFY(view.codecProtocol() && share.codecProtocol());
+            QCOMPARE(view.codec(), VideoCodec::HEVC);
+            auto deliver = [&](const QByteArray &frame) {
+                const auto count = frames.size();
+                const auto stamp = rtpTime(videoClockUs());
+                share.sendFrame(frame, stamp, true);
+                if (!wait([&] { return frames.size() == count + 1; }) || frames.last()[1].toUInt() != stamp ||
+                    nalUnits(frames.last()[0].toByteArray()) != nalUnits(frame))
+                    return false;
+                view.picturePresented();
+                return true;
+            };
+            auto diagnostics = [&] {
+                return QStringLiteral("第 %1 轮，已收 %2 帧，共享端 %3，查看端 %4")
+                    .arg(round + 1).arg(frames.size())
+                    .arg(hostNotices.isEmpty() ? QString{} : hostNotices.last()[0].toString(),
+                         viewerNotices.isEmpty() ? QString{} : viewerNotices.last()[0].toString());
+            };
+            QVERIFY2(deliver(hevc), qPrintable(diagnostics()));
+            view.chooseQuality(VideoQuality::QHD);
+            view.chooseFrameRate(30);
+            view.chooseVideoFormat(VideoCodec::H264, VideoChroma::YUV420);
+            QVERIFY(wait([&] { return view.quality() == VideoQuality::QHD && view.frameRate() == 30 &&
+                                       view.codec() == VideoCodec::H264; }));
+            QVERIFY2(deliver(avc), qPrintable(diagnostics()));
+            view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+            QVERIFY(wait([&] { return view.codec() == VideoCodec::HEVC && share.codec() == VideoCodec::HEVC; }));
+            QVERIFY2(deliver(hevc), qPrintable(diagnostics()));
+            view.enableSound(true);
+            share.enableSound(true);
+            QVERIFY(wait([&] { return view.sound() && share.sound(); }));
+            std::array<float, 3 * AudioStream::frames> tone;
+            for (size_t i = 0; i < tone.size(); ++i)
+                tone[i] = float(0.4 * std::sin(double(i) * 0.1));
+            share.sound()->capture(tone.data(), tone.data(), 1, int(tone.size()));
+            QVERIFY(wait([&] {
+                std::array<float, AudioStream::frames * 2> pcm{};
+                view.sound()->render(pcm.data(), AudioStream::frames);
+                return std::any_of(pcm.begin(), pcm.end(), [](float v) { return std::abs(v) > 0.01f; });
+            }));
+            inputs.clear();
+            view.sendInput(keyEvent(InputKind::KeyDown, 4, 0, 'A'));
+            view.sendInput(keyEvent(InputKind::KeyUp, 4, 0, 'A'));
+            InputEvent pointer;
+            pointer.kind = InputKind::Move;
+            pointer.point = {quint16(round), 1234};
+            view.sendInput(pointer);
+            // TLS 保证按键顺序，UDP 指针移动可能穿插其中，也可能重复到达。
+            const auto hasInput = [&](InputKind kind) {
+                return std::any_of(inputs.cbegin(), inputs.cend(), [&](const QVariantList &args) {
+                    const auto event = args.first().value<InputEvent>();
+                    return event.kind == kind && (kind != InputKind::Move || event.point == pointer.point);
+                });
+            };
+            QVERIFY(wait([&] {
+                return hasInput(InputKind::KeyDown) && hasInput(InputKind::KeyUp) && hasInput(InputKind::Move);
+            }));
+            QList<InputKind> keyKinds;
+            for (const auto &args : inputs) {
+                const auto event = args.first().value<InputEvent>();
+                if (event.kind == InputKind::KeyDown || event.kind == InputKind::KeyUp) {
+                    keyKinds.append(event.kind);
+                    QCOMPARE(event.key, quint8(4));
+                    QCOMPARE(event.letter, quint8('A'));
+                }
+            }
+            QCOMPARE(keyKinds, (QList{InputKind::KeyDown, InputKind::KeyUp}));
+#ifdef Q_OS_UNIX
+            if (!loopback)
+                QVERIFY(SessionDataTestLink::openLocal(view.dataLink(), share.dataLink(), true, true));
+#endif
+            QVERIFY(wait([&] { return view.dataLink().ready() && share.dataLink().ready(); }));
+            share.dataLink().offerFile(path);
+            QVERIFY(wait([&] { return view.dataLink().fileState() == SessionData::Offered; }));
+            // 把旧代媒体通知留在主线程队列中，再关闭连接。
+            const auto before = frames.size(), oldRequests = requests.size();
+            QVERIFY(viewerLink);
+            QVERIFY(QMetaObject::invokeMethod(viewerLink, [&] {
+                emit viewerLink->frameReady(hevc, rtpTime(videoClockUs()), VideoCodec::HEVC);
+                emit viewerLink->keyframeNeeded();
+            }, Qt::BlockingQueuedConnection));
+            if (round % 2 == 0) {
+                view.stop();
+            } else {
+                auto *socket = client->findChild<QTcpSocket *>();
+                QVERIFY(socket);
+                socket->abort();
+                QVERIFY(wait([&] { return view.state() == DesktopSession::Interrupted; }));
+                view.stop();
+            }
+            QVERIFY(wait([&] { return share.state() == DesktopSession::Idle; }));
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            QCOMPARE(frames.size(), before);
+            QCOMPARE(requests.size(), oldRequests);
+            QCOMPARE(frames.size(), 3 * (round + 1));
+            QCOMPARE(workers.load(), 2 * (round + 1));
+            QCOMPARE(finished.load(), workers.load());
+            for (auto *session : {&view, &share}) {
+                QVERIFY(DesktopTransportTest::stopped(*session));
+                QVERIFY(SessionDataTestLink::stopped(session->dataLink()));
+                QVERIFY(!session->sound());
+                DesktopTransportTest::factory(*session, {});
+            }
+        }
+    }
+
+    void weakNetworkImpairmentRecovery_data()
+    {
+        QTest::addColumn<VideoCodec>("codec");
+        QTest::newRow("H264-PT96") << VideoCodec::H264;
+        QTest::newRow("HEVC-PT97") << VideoCodec::HEVC;
+    }
+
+    void weakNetworkImpairmentRecovery()
+    {
+        QFETCH(VideoCodec, codec);
+        const auto gop = weakNetworkGop(codec);
+        quint16 sequence = 0;
+        for (int i = 0; i < gop.size(); ++i)
+            QCOMPARE(packetizeVideo(gop[i], i == 0, sequence, 42, codec).size(), 5);
+        DesktopTransportTest sender(true), receiver(false);
+        qint64 now = 0;
+        sender.clock = receiver.clock = &now;
+        const LanAddress local{QHostAddress::LocalHost, 8, 1, "test"};
+        const QByteArray keys(60, 'k');
+        QVERIFY(sender.bind(local) && receiver.bind(local));
+        QVERIFY(sender.connectPeer({local.address, receiver.port}, keys));
+        QVERIFY(receiver.connectPeer({local.address, sender.port}, keys));
+        sender.setQuality(VideoQuality::FullHD, false, 30, codec);
+        std::mt19937 random(0x57564d33);
+        struct Datagram { QByteArray bytes; bool feedback, damaged; };
+        std::multimap<qint64, Datagram> arrivals;
+        auto enqueue = [&](const QByteArray &wire, bool feedback, bool damaged = false) {
+            arrivals.emplace(now + 10 + int(random() % 16), Datagram{wire, feedback, damaged});
+        };
+        QSet<int> drop, seen, repaired;
+        for (int frame : {0, 5, 11, 16})
+            drop.insert(5 * frame + 1 + int(random() % 3));
+        int dropped = 0, duplicates = 0, damaged = 0, nacks = 0, plis = 0;
+        sender.send = [&](const QByteArray &wire) {
+            const int index = quint16(qFromBigEndian<quint16>(wire.constData() + 2) - 65530);
+            const bool original = !seen.contains(index);
+            seen.insert(index);
+            if (original && index % 7 == 0) {
+                auto invalid = wire;
+                invalid.back() ^= 1;
+                enqueue(invalid, false, true);
+            }
+            if (drop.contains(index)) {
+                if (original)
+                    ++dropped;
+                if (original || index / 5 == 5)
+                    return true;
+                repaired.insert(index);
+            }
+            enqueue(wire, false);
+            if (original && index % 11 == 0) {
+                enqueue(wire, false);
+                ++duplicates;
+            }
+            return true;
+        };
+        receiver.send = [&](const QByteArray &wire) {
+            nacks += quint8(wire[1]) == 205;
+            plis += quint8(wire[1]) == 206;
+            enqueue(wire, true);
+            return true;
+        };
+        bool forceKey = false, reordered = false;
+        int highest = -1, gopIndex = 0;
+        qsizetype peakFrames = 0;
+        QSet<quint32> requestedIdrs;
+        connect(&sender, &VideoLink::keyframeNeeded, this, [&] { forceKey = true; });
+        QSignalSpy frames(&receiver, &VideoLink::frameReady);
+        QMap<quint32, QByteArray> expected;
+        for (; now <= 1000; ++now) {
+            if (now % 33 == 0 && expected.size() < 20) {
+                const auto stamp = quint32((expected.size() + 1) * 3000);
+                if (forceKey) {
+                    requestedIdrs.insert(stamp);
+                    forceKey = false;
+                    gopIndex = 0;
+                }
+                expected.insert(stamp, gop[gopIndex]);
+                sender.submit(gop[gopIndex], stamp, codec);
+                gopIndex = (gopIndex + 1) % 5;
+            }
+            while (!arrivals.empty() && arrivals.begin()->first == now) {
+                auto packet = std::move(arrivals.extract(arrivals.begin()).mapped());
+                if (packet.feedback) {
+                    sender.acceptWire(std::move(packet.bytes));
+                    continue;
+                }
+                QCOMPARE(quint8(packet.bytes[1]) & 127, codec == VideoCodec::HEVC ? 97 : 96);
+                const int index = quint16(qFromBigEndian<quint16>(packet.bytes.constData() + 2) - 65530);
+                const auto before = receiver.bufferUsage();
+                const auto delivered = frames.size();
+                receiver.acceptWire(std::move(packet.bytes));
+                const auto after = receiver.bufferUsage();
+                if (packet.damaged) {
+                    ++damaged;
+                    QCOMPARE(after.fragments, before.fragments);
+                    QCOMPARE(after.bytes, before.bytes);
+                    QCOMPARE(frames.size(), delivered);
+                } else {
+                    reordered |= index < highest;
+                    highest = std::max(highest, index);
+                }
+                peakFrames = std::max(peakFrames, after.frames);
+                QVERIFY(after.frames <= 4 && after.fragments <= 4 * maxFragments &&
+                        after.bytes <= 4 * (maxAccessUnit + 3 * maxFragments));
+            }
+            sender.tick();
+            receiver.tick();
+            const auto usage = sender.bufferUsage();
+            QVERIFY(usage.pending <= maxFragments + 700 && usage.history <= 1536);
+        }
+        QCOMPARE(seen.size(), 100);
+        QCOMPARE(dropped, 4);
+        QCOMPARE(repaired.size(), 3);
+        QVERIFY(reordered && duplicates > 0 && damaged > 0 && nacks > 0 && plis > 0 && peakFrames > 1);
+        QVERIFY(arrivals.empty() && !requestedIdrs.isEmpty());
+        QSet<quint32> delivered;
+        bool recovered = false;
+        quint32 previous = 0;
+        for (const auto &frame : frames) {
+            const auto stamp = frame[1].toUInt();
+            QVERIFY(stamp > previous && expected.contains(stamp));
+            previous = stamp;
+            QCOMPARE(frame[0].toByteArray(), expected.value(stamp));
+            QCOMPARE(frame[2].value<VideoCodec>(), codec);
+            recovered |= requestedIdrs.contains(stamp);
+            delivered.insert(stamp);
+        }
+        QVERIFY(recovered);
+        for (int i : {0, 1, 2, 3, 4, 11, 16, 19})
+            QVERIFY2(delivered.contains(quint32((i + 1) * 3000)),
+                     qPrintable(QStringLiteral("第 %1 帧缺失，已交付 %2").arg(i).arg(QDebug::toString(delivered.values()))));
+        QVERIFY(!delivered.contains(18000));
+        QCOMPARE(sender.bufferUsage().history, size_t(0));
+        QCOMPARE(sender.bufferUsage().pending, size_t(0));
+        QCOMPARE(receiver.bufferUsage().frames, 0);
+    }
+
+    void udpReorderAndFeedback_data()
+    {
+        QTest::addColumn<VideoCodec>("codec");
+        QTest::newRow("H264-PT96") << VideoCodec::H264;
+        QTest::newRow("HEVC-PT97") << VideoCodec::HEVC;
+    }
+
     void udpReorderAndFeedback()
     {
+        QFETCH(VideoCodec, codec);
         auto links = loop();
         QVERIFY(!links.isEmpty());
         auto link = links.first();
@@ -410,7 +1237,9 @@ class DesktopTest final : public QObject
                 if (datagram.senderPort() != h)
                     continue;
                 if (qFromBigEndian<quint32>(wire.constData() + 4) == 8000 && (quint8(wire[1]) & 0x80))
-                    continue; // Lose the end of a frame even if it is retransmitted.
+                    continue; // 尾包和它的重传均丢失。
+                if (qFromBigEndian<quint32>(wire.constData() + 4) == 11000 && quint8(wire[1]) == (0x80 | 97))
+                    continue;
                 ++n;
                 if (n == 1) {
                     held = wire;
@@ -437,24 +1266,34 @@ class DesktopTest final : public QObject
         viewer.sendPointer(motion);
         QVERIFY(!pointer.isEmpty() || pointer.wait(1000));
         QCOMPARE(pointer.first().first().toByteArray(), motion);
-        auto source = fixture();
-        host.submit(source, 4000);
+        auto source = codec == VideoCodec::HEVC ? hevcKeyframe() : fixture();
+        host.submit(source, 4000, codec);
         QVERIFY2(!frames.isEmpty() || frames.wait(1000),
                  qPrintable(QString("relayed %1 media packets and %2 NACKs").arg(n).arg(nacks)));
         QCOMPARE(frames.size(), 1);
         QVERIFY(nacks > 0);
         const auto restored = frames.first().at(0).toByteArray();
-        QCOMPARE(h264Units(restored), h264Units(source));
+        QCOMPARE(nalUnits(restored), nalUnits(source));
+        QCOMPARE(frames.first().at(2).value<VideoCodec>(), codec);
         relay.writeDatagram(replay, QHostAddress::LocalHost, v);
         QTest::qWait(40);
         QCOMPARE(frames.size(), 1);
         QSignalSpy pli(&host, &VideoLink::keyframeNeeded);
-        host.submit(source, 8000);
+        host.submit(source, 8000, codec);
         QVERIFY(!pli.isEmpty() || pli.wait(500));
         QCOMPARE(frames.size(), 1);
-        host.submit(source, 9500);
+        host.submit(source, 9500, codec);
         QVERIFY(frames.size() == 2 || frames.wait(1000));
         QCOMPARE(frames.last().at(1).toUInt(), 9500u);
+        if (codec == VideoCodec::HEVC) {
+            // 相同时间戳先到 HEVC 片段、再到完整 H.264，整帧都要丢弃。
+            host.submit(source, 11000, codec);
+            host.submit(fixture(), 11000, VideoCodec::H264);
+            host.submit(fixture(), 13000, VideoCodec::H264);
+            QTRY_COMPARE(frames.size(), 3);
+            QCOMPARE(frames.last().at(1).toUInt(), 13000u);
+            QCOMPARE(frames.last().at(2).value<VideoCodec>(), VideoCodec::H264);
+        }
     }
     void mismatchedMediaKeys()
     {
@@ -733,6 +1572,253 @@ class DesktopTest final : public QObject
         }
     }
 
+    void hevcDiscoveryHints()
+    {
+        class Browser final : public DnsSdBackend {
+          public:
+            using DnsSdBackend::DnsSdBackend;
+            void start(const QList<unsigned> &, const QList<Advertisement> &) override {}
+        };
+        const LanAddress link{QHostAddress("192.0.2.1"), 24, 1, "test"};
+        const QByteArray peerKey(32, 'b');
+        LanProbe probe([link] { return QList<LanAddress>{link}; }, 0);
+        Browser *browser = nullptr;
+        Discovery discovery(probe, QByteArray(32, 'a'), "Local", [&](QObject *parent) {
+            return browser = new Browser(parent);
+        });
+        ServiceFields fields{{"v", "2"}, {"pk", QString::fromLatin1(peerKey.toHex())}, {"name", "UGVlcg"},
+                             {"addr", "192.0.2.2"}, {"os", "Windows"}};
+        auto resolve = [&] {
+            emit browser->resolved(link.interfaceIndex, "peer", 3511, fields);
+            return discovery.devicesByKey().value(peerKey);
+        };
+        auto peer = resolve();
+        QCOMPARE(peer.key, peerKey);
+        QVERIFY(!peer.codecNegotiation && !peer.hevc && !peer.hevc444);
+        fields["hevc"] = "0";
+        fields["yuv444"] = "1";
+        peer = resolve();
+        QVERIFY(peer.codecNegotiation && !peer.hevc && !peer.hevc444);
+        fields["hevc"] = "1";
+        peer = resolve();
+        QVERIFY(peer.codecNegotiation && peer.hevc && peer.hevc444);
+        fields.remove("yuv444");
+        peer = resolve();
+        QVERIFY(peer.hevc && !peer.hevc444);
+    }
+
+    void hevcNegotiationAndFallback_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<int>("encodeLimit");
+        QTest::addColumn<int>("decodeLimit");
+        QTest::newRow("v19-full") << 19 << 2 << 2;
+        QTest::newRow("v19-main-encoder") << 19 << 1 << 2;
+        QTest::newRow("v19-main-decoder") << 19 << 2 << 1;
+        QTest::newRow("v19-no-encoder") << 19 << 0 << 2;
+        QTest::newRow("v19-no-decoder") << 19 << 2 << 0;
+        QTest::newRow("v18") << 18 << 2 << 2;
+        QTest::newRow("v17") << 17 << 2 << 2;
+    }
+
+    void hevcNegotiationAndFallback()
+    {
+        QFETCH(int, version);
+        QFETCH(int, encodeLimit);
+        QFETCH(int, decodeLimit);
+        Node host(loop(), [=] { return VideoCodecCapabilities{encodeLimit > 0, false, encodeLimit == 2, false}; });
+        Node viewer(loop(), [=] { return VideoCodecCapabilities{false, decodeLimit > 0, false, decodeLimit == 2}; });
+        QVERIFY(!host.probe.endpoints().isEmpty() && !viewer.probe.endpoints().isEmpty());
+        viewer.trust(host);
+        host.trust(viewer);
+        auto peer = host.target();
+        peer.extendedDesktop = peer.richMedia = peer.adaptiveVideo = peer.cursorVisibility = peer.rttProbe = true;
+        peer.frameRateControl = version >= 18;
+        peer.codecNegotiation = version == 19;
+        peer.hevc = version == 19 && encodeLimit > 0;
+        peer.hevc444 = peer.hevc && encodeLimit == 2;
+        auto &view = viewer.session, &share = host.session;
+        view.view(peer, true);
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QSignalSpy replies(view.findChild<TrustedChannel *>(), &TrustedChannel::message);
+        share.accept();
+        share.updateHostDisplays({{1, "Main", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(view.displayId(), 1u);
+        QCOMPARE(quint8(replies.first().first().toByteArray()[4]), version);
+        const bool hevc = version == 19 && qMin(encodeLimit, decodeLimit) > 0;
+        const bool full = version == 19 && qMin(encodeLimit, decodeLimit) == 2;
+        for (auto *session : {&share, &view}) {
+            QCOMPARE(session->codecProtocol(), version == 19);
+            QTRY_COMPARE(session->dataLink().supportsEnhancedTransfer(), version == 19);
+            QCOMPARE(session->supportsHevc(), hevc);
+            QCOMPARE(session->supportsChroma444(), full);
+            QCOMPARE(session->codec(), hevc ? VideoCodec::HEVC : VideoCodec::H264);
+            QCOMPARE(session->preferredCodec(), session->codec());
+            QCOMPARE(session->chroma(), VideoChroma::YUV420);
+        }
+
+        QSignalSpy frames(&view, &DesktopSession::frame);
+        auto deliver = [&](const QByteArray &data) {
+            const auto before = frames.size();
+            share.sendFrame(data, rtpTime(videoClockUs()), true);
+            QTRY_COMPARE(frames.size(), before + 1);
+            view.picturePresented();
+        };
+        deliver(hevc ? hevcKeyframe() : fixture());
+        QSignalSpy boundaries(&view, &DesktopSession::displaySwitched);
+        view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV444);
+        if (full) {
+            QTRY_COMPARE(view.chroma(), VideoChroma::YUV444);
+            QTRY_COMPARE(boundaries.size(), 1);
+            QCOMPARE(share.preferredChroma(), VideoChroma::YUV444);
+            QCOMPARE(view.connectionStats().chroma, VideoChroma::YUV444);
+            deliver(hevc444ProbeFrame());
+            view.chooseFrameRate(120);
+            QTRY_COMPARE(view.frameRate(), 120);
+            QTRY_COMPARE(boundaries.size(), 2);
+            share.sendFrame("invalid", rtpTime(videoClockUs()), true);
+            QTRY_COMPARE(view.frameRate(), 60);
+            QTRY_COMPARE(boundaries.size(), 3);
+            QCOMPARE(view.chroma(), VideoChroma::YUV444);
+            QVERIFY(view.reduceVideoFormat());
+            QVERIFY(view.reduceVideoFormat());
+            QTRY_COMPARE(view.chroma(), VideoChroma::YUV420);
+            QTRY_COMPARE(boundaries.size(), 4);
+            QCOMPARE(view.preferredChroma(), VideoChroma::YUV444);
+            QCOMPARE(view.codec(), VideoCodec::HEVC);
+            deliver(hevcKeyframe());
+        }
+        if (hevc) {
+            const auto before = boundaries.size();
+            QVERIFY(share.reduceVideoFormat());
+            QTRY_COMPARE(view.codec(), VideoCodec::H264);
+            QTRY_COMPARE(boundaries.size(), before + 1);
+            QCOMPARE(view.preferredCodec(), VideoCodec::HEVC);
+            QCOMPARE(view.preferredChroma(), full ? VideoChroma::YUV444 : VideoChroma::YUV420);
+        }
+        QVERIFY(!view.reduceVideoFormat() && !share.reduceVideoFormat());
+        QCOMPARE(view.chroma(), VideoChroma::YUV420);
+        QCOMPARE(view.connectionStats().codec, VideoCodec::H264);
+        deliver(fixture());
+        if (full) {
+            const auto beforeChoice = boundaries.size();
+            view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+            QTRY_COMPARE(view.codec(), VideoCodec::HEVC);
+            QTRY_COMPARE(boundaries.size(), beforeChoice + 1);
+            deliver(hevcKeyframe());
+            view.chooseVideoFormat(VideoCodec::H264, VideoChroma::YUV420);
+            QTRY_COMPARE(view.codec(), VideoCodec::H264);
+            QTRY_COMPARE(boundaries.size(), beforeChoice + 2);
+            deliver(fixture());
+            const auto beforeTimeout = boundaries.size();
+            view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+            QTRY_COMPARE(view.codec(), VideoCodec::HEVC);
+            // 新格式静默时由首帧定时器降级，显式选择的偏好保持不变。
+            QTRY_COMPARE_WITH_TIMEOUT(view.codec(), VideoCodec::H264, 3000);
+            QTRY_COMPARE(boundaries.size(), beforeTimeout + 2);
+            QCOMPARE(view.quality(), VideoQuality::FullHD);
+            QCOMPARE(view.preferredCodec(), VideoCodec::HEVC);
+            deliver(fixture());
+            view.chooseVideoFormat(VideoCodec::H264, VideoChroma::YUV420);
+            QTRY_COMPARE(view.preferredCodec(), VideoCodec::H264);
+            const auto beforeQuality = boundaries.size();
+            QVERIFY(share.recoverVideo());
+            QTRY_COMPARE(view.quality(), VideoQuality::HD);
+            QTRY_COMPARE(boundaries.size(), beforeQuality + 1);
+            const auto before = boundaries.size();
+            QVERIFY(share.recoverVideo());
+            QTRY_VERIFY_WITH_TIMEOUT(boundaries.size() > before, 2000);
+            deliver(fixture());
+        }
+        QCOMPARE(share.state(), DesktopSession::Sharing);
+        QCOMPARE(view.state(), DesktopSession::Viewing);
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QVERIFY(!view.codecProtocol() && !share.supportsHevc());
+    }
+
+#ifdef Q_OS_MACOS
+    void macHevcHardwareLoopback_data()
+    {
+        QTest::addColumn<VideoChroma>("chroma");
+        QTest::newRow("Main") << VideoChroma::YUV420;
+        QTest::newRow("Main444") << VideoChroma::YUV444;
+    }
+
+    void macHevcHardwareLoopback()
+    {
+        QFETCH(VideoChroma, chroma);
+        const auto caps = localVideoCapabilities();
+        if (!caps.hevcEncode || !caps.hevcDecode)
+            QSKIP("当前环境未提供 HEVC 硬件编码和解码");
+        const bool full = chroma == VideoChroma::YUV444;
+        if (full && (!caps.hevc444Encode || !caps.hevc444Decode))
+            QSKIP("当前硬件未提供 Main 4:4:4 编解码");
+        constexpr auto hevc = VideoCodec::HEVC;
+        const QSize size(640, 360);
+        const OSType pixel = full ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        const auto surface = CFDictionaryCreate(nullptr, nullptr, nullptr, 0,
+                                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        const void *keys[]{kCVPixelBufferIOSurfacePropertiesKey};
+        const void *values[]{surface};
+        const auto attrs = CFDictionaryCreate(nullptr, keys, values, 1,
+                                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFRelease(surface);
+        CVPixelBufferRef image = nullptr;
+        const auto status = CVPixelBufferCreate(nullptr, size.width(), size.height(), pixel, attrs, &image);
+        CFRelease(attrs);
+        QCOMPARE(status, kCVReturnSuccess);
+        auto release = qScopeGuard([&] { CVPixelBufferRelease(image); });
+        QCOMPARE(CVPixelBufferLockBaseAddress(image, 0), kCVReturnSuccess);
+        if (full)
+            memset(CVPixelBufferGetBaseAddress(image), 0x88, CVPixelBufferGetBytesPerRow(image) * CVPixelBufferGetHeight(image));
+        else
+            for (size_t plane = 0; plane < 2; ++plane)
+                memset(CVPixelBufferGetBaseAddressOfPlane(image, plane), plane ? 128 : 80,
+                       CVPixelBufferGetBytesPerRowOfPlane(image, plane) * CVPixelBufferGetHeightOfPlane(image, plane));
+        QCOMPARE(CVPixelBufferUnlockBaseAddress(image, 0), kCVReturnSuccess);
+        QString error;
+        QByteArray encoded;
+        quint32 stamp = 0;
+        bool idr = false;
+        {
+            MacVideoEncoder encoder([&](QByteArray data, quint32 time, bool key) {
+                encoded = std::move(data);
+                stamp = time;
+                idr = key;
+            }, [&](QString reason) { error = reason; }, hevc, chroma);
+            QVERIFY2(encoder.open(size, 2000000, 30), qPrintable(error));
+            QVERIFY2(encoder.encode(image, 1000000, true), qPrintable(error));
+        }
+        QVERIFY2(error.isEmpty() && idr, qPrintable(error));
+        QVERIFY(validAccessUnit(encoded, idr, hevc, chroma) && idr);
+        QCOMPARE(stamp, 90000u);
+        QCOMPARE(videoPictureSize(encoded, hevc), size);
+        quint16 sequence = 0;
+        QList<QByteArray> parts;
+        for (const auto &packet : packetizeVideo(encoded, true, sequence, stamp, 0, hevc))
+            parts.append(packet.mid(20));
+        const auto restored = assembleVideo(parts, hevc);
+        QCOMPARE(nalUnits(restored), nalUnits(encoded));
+        QSize presented;
+        OSType output = 0;
+        quint32 decodedStamp = 0;
+        {
+            MacVideoDecoder decoder([&](CVPixelBufferRef frame, quint32 time) {
+                presented = {int(CVPixelBufferGetWidth(frame)), int(CVPixelBufferGetHeight(frame))};
+                decodedStamp = time;
+                output = CVPixelBufferGetPixelFormatType(frame);
+            }, [&](QString reason) { error = reason; }, hevc, chroma);
+            decoder.push(restored, stamp);
+        }
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(presented, size);
+        QCOMPARE(decodedStamp, stamp);
+        QVERIFY(full ? output == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange || output == kCVPixelFormatType_32BGRA
+                     : output == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    }
+#endif
+
     void frameRateNegotiationAndFallback_data()
     {
         QTest::addColumn<bool>("withInput");
@@ -945,6 +2031,324 @@ class DesktopTest final : public QObject
         QVERIFY(!reset.rttMs && !reset.tcpConnectMs && !reset.adaptiveReduced);
     }
 
+    void transferPathSanitization()
+    {
+        const QStringList invalid{
+            "", "../x", "a/../../b", "/etc/passwd", "\\windows\\system32", "C:\\a", "a//b", "a/./b",
+            "dir/", "a/b ", "a/b.", "a./x", "a /x", "CON", "con", "con.a.b", "dir/NUL.txt", "COM1",
+            "LPT9.log", "aux", "prn.bin", "a<b>c", "a|b", "a?b", "a*b", "a\"b", "a:b",
+            QStringLiteral("a\0b"), QStringLiteral("a\u001fb"), QStringLiteral("a\u007fb"),
+            QStringLiteral("a\u0085b"), QStringLiteral("a\u202eb"), QStringLiteral("a\U000e0001b"),
+            QStringList(33, QStringLiteral("x")).join(u'/'), QString(171, u'中')};
+        for (const auto &path : invalid)
+            QVERIFY2(!sanitizeRelativeTransferPath(path), qPrintable(path.toUtf8().toHex()));
+        const QStringList valid{"x", ".hidden", "COM10.txt", "a/b/c", QStringLiteral("项目/会议 记录.txt"),
+                                QStringList(32, QStringLiteral("x")).join(u'/'), QString(512, u'x')};
+        for (const auto &path : valid) {
+            const auto clean = sanitizeRelativeTransferPath(path);
+            QVERIFY(clean);
+            QCOMPARE(*clean, path);
+        }
+        const auto normalized = sanitizeRelativeTransferPath(QStringLiteral("子目录\\测试 文件.txt"));
+        QVERIFY(normalized);
+        QCOMPARE(*normalized, QStringLiteral("子目录/测试 文件.txt"));
+    }
+
+    void fileTransferResumeAndMismatch()
+    {
+        const auto noMedia = [] { return VideoCodecCapabilities{}; };
+        Node a({}, noMedia), b({}, noMedia);
+        a.trust(b);
+        b.trust(a);
+        const auto source = a.dir.filePath("source.bin");
+        const auto target = QDir(QDir(b.dir.path()).canonicalPath()).filePath("saved.bin");
+        const auto part = target + ".wwmm-part";
+        const auto bytes = transferBytes();
+        QVERIFY(writeFile(source, bytes));
+        qint64 interrupted = 0;
+        {
+            SessionDataTestLink link(a, b);
+            QVERIFY(link.open());
+            QVERIFY(link.sender.supportsEnhancedTransfer() && link.receiver.supportsEnhancedTransfer());
+            qsizetype firstChunk = 0;
+            auto *channel = link.receiver.findChild<TrustedChannel *>();
+            QVERIFY(channel);
+            connect(channel, &TrustedChannel::message, &link.receiver, [&](const QByteArray &f) {
+                if (!firstChunk && f.startsWith('D'))
+                    firstChunk = f.size() - 17;
+            });
+            connect(&link.receiver, &SessionData::progressChanged, &link.sender, [&] {
+                if (!interrupted && link.receiver.progress() >= 48 * 1024) {
+                    interrupted = link.receiver.progress();
+                    link.sender.reset();
+                }
+            });
+            link.sender.offerFile(source);
+            QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+            link.sender.noteActivity();
+            link.receiver.acceptFile(target);
+            QTRY_VERIFY(interrupted > 0 && !link.receiver.ready());
+            QCOMPARE(firstChunk, 4 * 1024);
+        }
+        QCOMPARE(QFileInfo(part).size(), interrupted);
+        QVERIFY(interrupted < bytes.size());
+        QCOMPARE(readFile(part), bytes.left(interrupted));
+        QVERIFY(!QFileInfo::exists(target));
+
+        SessionDataTestLink resumed(a, b);
+        QVERIFY(resumed.open());
+        qint64 transmitted = 0;
+        auto *channel = resumed.receiver.findChild<TrustedChannel *>();
+        QVERIFY(channel);
+        connect(channel, &TrustedChannel::message, &resumed.receiver, [&](const QByteArray &f) {
+            if (f.startsWith('D'))
+                transmitted += f.size() - 17;
+        });
+        for (const bool mismatch : {false, true}) {
+            if (mismatch) {
+                auto damaged = bytes.left(interrupted);
+                damaged[1] ^= 7;
+                damaged[damaged.size() / 2] ^= 3;
+                QVERIFY(writeFile(part, damaged));
+                QVERIFY(writeFile(target, "existing destination"));
+            }
+            transmitted = 0;
+            resumed.sender.offerFile(source);
+            QTRY_COMPARE(resumed.receiver.fileState(), SessionData::Offered);
+            QVERIFY(!resumed.receiver.isDirectoryTransfer());
+            QCOMPARE(resumed.receiver.fileSize(), bytes.size());
+            QCOMPARE(resumed.sender.resumedBytes(), 0);
+            QCOMPARE(resumed.receiver.resumedBytes(), 0);
+            resumed.receiver.acceptFile(target);
+            QTRY_COMPARE(resumed.sender.fileState(), SessionData::NoFile);
+            QCOMPARE(resumed.receiver.fileState(), SessionData::NoFile);
+            const qint64 skipped = mismatch ? 0 : interrupted;
+            QCOMPARE(resumed.sender.resumedBytes(), skipped);
+            QCOMPARE(resumed.receiver.resumedBytes(), skipped);
+            QCOMPARE(transmitted, bytes.size() - skipped);
+            const auto saved = readFile(target);
+            QCOMPARE(saved, bytes);
+            QCOMPARE(QCryptographicHash::hash(saved, QCryptographicHash::Sha256),
+                     QCryptographicHash::hash(bytes, QCryptographicHash::Sha256));
+            QVERIFY(!QFileInfo::exists(part));
+        }
+
+        const QByteArray original("keep the previous file");
+        QVERIFY(writeFile(target, original));
+        for (const bool cancelAtSender : {false, true}) {
+            SessionDataTestLink link(a, b);
+            QVERIFY(link.open());
+            bool cancelled = false;
+            connect(&link.receiver, &SessionData::progressChanged, &link.receiver, [&] {
+                if (!cancelled && link.receiver.progress() > 0) {
+                    cancelled = true;
+                    (cancelAtSender ? link.sender : link.receiver).cancelFile();
+                }
+            });
+            link.sender.offerFile(source);
+            QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+            link.receiver.acceptFile(target);
+            QTRY_VERIFY(cancelled && link.sender.fileState() == SessionData::NoFile &&
+                        link.receiver.fileState() == SessionData::NoFile);
+            QTRY_VERIFY(!QFileInfo::exists(part));
+            QCOMPARE(readFile(target), original);
+        }
+
+        auto *peer = resumed.sender.findChild<TrustedChannel *>();
+        QVERIFY(peer);
+        QSignalSpy replies(peer, &TrustedChannel::message);
+        for (const bool invalidOffset : {true, false}) {
+            replies.clear();
+            const auto id = QUuid::createUuid().toRfc4122();
+            const auto prefix = QByteArray("x");
+            QVERIFY(writeFile(part, prefix));
+            QVERIFY(peer->send("O" + id + transferNumber(quint64(3)) + "test.bin"));
+            QTRY_COMPARE(resumed.receiver.fileState(), SessionData::Offered);
+            resumed.receiver.acceptFile(target);
+            const auto request = "R" + id + transferNumber(quint64(1)) +
+                                 QCryptographicHash::hash(prefix, QCryptographicHash::Sha256);
+            QTRY_VERIFY(replies.contains({request}));
+            QVERIFY(peer->send("r" + id + transferNumber(quint64(invalidOffset ? 2 : 0))));
+            if (!invalidOffset) {
+                // 回退确认和首块连续发送，再用错误的整文件摘要检验清理与原目标保护。
+                QVERIFY(peer->send("D" + id + "abc"));
+                QTRY_VERIFY(replies.contains({"P" + id + transferNumber(quint64(3))}));
+                QVERIFY(peer->send("Z" + id + QByteArray(32, '\0')));
+            }
+            QTRY_VERIFY(replies.contains({QByteArray("X") + id}));
+            QCOMPARE(resumed.receiver.fileState(), SessionData::NoFile);
+            QTRY_VERIFY(!QFileInfo::exists(part));
+            QCOMPARE(readFile(target), original);
+        }
+
+        SessionDataTestLink legacy(a, b);
+        QVERIFY(legacy.open(false));
+        QVERIFY(!legacy.sender.supportsEnhancedTransfer() && !legacy.receiver.supportsEnhancedTransfer());
+        QSignalSpy unsupported(&legacy.sender, &SessionData::notice);
+        legacy.sender.offerDirectory(a.dir.path());
+        QVERIFY(!unsupported.isEmpty());
+        QCOMPARE(legacy.sender.fileState(), SessionData::NoFile);
+        QVERIFY(writeFile(part, original));
+        legacy.sender.offerFile(source);
+        QTRY_COMPARE(legacy.receiver.fileState(), SessionData::Offered);
+        legacy.receiver.acceptFile(target);
+        QTRY_COMPARE(legacy.sender.fileState(), SessionData::NoFile);
+        QCOMPARE(readFile(target), bytes);
+        QCOMPARE(readFile(part), original);
+        QSignalSpy copies(&legacy.receiver, &SessionData::clipboardText);
+        legacy.receiver.enableClipboard(true);
+        legacy.sender.enableClipboard(true);
+        QTRY_VERIFY(legacy.sender.clipboardEnabled() && legacy.receiver.clipboardEnabled());
+        const auto text = QStringLiteral("旧协议剪贴板");
+        legacy.sender.copyText(text);
+        QTRY_COMPARE(copies.size(), 1);
+        QCOMPARE(copies.first().first().toString(), text);
+        QTRY_VERIFY(!legacy.sender.clipboardPending());
+    }
+
+    void directoryRecursiveTransfer()
+    {
+        const auto noMedia = [] { return VideoCodecCapabilities{}; };
+        Node a({}, noMedia), b({}, noMedia);
+        a.trust(b);
+        b.trust(a);
+        const QDir src(QDir(a.dir.path()).canonicalPath() + QStringLiteral("/资料"));
+        const QDir local(QDir(b.dir.path()).canonicalPath());
+        const QDir dst(local.filePath("received"));
+        const QString textName = QStringLiteral("a/层/说明.txt"), zeroName = QStringLiteral("a/零.txt");
+        const QString largeName = QStringLiteral("z-large.bin");
+        const auto large = transferBytes();
+        const auto text = QStringLiteral("项目资料\n").toUtf8();
+        const QByteArray splitName("two segments");
+        const auto precedingBytes = text.size() + splitName.size();
+        QVERIFY(src.mkpath(QStringLiteral("a/层")) && src.mkpath("empty"));
+        QVERIFY(writeFile(src.filePath(textName), text));
+        QVERIFY(writeFile(src.filePath(zeroName), {}));
+        QVERIFY(writeFile(src.filePath(largeName), large));
+        QVERIFY(writeFile(src.filePath("a\\wire.txt"), splitName));
+        const QDir outside(local.filePath("outside"));
+        QVERIFY(outside.mkpath("."));
+        const auto secret = outside.filePath("private.txt");
+        QVERIFY(writeFile(secret, "private"));
+        const bool fileLink = makeTestLink(secret, src.filePath("file-link"), false);
+        const bool dirLink = makeTestLink(outside.path(), src.filePath("dir-link"), true);
+#ifndef Q_OS_WIN
+        QVERIFY(fileLink && dirLink);
+#else
+        // 无创建符号链接权限的 Windows 仍覆盖 Qt 所识别的文件和目录快捷方式。
+        QVERIFY(fileLink || QFile::link(secret, src.filePath("file-link.lnk")));
+        QVERIFY(dirLink || QFile::link(outside.path(), src.filePath("dir-link.lnk")));
+#endif
+        const auto finalLarge = dst.filePath(largeName), part = finalLarge + ".wwmm-part";
+        qint64 interrupted = 0;
+        constexpr int items = 7;
+        // 先完整复制，再在覆盖既有目标时断链，最后从同一个子文件的前缀恢复。
+        for (int pass = 0; pass < 3; ++pass) {
+            SessionDataTestLink link(a, b);
+            QVERIFY(link.open());
+            if (pass == 1) {
+                QVERIFY(writeFile(finalLarge, "previous version"));
+                connect(&link.receiver, &SessionData::progressChanged, &link.receiver, [&] {
+                    if (!interrupted && link.receiver.currentEntryPath() == largeName &&
+                        link.receiver.progress() >= precedingBytes + 48 * 1024) {
+                        interrupted = link.receiver.progress() - precedingBytes;
+                        link.sender.reset();
+                    }
+                });
+            }
+            link.sender.offerDirectory(src.path());
+            QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+            QVERIFY(link.sender.isDirectoryTransfer() && link.receiver.isDirectoryTransfer());
+            QCOMPARE(link.receiver.fileName(), QStringLiteral("资料"));
+            QCOMPARE(link.receiver.fileSize(), large.size() + precedingBytes);
+            QCOMPARE(link.receiver.directoryItemCount(), items);
+            QCOMPARE(link.receiver.completedItemCount(), 0);
+            link.receiver.acceptDirectory(dst.path());
+            if (pass == 1) {
+                QTRY_VERIFY(interrupted > 0 && !link.receiver.ready());
+                QCOMPARE(QFileInfo(part).size(), interrupted);
+                QVERIFY(interrupted < large.size());
+                QCOMPARE(readFile(finalLarge), QByteArray("previous version"));
+                continue;
+            }
+            QTRY_COMPARE(link.sender.fileState(), SessionData::NoFile);
+            for (auto *side : {&link.receiver, &link.sender}) {
+                QCOMPARE(side->fileState(), SessionData::NoFile);
+                QCOMPARE(side->directoryItemCount(), items);
+                QCOMPARE(side->completedItemCount(), side->directoryItemCount());
+                QCOMPARE(side->resumedBytes(), pass == 2 ? interrupted : 0);
+            }
+            QCOMPARE(readFile(finalLarge), large);
+            QCOMPARE(readFile(dst.filePath(textName)), text);
+            QCOMPARE(readFile(dst.filePath("a/wire.txt")), splitName);
+            QVERIFY(QFileInfo(dst.filePath(zeroName)).isFile());
+            QCOMPARE(QFileInfo(dst.filePath(zeroName)).size(), 0);
+            QVERIFY(QFileInfo(dst.filePath("empty")).isDir() && QDir(dst.filePath("empty")).isEmpty());
+            QVERIFY(!QFileInfo::exists(part));
+            for (auto name : {"dir-link", "file-link", "dir-link.lnk", "file-link.lnk", "private.txt"})
+                QVERIFY(!QFileInfo::exists(dst.filePath(name)) && !QFileInfo(dst.filePath(name)).isSymLink());
+        }
+
+        SessionDataTestLink link(a, b);
+        QVERIFY(link.open());
+        const auto emptyRoot = local.filePath("empty-root");
+        link.sender.offerDirectory(src.filePath("empty"));
+        QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+        QCOMPARE(link.receiver.directoryItemCount(), 0);
+        link.receiver.acceptDirectory(emptyRoot);
+        QTRY_COMPARE(link.sender.fileState(), SessionData::NoFile);
+        QVERIFY(QFileInfo(emptyRoot).isDir() && QDir(emptyRoot).isEmpty());
+
+        auto *peer = link.sender.findChild<TrustedChannel *>();
+        QVERIFY(peer);
+        QSignalSpy notices(&link.receiver, &SessionData::notice);
+        QSignalSpy replies(peer, &TrustedChannel::message);
+        const auto id = QUuid::createUuid().toRfc4122();
+        const auto offer = "F" + id + transferNumber(quint64(0)) + transferNumber(quint32(1));
+        QVERIFY(peer->send(offer + "../bad-root"));
+        QTRY_VERIFY(replies.contains({QByteArray("X") + id}));
+        QCOMPARE(link.receiver.fileState(), SessionData::NoFile);
+        QVERIFY(!notices.isEmpty());
+
+        const auto escaped = local.filePath("escape.txt");
+        const auto absolute = outside.filePath("absolute");
+        const auto zero = transferNumber(quint64(0));
+        QList<QByteArray> entries{"N" + id + zero + "../escape.txt", "M" + id + absolute.toUtf8()};
+        if (dirLink) {
+            QVERIFY(makeTestLink(outside.path(), dst.filePath("redirect"), true));
+            entries << "M" + id + "redirect/new-dir" << "N" + id + zero + "redirect/file";
+        }
+        if (fileLink) {
+            QVERIFY(makeTestLink(secret, dst.filePath("existing"), false));
+            QVERIFY(makeTestLink(secret, dst.filePath("partial.wwmm-part"), false));
+            entries << "N" + id + zero + "existing" << "N" + id + zero + "partial";
+        }
+        for (const auto &frame : entries) {
+            notices.clear();
+            replies.clear();
+            QVERIFY(peer->send(offer + "root"));
+            QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+            link.receiver.acceptDirectory(dst.path());
+            QTRY_VERIFY(replies.contains({QByteArray("A") + id}));
+            QVERIFY(peer->send(frame));
+            QTRY_VERIFY(replies.contains({QByteArray("X") + id}));
+            QCOMPARE(link.receiver.fileState(), SessionData::NoFile);
+            QVERIFY(!notices.isEmpty());
+            QVERIFY(!QFileInfo::exists(escaped) && !QFileInfo::exists(escaped + ".wwmm-part"));
+            QCOMPARE(outside.entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList{"private.txt"});
+            QCOMPARE(readFile(secret), QByteArray("private"));
+        }
+        if (dirLink) {
+            replies.clear();
+            QVERIFY(peer->send(offer + "root"));
+            QTRY_COMPARE(link.receiver.fileState(), SessionData::Offered);
+            link.receiver.acceptDirectory(dst.filePath("redirect/nested"));
+            QTRY_VERIFY(replies.contains({QByteArray("X") + id}));
+            QCOMPARE(link.receiver.fileState(), SessionData::NoFile);
+            QVERIFY(!QFileInfo::exists(outside.filePath("nested")));
+        }
+    }
+
     void officeSession()
     {
         Node viewer, host;
@@ -1062,6 +2466,165 @@ class DesktopTest final : public QObject
         QCOMPARE(host.store.preferredDisplay(viewer.store.publicKey()), QStringLiteral("panel-b"));
         host.session.stop();
         QTRY_COMPARE(viewer.session.state(), DesktopSession::Idle);
+    }
+
+    void directEndpointSessionAndPrivateScope()
+    {
+        const auto capabilities = [] { return VideoCodecCapabilities{true, true, true, true}; };
+        Node viewer(loop(), capabilities), host(loop(), capabilities);
+        viewer.probe.setReceiving(false);
+        viewer.probe.setScope(NetworkScope::PrivateRouted);
+        host.probe.setScope(NetworkScope::PrivateRouted);
+        QVERIFY(!host.probe.endpoints().isEmpty());
+        const auto listener = host.probe.endpoints().first();
+        const Endpoint endpoint{listener.link.address, listener.port};
+        const auto hostKey = host.store.publicKey();
+        auto &view = viewer.session, &share = host.session;
+        view.viewEndpoint(hostKey, endpoint, true);
+        QCOMPARE(view.state(), DesktopSession::Idle);
+        viewer.trust(host);
+        host.trust(viewer);
+        for (auto scope : {NetworkScope::DirectLinkOnly, NetworkScope::PrivateRouted}) {
+            viewer.probe.setScope(scope);
+            view.viewEndpoint(hostKey, {QHostAddress("8.8.8.8"), endpoint.port}, true);
+            view.viewEndpoint(hostKey, {QHostAddress("::ffff:127.0.0.1"), endpoint.port}, true);
+            QCOMPARE(view.state(), DesktopSession::Idle);
+        }
+        view.setRemoteCursorVisible(false);
+        view.viewEndpoint(hostKey, endpoint, true);
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QVERIFY(share.interactive() && !share.dataLink().ready());
+        share.accept();
+        share.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}, {2, "副屏", {1080, 1920}, false, "side"}});
+        QTRY_COMPARE(view.displayId(), 1u);
+        QCOMPARE(view.state(), DesktopSession::Viewing);
+        QCOMPARE(view.peerKey(), hostKey);
+        QCOMPARE(view.connectionStats().tlsVersion, QStringLiteral("TLS 1.3"));
+        QCOMPARE(view.connectionStats().peer, endpoint);
+        QCOMPARE(view.displays().size(), 2);
+        for (auto *session : {&view, &share}) {
+            QVERIFY(session->extended() && session->richMedia() && session->canSetRemoteCursor());
+            QVERIFY(session->supportsRttProbe() && session->frameRateProtocol() && session->codecProtocol());
+            QVERIFY(session->supportsHevc() && session->supportsChroma444());
+            QCOMPARE(session->codec(), VideoCodec::HEVC);
+        }
+        QVERIFY(!share.captureCursorVisible());
+        QSignalSpy frames(&view, &DesktopSession::frame);
+        const auto picture = hevcKeyframe();
+        const auto stamp = rtpTime(videoClockUs());
+        share.sendFrame(picture, stamp, true);
+        QTRY_COMPARE(frames.size(), 1);
+        QCOMPARE(frames.first()[1].toUInt(), stamp);
+        const auto received = frames.first()[0].toByteArray();
+        QCOMPARE(nalUnits(received), nalUnits(picture));
+        view.picturePresented();
+        QSignalSpy keys(&share, &DesktopSession::inputReceived);
+        const auto key = keyEvent(InputKind::KeyDown, 4, 0, 'A');
+        view.sendInput(key);
+        QTRY_VERIFY(!keys.isEmpty() && keys.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
+        QCOMPARE(keys.last()[0].value<InputEvent>().key, key.key);
+
+        auto &sender = view.dataLink(), &receiver = share.dataLink();
+        QTRY_VERIFY(sender.ready() && receiver.ready());
+        QVERIFY(sender.supportsImages());
+        sender.enableClipboard(true);
+        receiver.enableClipboard(true);
+        QTRY_VERIFY(sender.clipboardEnabled() && receiver.clipboardEnabled());
+        QSignalSpy copies(&receiver, &SessionData::clipboardText);
+        const auto text = QStringLiteral("手动地址直连");
+        sender.copyText(text);
+        QTRY_COMPARE(copies.size(), 1);
+        QCOMPARE(copies.first()[0].toString(), text);
+        view.enableSound(true);
+        share.enableSound(true);
+        QTRY_VERIFY(view.sound() && share.sound());
+        QTRY_VERIFY(view.connectionStats().rttMs);
+        view.chooseFrameRate(120);
+        QTRY_COMPARE(view.frameRate(), 120);
+        QVERIFY(share.reduceQuality());
+        QTRY_VERIFY(view.connectionStats().adaptiveReduced);
+        viewer.probe.setScope(NetworkScope::DirectLinkOnly);
+        QCOMPARE(view.state(), DesktopSession::Idle);
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QVERIFY(!sender.ready() && !receiver.ready());
+    }
+
+    void routedTransportBoundaries()
+    {
+        auto links = systemLanAddresses();
+        links.removeIf([](const LanAddress &link) { return !isPrivateAddress(link.address) || link.address.isLinkLocal(); });
+        if (links.isEmpty())
+            QSKIP("没有可绑定的私网单播接口");
+        auto link = links.first();
+        const bool v4 = link.address.protocol() == QAbstractSocket::IPv4Protocol;
+        link.prefixLength = v4 ? 32 : 128;
+        Endpoint remote{QHostAddress(v4 ? "100.64.13.7" : "fd21:ab::7"), 52183};
+        if (remote.address == link.address)
+            remote.address = QHostAddress(v4 ? "10.20.3.7" : "fd21:af::7");
+        const Endpoint publicPeer{QHostAddress(v4 ? "203.0.113.9" : "2001:db8::9"), remote.port};
+        Node viewer({link}), host;
+        viewer.trust(host);
+        int connections = 0;
+        connect(&viewer.session, &DesktopSession::changed, this, [&] {
+            // 路由通过后立即取消，测试不向真实网络中的目标发送请求。
+            if (viewer.session.state() == DesktopSession::Connecting) {
+                ++connections;
+                viewer.session.stop();
+            }
+        });
+        for (auto scope : {NetworkScope::DirectLinkOnly, NetworkScope::PrivateRouted}) {
+            const bool routed = scope == NetworkScope::PrivateRouted;
+            viewer.probe.setScope(scope);
+            VideoLink video(true);
+            QVERIFY(video.bind(link, scope));
+            const QByteArray keys(60, 'k');
+            QVERIFY(!video.connectPeer(publicPeer, keys));
+            QCOMPARE(video.connectPeer(remote, keys), routed);
+            SessionData data(viewer.store, nullptr);
+            QVERIFY(data.listen(link, publicPeer.address, host.store.publicKey(), true, scope).isEmpty());
+            QCOMPARE(!data.listen(link, remote.address, host.store.publicKey(), true, scope).isEmpty(), routed);
+            viewer.session.viewEndpoint(host.store.publicKey(), publicPeer, true);
+            QCOMPARE(connections, 0);
+            viewer.session.viewEndpoint(host.store.publicKey(), remote, true);
+            QCOMPARE(connections, routed ? 1 : 0);
+            QCOMPARE(viewer.session.state(), DesktopSession::Idle);
+        }
+    }
+
+    void legacyEndpointSession()
+    {
+        Node viewer, host;
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto link = loop().first();
+        QTcpServer legacy;
+        QVERIFY(legacy.listen(link.address, 0));
+        connect(&legacy, &QTcpServer::newConnection, this, [&] {
+            auto *socket = legacy.nextPendingConnection();
+            auto read = [&, socket] {
+                if (socket->peek(4) == "WMV3") {
+                    socket->read(4);
+                    socket->disconnect(&legacy);
+                    emit host.probe.desktopRequested(socket, link);
+                } else if (socket->bytesAvailable() >= probeMessageSize) {
+                    socket->write(probeReply(socket->readAll(), localOS()));
+                    socket->disconnectFromHost();
+                }
+            };
+            connect(socket, &QTcpSocket::readyRead, &legacy, read);
+            read();
+        });
+        viewer.session.viewEndpoint(host.store.publicKey(), {link.address, legacy.serverPort()}, true);
+        QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
+        QVERIFY(!host.session.extended());
+        host.session.accept();
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        QVERIFY(viewer.session.interactive() && !viewer.session.extended());
+        QSignalSpy frames(&viewer.session, &DesktopSession::frame);
+        host.session.sendFrame(fixture(), 90000, true);
+        QTRY_COMPARE(frames.size(), 1);
+        viewer.session.stop();
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
     }
 
     void noTrustNoScreen()

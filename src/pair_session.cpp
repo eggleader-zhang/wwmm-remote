@@ -1,4 +1,5 @@
 #include "pair_session.h"
+#include <QScopeGuard>
 #include <QTimer>
 #include <QtEndian>
 #include <openssl/err.h>
@@ -6,6 +7,12 @@
 
 namespace wwmm
 {
+struct PairCredentials {
+    bssl::UniquePtr<SSL_CTX> tls;
+    QByteArray serverIdentity;
+    bool server;
+};
+
 namespace
 {
 auto bytes(const QByteArray &value)
@@ -18,14 +25,22 @@ constexpr char exporter[] = "EXPORTER-WWMM-pairing-v2";
 const auto invalid = QT_TRANSLATE_NOOP("wwmm::PairSession", "配对验证未通过，请核对设备和配对码。");
 } // namespace
 
-PairContext pairingContext(const QString &code, const QByteArray &serverKey, bool server)
+bool validPairCode(const QString &code)
 {
-    if (serverKey.size() != 32 || code.size() != 8)
-        return {};
+    if (code.size() != 8)
+        return false;
     for (QChar c : code)
         if (c < u'0' || c > u'9')
-            return {};
-    const auto pass = code.toLatin1();
+            return false;
+    return true;
+}
+
+PairContext pairingContext(const QString &code, const QByteArray &serverKey, bool server)
+{
+    if (serverKey.size() != 32 || !validPairCode(code))
+        return {};
+    auto pass = code.toLatin1();
+    const auto wipePass = qScopeGuard([&] { OPENSSL_cleanse(pass.data(), size_t(pass.size())); });
     struct Secrets {
         uint8_t w0[32], w1[32], record[65];
         ~Secrets()
@@ -43,21 +58,27 @@ PairContext pairingContext(const QString &code, const QByteArray &serverKey, boo
                : SSL_CREDENTIAL_new_spake2plusv1_client(
                      context, sizeof(context) - 1, clientId, sizeof(clientId) - 1, bytes(serverKey),
                      serverKey.size(), 1, secret.w0, sizeof(secret.w0), secret.w1, sizeof(secret.w1)));
-    PairContext ctx(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
     if (!ctx || !cred || !SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) ||
         !SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) ||
         !SSL_CTX_add1_credential(ctx.get(), cred.get()))
         return {};
     SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx.get(), SSL_OP_NO_TICKET);
-    return ctx;
+    return std::make_shared<PairCredentials>(PairCredentials{std::move(ctx), serverKey, server});
 }
 
 PairSession::PairSession(QTcpSocket *socket, const PairContext &ctx, DeviceStore &store, QString name,
                          QByteArray expected, Save save, QObject *parent)
-    : QObject(parent), socket_(socket), tls_(SSL_new(ctx.get())), store_(store), localName_(std::move(name)),
-      expected_(std::move(expected)), save_(std::move(save)), next_(expected_.isEmpty() ? 'C' : 'S')
+    : QObject(parent), socket_(socket), tls_(SSL_new(ctx->tls.get())), store_(store), localName_(std::move(name)),
+      expected_(std::move(expected)), serverIdentity_(ctx->serverIdentity), save_(std::move(save)), next_(ctx->server ? 'C' : 'S')
 {
+    if (tls_) {
+        if (ctx->server)
+            SSL_set_accept_state(tls_.get());
+        else
+            SSL_set_connect_state(tls_.get());
+    }
     socket_->setParent(this);
     socket_->setReadBufferSize(65536);
     connect(socket_, &QTcpSocket::readyRead, this, &PairSession::pump);
@@ -71,8 +92,15 @@ PairSession::PairSession(QTcpSocket *socket, const PairContext &ctx, DeviceStore
     QTimer::singleShot(12000, this, [this] { stop(tr("配对连接超时。")); });
 }
 
+PairSession::~PairSession()
+{
+    OPENSSL_cleanse(binding_.data(), size_t(binding_.size()));
+}
+
 void PairSession::start()
 {
+    if (ended_ || (tls_ && SSL_get_rbio(tls_.get())))
+        return;
     bssl::UniquePtr<BIO> input(BIO_new(BIO_s_mem())), output(BIO_new(BIO_s_mem()));
     if (!tls_ || !input || !output) {
         stop(tr("无法初始化加密连接。"));
@@ -80,14 +108,9 @@ void PairSession::start()
     }
     BIO_set_mem_eof_return(input.get(), -1);
     SSL_set_bio(tls_.get(), input.release(), output.release());
-    if (expected_.isEmpty()) {
-        SSL_set_accept_state(tls_.get());
-    } else {
-        SSL_set_connect_state(tls_.get());
-        if (socket_->write("WMP2", 4) != 4) {
-            stop(tr("无法连接到对方。"));
-            return;
-        }
+    if (!SSL_is_server(tls_.get()) && socket_->write("WMP2", 4) != 4) {
+        stop(tr("无法连接到对方。"));
+        return;
     }
     pump();
 }
@@ -109,12 +132,12 @@ void PairSession::pump()
     if (ended_ || !tls_ || !SSL_get_rbio(tls_.get()))
         return;
     auto wire = socket_->readAll();
-    bytesIn_ += int(wire.size());
-    if (bytesIn_ > 98304 || (!wire.isEmpty() && BIO_write(SSL_get_rbio(tls_.get()), wire.data(),
-                                                          int(wire.size())) != wire.size())) {
+    if (wire.size() > 98304 - bytesIn_ || (!wire.isEmpty() && BIO_write(SSL_get_rbio(tls_.get()), wire.data(),
+                                                                       int(wire.size())) != wire.size())) {
         stop(tr(invalid));
         return;
     }
+    bytesIn_ += int(wire.size());
     if (!secured_) {
         ERR_clear_error();
         const int ret = SSL_do_handshake(tls_.get());
@@ -135,7 +158,7 @@ void PairSession::pump()
             return;
         }
         secured_ = true;
-        if (!expected_.isEmpty() && !sendFrame(proof('C'))) {
+        if (!SSL_is_server(tls_.get()) && !sendFrame(proof('C'))) {
             stop(tr(invalid));
             return;
         }
@@ -181,15 +204,19 @@ bool PairSession::sendFrame(const QByteArray &data)
 QByteArray PairSession::signedData(char role, const QByteArray &client, const QByteArray &server,
                                    const QByteArray &name) const
 {
-    return QByteArray("WWMM pair proof v2") + role + binding_ + client + server + name;
+    QByteArray result;
+    result.reserve(19 + binding_.size() + client.size() + server.size() + name.size());
+    result.append("WWMM pair proof v2").append(role).append(binding_).append(client).append(server).append(name);
+    return result;
 }
 QByteArray PairSession::proof(char role) const
 {
     const auto &own = store_.publicKey();
     const auto name = localName_.toUtf8();
-    const auto msg =
-        role == 'C' ? signedData(role, own, expected_, name) : signedData(role, peerKey_, own, name);
+    auto msg =
+        role == 'C' ? signedData(role, own, serverIdentity_, name) : signedData(role, peerKey_, own, name);
     const auto signature = store_.sign(msg);
+    OPENSSL_cleanse(msg.data(), size_t(msg.size()));
     return signature.size() == 64 ? QByteArray(1, role) + own + name + signature : QByteArray{};
 }
 bool PairSession::readProof(const QByteArray &frame, char role)
@@ -200,8 +227,11 @@ bool PairSession::readProof(const QByteArray &frame, char role)
     const auto name = frame.mid(33, frame.size() - 97);
     const auto display = QString::fromUtf8(name);
     const auto &own = store_.publicKey();
-    const auto msg = role == 'C' ? signedData(role, key, own, name) : signedData(role, own, key, name);
-    if (key == own || (role == 'S' && key != expected_) || display.toUtf8() != name ||
+    auto msg = role == 'C' ? signedData(role, key, own, name) : signedData(role, own, key, name);
+    const auto wipe = qScopeGuard([&] { OPENSSL_cleanse(msg.data(), size_t(msg.size())); });
+    // 探测返回的身份仅用于 SPAKE2+ 派生，双方公钥和名称都须通过本次 TLS 导出值绑定的签名验证。
+    if (key == own || (!expected_.isEmpty() && key != expected_) || (role == 'S' && key != serverIdentity_) ||
+        display.toUtf8() != name ||
         !validDeviceName(display) || !DeviceStore::verify(key, msg, frame.last(64)))
         return false;
     peerKey_ = key;
@@ -240,7 +270,8 @@ void PairSession::end(bool success, const QString &reason)
     if (ended_)
         return;
     ended_ = true;
-    emit finished(success, reason);
+    OPENSSL_cleanse(binding_.data(), size_t(binding_.size()));
+    binding_.clear();
     if (success) {
         socket_->disconnectFromHost();
         QTimer::singleShot(2000, this, &QObject::deleteLater);
@@ -248,5 +279,6 @@ void PairSession::end(bool success, const QString &reason)
         socket_->abort();
         deleteLater();
     }
+    emit finished(success, reason);
 }
 } // namespace wwmm

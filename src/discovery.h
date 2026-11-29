@@ -11,6 +11,7 @@ struct Advertisement {
     QString instance;
     LocalEndpoint local;
     ServiceFields fields;
+    bool awaitingCapabilities = false;
 };
 enum class DesktopAccess { Incompatible, Unspecified, ViewOnly, Control };
 struct NearbyDevice {
@@ -27,6 +28,9 @@ struct NearbyDevice {
     bool cursorVisibility = false;
     bool rttProbe = false;
     bool frameRateControl = false;
+    bool hevc = false;
+    bool hevc444 = false;
+    bool codecNegotiation = false;
     // Missing DNS-SD hints still allow an explicit, authenticated session request.
     bool canRequestDesktop(bool withInput) const
     {
@@ -67,6 +71,7 @@ public:
 
 private:
     void refreshOn(const QList<LanAddress> &links);
+    QList<Advertisement> advertisements() const;
     void resolved(unsigned index, const QString &instance, quint16 port, const ServiceFields &fields);
     LanProbe &probe_;
     QByteArray key_;
@@ -78,6 +83,7 @@ private:
     QMap<QPair<unsigned, QString>, NearbyDevice> seen_;
     mutable std::optional<QMap<QByteArray, NearbyDevice>> byKey_;
     QString issue_;
+    bool capabilitiesReady_ = false, hevc_ = false, hevc444_ = false;
     QElapsedTimer started_;
 };
 } // namespace wwmm

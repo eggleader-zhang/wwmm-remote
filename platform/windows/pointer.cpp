@@ -60,7 +60,7 @@ HRESULT DesktopPointer::update(IDXGIOutputDuplication *dup, const DXGI_OUTDUPL_F
 {
     if (info.LastMouseUpdateTime.QuadPart) {
         position_ = info.PointerPosition.Position;
-        visible_ = info.PointerPosition.Visible;
+        visible_ = info.PointerPosition.Visible != FALSE;
     }
     if (!info.PointerShapeBufferSize)
         return S_OK;
@@ -73,6 +73,9 @@ HRESULT DesktopPointer::update(IDXGIOutputDuplication *dup, const DXGI_OUTDUPL_F
     if (FAILED(hr))
         return hr;
     const bool mono = s.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
+    if (mono ? (s.Height % 2 != 0) : (s.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
+                                     s.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR))
+        return E_INVALIDARG;
     originalW_ = s.Width;
     originalH_ = mono ? s.Height / 2 : s.Height;
     kind_ = s.Type;

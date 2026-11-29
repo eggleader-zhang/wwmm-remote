@@ -298,6 +298,7 @@ struct DesktopControls::Callbacks {
     std::atomic<quint32> displayedStamp{0};
     std::optional<quint32> receivedStamp, capturedStamp;
     std::atomic_bool needsIdr{false}, firstPicture{true};
+    std::atomic_uint formatGeneration{0};
     int failedFrameRate = 0;
     QElapsedTimer presentationStall;
 
@@ -321,11 +322,11 @@ struct DesktopControls::Callbacks {
     static MediaError error(std::shared_ptr<Callbacks> gate)
     {
         return [gate](QString error) {
-            post(gate, [gate, error](DesktopControls *ui) {
-                if (gate->failedFrameRate)
+            post(gate, [gate, error, generation = gate->formatGeneration.load()](DesktopControls *ui) {
+                if (gate->failedFrameRate || gate->formatGeneration != generation)
                     return;
                 gate->failedFrameRate = ui->session_.frameRate();
-                if (!ui->session_.reduceFrameRate() && !ui->session_.reduceQuality())
+                if (!ui->session_.recoverVideo(error))
                     ui->session_.stop(error);
             });
         };
@@ -470,11 +471,13 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         const bool outstanding = gate->firstPicture || *gate->receivedStamp != gate->displayedStamp.load();
         if (!count && outstanding && !viewer_->isMinimized()) {
             session_.refreshVideo();
-            if (session_.frameRate() > videoFps) {
+            if (session_.frameRate() > videoFps || session_.codecProtocol()) {
                 if (!gate->presentationStall.isValid())
                     gate->presentationStall.start();
-                else if (gate->presentationStall.elapsed() > 6500)
-                    session_.reduceFrameRate();
+                else if (gate->presentationStall.elapsed() > (session_.codec() == VideoCodec::HEVC ? 900 : 6500)) {
+                    gate->presentationStall.restart();
+                    session_.recoverVideo();
+                }
             }
         } else
             gate->presentationStall.invalidate();
@@ -486,8 +489,10 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     });
     connect(&session, &DesktopSession::frame, this, [this](const QByteArray &frame, quint32 time) {
         if (player_) {
+            if (!callbacks_->receivedStamp)
+                callbacks_->presentationStall.start();
             if (!callbacks_->receivedStamp || !viewer_->inputSurface()->hasPictureSize())
-                viewer_->inputSurface()->setPictureSize(h264PictureSize(frame));
+                viewer_->inputSurface()->setPictureSize(videoPictureSize(frame, session_.codec()));
             callbacks_->receivedStamp = time;
             if (!frameTimer_.isActive()) {
                 frameClock_.start();
@@ -772,10 +777,21 @@ void DesktopControls::updateHostDisplays()
 
 void DesktopControls::switchDisplay(bool formatOnly)
 {
-    // 只改变帧率时保留原生显示表面的最后一帧，等待新编码器的关键帧。
-    if (formatOnly && session_.frameRateProtocol() && player_ && !callbacks_->failedFrameRate &&
-        playerQuality_ == session_.quality())
-        return;
+    // 切编码或帧率时保留原生表面上的最后一帧，接下来只接受新边界后的关键帧。
+    if (formatOnly && session_.frameRateProtocol() && player_ && playerQuality_ == session_.quality()) {
+        if (playerCodec_ != session_.codec() || playerChroma_ != session_.chroma()) {
+            if (player_->setVideoFormat(session_.codec(), session_.chroma())) {
+                ++callbacks_->formatGeneration;
+                playerCodec_ = session_.codec();
+                playerChroma_ = session_.chroma();
+                callbacks_->failedFrameRate = 0;
+                callbacks_->receivedStamp.reset();
+                callbacks_->presentationStall.invalidate();
+                return;
+            }
+        } else if (!callbacks_->failedFrameRate)
+            return;
+    }
     retireMedia(formatOnly);
     if (session_.state() == DesktopSession::Sharing) {
         if (privacyBar_)
@@ -858,13 +874,15 @@ void DesktopControls::startCapture()
         },
         [gate](QString error) {
             Callbacks::post(gate, [gate, error](DesktopControls *ui) {
+                if (ui->session_.reduceFrameRate() || ui->session_.reduceVideoFormat(error))
+                    return;
                 QTimer::singleShot(280, ui, [ui, gate, error] {
-                    if (ui->callbacks_ != gate || ui->session_.reduceFrameRate())
+                    if (ui->callbacks_ != gate)
                         return;
                     const auto displays = desktopDisplays();
                     if (ui->session_.extended() && displays != ui->session_.displays())
                         ui->session_.updateHostDisplays(displays, true);
-                    else if (!ui->session_.reduceQuality())
+                    else if (!ui->session_.recoverVideo(error))
                         ui->session_.stop(error);
                 });
             });
@@ -875,7 +893,7 @@ void DesktopControls::startCapture()
             Callbacks::post(gate, [activeFps, reason](DesktopControls *ui) {
                 ui->session_.reportFrameRateFallback(activeFps, reason);
             });
-        });
+        }, session_.codec(), session_.chroma());
 }
 
 void DesktopControls::openViewer()
@@ -963,6 +981,8 @@ void DesktopControls::sendRemoteShortcut(RemoteShortcut shortcut)
 void DesktopControls::startPlayer()
 {
     playerQuality_ = session_.quality();
+    playerCodec_ = session_.codec();
+    playerChroma_ = session_.chroma();
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
     player_ = playDesktop(
         viewer_->videoView(),
@@ -981,7 +1001,7 @@ void DesktopControls::startPlayer()
                     }
                 });
         },
-        Callbacks::error(gate));
+        Callbacks::error(gate), playerCodec_, playerChroma_);
     player_->setFrameRate(session_.frameRate());
     player_->setViewport(viewer_->inputSurface()->viewport());
 }

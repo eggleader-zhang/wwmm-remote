@@ -6,19 +6,23 @@
 #include <QThread>
 #include <QTimer>
 #include <memory>
+#include <optional>
 
 class QTcpServer;
 
 namespace wwmm {
+std::optional<QString> sanitizeRelativeTransferPath(const QString &raw);
+
 // A separate, session-bound TLS socket carries clipboard and file traffic in both directions.
 class SessionData final : public QObject {
     Q_OBJECT
   public:
     explicit SessionData(DeviceStore &store, QObject *parent);
     ~SessionData() override;
-    QByteArray listen(const LanAddress &link, QHostAddress peer, QByteArray key, bool rich = false);
+    QByteArray listen(const LanAddress &link, QHostAddress peer, QByteArray key, bool rich = false,
+                      NetworkScope scope = NetworkScope::DirectLinkOnly, bool enhanced = false);
     void join(const LanAddress &link, QHostAddress peer, QByteArray key, const QByteArray &offer,
-              bool rich = false);
+              bool rich = false, NetworkScope scope = NetworkScope::DirectLinkOnly, bool enhanced = false);
     void reset();
 
     bool ready() const { return bound_; }
@@ -64,8 +68,17 @@ class SessionData final : public QObject {
 
     qint64 progress() const { return progress_; }
 
+    bool supportsEnhancedTransfer() const { return enhanced_; }
+    qint64 resumedBytes() const { return resumedBytes_; }
+    bool isDirectoryTransfer() const { return directory_; }
+    int directoryItemCount() const { return itemCount_; }
+    int completedItemCount() const { return completed_; }
+    QString currentEntryPath() const { return entryPath_; }
+
     void offerFile(const QString &path);
     void acceptFile(const QString &path);
+    void offerDirectory(const QString &directoryPath);
+    void acceptDirectory(const QString &targetDirectoryPath);
     void cancelFile();
   signals:
     void changed();
@@ -77,6 +90,7 @@ class SessionData final : public QObject {
     void notice(const QString &message);
 
   private:
+    friend struct SessionDataTestLink;
     struct Disk;
 
     struct DiskResult {
@@ -91,7 +105,16 @@ class SessionData final : public QObject {
     void handle(const QByteArray &frame);
     void handleFile(const QByteArray &frame);
     void tick();
-    void clearFile();
+    enum class Phase { Offer, Entries, FileAccept, ResumeReply, Positioning, Data, DirectoryAck, FileAck, FinishAck };
+    void beginTransfer(FileState state, QByteArray id, bool directory);
+    void clearFile(bool discardPart = false);
+    void receiveOffer(const QByteArray &frame);
+    void nextEntry();
+    void receiveEntry(const QByteArray &frame);
+    void prepareTarget(const QString &path);
+    void acceptOffset(quint64 offset, const QByteArray &digest);
+    void applyOffset(quint64 offset);
+    void completeTransfer();
     void clearClipboard();
     quint64 beginCopy(bool image);
     void handleClipboard(const QByteArray &frame);
@@ -115,7 +138,12 @@ class SessionData final : public QObject {
     QByteArray id_;
     QString name_;
     qint64 total_ = 0, progress_ = 0, awaiting_ = 0;
-    bool diskBusy_ = false, ending_ = false;
+    bool diskBusy_ = false, enhanced_ = false, directory_ = false;
+    Phase phase_ = Phase::Offer;
+    QString entryPath_;
+    qint64 entryBase_ = 0, entrySize_ = 0, requestedOffset_ = 0, resumedBytes_ = 0;
+    int itemCount_ = 0, completed_ = 0;
+    QByteArray afterResume_;
     std::shared_ptr<Disk> file_;
     QObject *diskWorker_ = nullptr;
     QThread diskThread_;

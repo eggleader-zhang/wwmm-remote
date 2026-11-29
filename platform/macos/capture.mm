@@ -72,17 +72,20 @@ class MacCapture final : public DesktopCapture
 
   public:
     MacCapture(EncodedFrame output, MediaError failure, CGDirectDisplayID selected, VideoQuality quality,
-               bool showCursor, int actualFps)
+               bool showCursor, int actualFps, VideoCodec codec, VideoChroma chroma)
     {
-        auto s = s_;
-        s->output = std::move(output);
-        s->failure = std::move(failure);
-        s->actualFps = actualFps;
-        s->requestedRate = s->bitrateLimit = qualityBitrate(quality, actualFps);
+        s_->output = std::move(output);
+        s_->failure = std::move(failure);
+        s_->actualFps = actualFps;
+        s_->requestedRate = s_->bitrateLimit = qualityBitrate(quality, actualFps, codec, chroma);
+        const std::weak_ptr<MacCaptureState> owner = s_;
         [SCShareableContent
             getShareableContentExcludingDesktopWindows:NO
                                    onScreenWindowsOnly:YES
                                      completionHandler:^(SCShareableContent *content, NSError *error) {
+                                       auto s = owner.lock();
+                                       if (!s)
+                                           return;
                                        dispatch_async(s->queue, ^{
                                          if (s->stopped)
                                              return;
@@ -117,10 +120,14 @@ class MacCapture final : public DesktopCapture
                                          cfg.queueDepth = actualFps > videoFps ? 4 : 3;
                                          cfg.showsCursor = showCursor;
                                          cfg.capturesAudio = NO;
-                                         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                                         cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+                                         if (chroma == VideoChroma::YUV444)
+                                             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                                         else {
+                                             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                                             cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+                                         }
                                          s->encoder =
-                                             std::make_unique<MacVideoEncoder>(s->output, s->failure);
+                                             std::make_unique<MacVideoEncoder>(s->output, s->failure, codec, chroma);
                                          if (!s->encoder->open(size, s->requestedRate, actualFps))
                                              return;
                                          s->sink = [WWMMScreenOutput new];
@@ -137,8 +144,8 @@ class MacCapture final : public DesktopCapture
                                              return;
                                          }
                                          [s->stream startCaptureWithCompletionHandler:^(NSError *problem) {
-                                           if (problem && !s->stopped)
-                                               s->failure(
+                                           if (auto active = owner.lock(); problem && active && !active->stopped)
+                                               active->failure(
                                                    QStringLiteral(
                                                        "屏幕采集启动失败（%1）。请检查 macOS 录屏权限。")
                                                        .arg(problem.code));
@@ -225,7 +232,8 @@ static double displayRefreshRate(CGDirectDisplayID display)
 
 std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError error, quint64 display,
                                                VideoQuality quality, bool showCursor, std::function<void()>,
-                                               int fps, std::function<void(int, QString)> frameRateFallback)
+                                               int fps, std::function<void(int, QString)> frameRateFallback,
+                                               VideoCodec codec, VideoChroma chroma)
 {
     const auto selected = display ? CGDirectDisplayID(display) : CGMainDisplayID();
     int actualFps = validFrameRate(fps) ? fps : videoFps;
@@ -237,7 +245,8 @@ std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError e
                 frameRateFallback(actualFps, QStringLiteral("当前显示器刷新率为 %1 Hz，已自动回退至 60 fps。").arg(refreshHz));
         }
     }
-    return std::make_unique<MacCapture>(std::move(output), std::move(error), selected, quality, showCursor, actualFps);
+    return std::make_unique<MacCapture>(std::move(output), std::move(error), selected, quality, showCursor,
+                                        actualFps, codec, chroma);
 }
 } // namespace wwmm
 @implementation WWMMScreenOutput

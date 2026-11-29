@@ -70,6 +70,8 @@ class DesktopControls final : public QWidget {
     QElapsedTimer lastPolish_, frameClock_;
     int presentedFps_ = 0;
     VideoQuality playerQuality_ = VideoQuality::FullHD;
+    VideoCodec playerCodec_ = VideoCodec::H264;
+    VideoChroma playerChroma_ = VideoChroma::YUV420;
     bool dragging_ = false, viewerHasPicture_ = false, macHintShown_ = false;
     std::optional<InputFocus> lastFocus_;
     bool focusPending_ = false;

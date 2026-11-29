@@ -1,6 +1,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #include "native_audio.h"
+#include <QScopeGuard>
 #include <atomic>
 
 namespace wwmm {
@@ -48,6 +49,10 @@ struct MacSoundState {
         } storage{};
 
         CMBlockBufferRef retained = nullptr;
+        const auto releaseBlock = qScopeGuard([&] {
+            if (retained)
+                CFRelease(retained);
+        });
         if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
                 sample, nullptr, &storage.list, sizeof(storage), nullptr, nullptr,
                 kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained) != noErr)
@@ -58,21 +63,23 @@ struct MacSoundState {
         if (left && storage.list.mNumberBuffers == 1 && first.mNumberChannels == 2 &&
             first.mDataByteSize >= 2 * bytes)
             pipe->capture(left, left + 1, 2, int(frames));
-        else if (left && storage.list.mNumberBuffers == 2 && storage.second.mData &&
+        else if (left && storage.list.mNumberBuffers == 2 && first.mNumberChannels == 1 &&
+                 storage.second.mNumberChannels == 1 && storage.second.mData &&
                  first.mDataByteSize >= bytes && storage.second.mDataByteSize >= bytes)
             pipe->capture(left, static_cast<const float *>(storage.second.mData), 1, int(frames));
-        if (retained)
-            CFRelease(retained);
+    }
+
+    bool enqueue(AudioQueueRef queue, AudioQueueBufferRef buffer)
+    {
+        pipe->render(static_cast<float *>(buffer->mAudioData), AudioStream::frames);
+        buffer->mAudioDataByteSize = AudioStream::frames * 2 * sizeof(float);
+        return AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr) == noErr;
     }
 
     static void refill(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer)
     {
         auto *s = static_cast<MacSoundState *>(context);
-        if (s->stopped)
-            return;
-        s->pipe->render(static_cast<float *>(buffer->mAudioData), AudioStream::frames);
-        buffer->mAudioDataByteSize = AudioStream::frames * 2 * sizeof(float);
-        if (AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr) != noErr)
+        if (!s->stopped && !s->enqueue(queue, buffer))
             s->fail(QStringLiteral("系统声音输出设备已断开。"));
     }
 };
@@ -83,10 +90,10 @@ class MacSound final : public NativeAudio {
   public:
     MacSound(bool capture, std::shared_ptr<AudioStream> pipe, std::function<void(QString)> error)
     {
-        auto s = s_;
-        s->pipe = std::move(pipe);
-        s->failure = std::move(error);
+        s_->pipe = std::move(pipe);
+        s_->failure = std::move(error);
         if (!capture) {
+            auto &s = s_;
             AudioStreamBasicDescription f{};
             f.mSampleRate = AudioStream::rate;
             f.mFormatID = kAudioFormatLinearPCM;
@@ -100,23 +107,34 @@ class MacSound final : public NativeAudio {
                 s->fail(QStringLiteral("无法打开 Mac 声音输出设备。"));
                 return;
             }
+            auto disposeQueue = qScopeGuard([&] {
+                s->stopped = true;
+                AudioQueueDispose(s->playback, true);
+                s->playback = nullptr;
+            });
             for (int i = 0; i < 2; ++i) {
                 AudioQueueBufferRef buffer = nullptr;
-                if (AudioQueueAllocateBuffer(s->playback, AudioStream::frames * f.mBytesPerFrame, &buffer) !=
-                    noErr) {
+                if (AudioQueueAllocateBuffer(s->playback, AudioStream::frames * f.mBytesPerFrame, &buffer) != noErr ||
+                    !s->enqueue(s->playback, buffer)) {
                     s->fail(QStringLiteral("无法准备声音播放缓冲。"));
                     return;
                 }
-                MacSoundState::refill(s.get(), s->playback, buffer);
             }
-            if (AudioQueueStart(s->playback, nullptr) != noErr)
+            if (AudioQueueStart(s->playback, nullptr) != noErr) {
                 s->fail(QStringLiteral("无法开始播放远端声音。"));
+                return;
+            }
+            disposeQueue.dismiss();
             return;
         }
+        const std::weak_ptr<MacSoundState> owner = s_;
         [SCShareableContent
             getShareableContentExcludingDesktopWindows:NO
                                    onScreenWindowsOnly:YES
                                      completionHandler:^(SCShareableContent *content, NSError *error) {
+                                       auto s = owner.lock();
+                                       if (!s)
+                                           return;
                                        dispatch_async(s->queue, ^{
                                          if (s->stopped)
                                              return;
@@ -150,9 +168,9 @@ class MacSound final : public NativeAudio {
                                              return;
                                          }
                                          [s->capture startCaptureWithCompletionHandler:^(NSError *problem) {
-                                           if (problem)
-                                               s->fail(QStringLiteral("无法共享系统声音（%1）。")
-                                                           .arg(problem.code));
+                                           if (auto active = owner.lock(); problem && active)
+                                               active->fail(QStringLiteral("无法共享系统声音（%1）。")
+                                                                .arg(problem.code));
                                          }];
                                        });
                                      }];

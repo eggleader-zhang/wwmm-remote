@@ -10,11 +10,14 @@ namespace wwmm {
 
 inline constexpr quint16 defaultProbePort = 52183;
 
+enum class NetworkScope : quint8 { DirectLinkOnly = 0, PrivateRouted = 1 };
+
 struct LanAddress {
     QHostAddress address;
     int prefixLength;
     unsigned int interfaceIndex;
     QString interfaceName;
+    bool pointToPoint = false;
 
     bool operator==(const LanAddress &) const = default;
 };
@@ -26,13 +29,18 @@ struct Endpoint {
     bool operator==(const Endpoint &) const = default;
 };
 
-QList<LanAddress> systemLanAddresses();
+QList<LanAddress> systemLanAddresses(NetworkScope scope = NetworkScope::DirectLinkOnly);
 std::optional<Endpoint> parseEndpoint(QString text);
 QString formatEndpoint(const Endpoint &endpoint);
+bool isPrivateAddress(const QHostAddress &address);
+bool isAllowedBindAddress(const QHostAddress &address, NetworkScope scope);
 bool isOnLink(const QHostAddress &peer, const LanAddress &link);
-std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAddress> &links);
+bool isAllowedPeer(const QHostAddress &peer, const LanAddress &link,
+                   NetworkScope scope = NetworkScope::DirectLinkOnly);
+std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAddress> &links,
+                                     NetworkScope scope = NetworkScope::DirectLinkOnly);
 QHostAddress socketAddress(QHostAddress address, const LanAddress &link);
-bool pinToLink(qintptr descriptor, const LanAddress &link);
-bool bindLanClient(QTcpSocket &socket, const LanAddress &link);
+bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);
+bool bindLanClient(QTcpSocket &socket, const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);
 
 } // namespace wwmm

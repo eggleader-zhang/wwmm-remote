@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lan_address.h"
 #include <QByteArray>
 #include <QMap>
 #include <QObject>
@@ -34,6 +35,8 @@ class DeviceStore final : public QObject
     bool setDirectAccess(const QByteArray &key, bool allow, QString &error);
     QString preferredDisplay(const QByteArray &peer) const;
     void savePreferredDisplay(const QByteArray &peer, const QString &display) const;
+    std::optional<Endpoint> savedEndpoint(const QByteArray &peer) const;
+    void saveEndpoint(const QByteArray &peer, const std::optional<Endpoint> &endpoint) const;
     const QByteArray &publicKey() const { return publicKey_; }
     const QMap<QByteArray, QString> &peers() const { return peers_; }
     QByteArray sign(const QByteArray &message) const;

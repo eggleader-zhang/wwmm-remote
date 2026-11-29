@@ -4,14 +4,17 @@
 #include "session_data.h"
 #include "audio_stream.h"
 #include "video_packets.h"
+#include "native_desktop.h"
 #include "desktop_input.h"
 #include "trusted_channel.h"
 #include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QTimer>
 #include <functional>
 #include <optional>
 
 namespace wwmm {
+class VideoLink;
 struct ConnectionStats {
     QString tlsVersion, cipherSuite;
     Endpoint peer{};
@@ -24,6 +27,8 @@ struct ConnectionStats {
     std::optional<DesktopOS> peerOS;
     bool audioEnabled = false;
     bool adaptiveReduced = false;
+    VideoCodec codec = VideoCodec::H264;
+    VideoChroma chroma = VideoChroma::YUV420;
 };
 
 class DesktopSession final : public QObject {
@@ -32,7 +37,7 @@ class DesktopSession final : public QObject {
     enum State { Idle, Connecting, Waiting, Requested, Sharing, Viewing, Interrupted };
 
     DesktopSession(LanProbe &probe, DeviceStore &store, std::function<bool(QString &)> allowInput,
-                   QObject *parent = nullptr);
+                   QObject *parent = nullptr, std::function<VideoCodecCapabilities()> probeCodecs = localVideoCapabilities);
     ~DesktopSession() override;
 
     State state() const { return state_; }
@@ -43,6 +48,7 @@ class DesktopSession final : public QObject {
     QString peerName() const;
     ConnectionStats connectionStats() const;
     void view(const NearbyDevice &peer, bool withInput = false);
+    void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false);
 
     bool interactive() const { return interactive_; }
 
@@ -55,6 +61,17 @@ class DesktopSession final : public QObject {
 
     void chooseQuality(VideoQuality quality);
     bool reduceQuality();
+
+    bool codecProtocol() const { return codecProtocol_; }
+    bool supportsHevc() const { return formatLimit_ >= Hevc420; }
+    bool supportsChroma444() const { return formatLimit_ >= Hevc444; }
+    VideoCodec codec() const { return format_ == Avc420 ? VideoCodec::H264 : VideoCodec::HEVC; }
+    VideoCodec preferredCodec() const { return preferredFormat_ == Avc420 ? VideoCodec::H264 : VideoCodec::HEVC; }
+    VideoChroma chroma() const { return format_ == Hevc444 ? VideoChroma::YUV444 : VideoChroma::YUV420; }
+    VideoChroma preferredChroma() const { return preferredFormat_ == Hevc444 ? VideoChroma::YUV444 : VideoChroma::YUV420; }
+    void chooseVideoFormat(VideoCodec codec, VideoChroma chroma);
+    bool reduceVideoFormat(const QString &reason = {});
+    bool recoverVideo(const QString &reason = {});
 
     bool frameRateProtocol() const { return frameRateProtocol_; }
     int frameRate() const { return frameRate_; }
@@ -122,7 +139,17 @@ class DesktopSession final : public QObject {
     void remoteCursorUnavailable();
 
   private:
+    friend struct DesktopTransportTest;
     struct Network;
+    using MediaFactory = std::function<VideoLink *(bool, QObject *)>;
+    MediaFactory mediaFactory_;
+    // v19 的格式按保真度排列，同一数值也是协议中的单字节标识。
+    enum Format : quint8 { Avc420, Hevc420, Hevc444 };
+    Format localFormatLimit(bool encoding) const;
+    void startControl();
+    void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint);
+    void setPeerProtocol(DesktopOS os, int version, bool withInput);
+    void applyVideoFormat(Format active, Format preferred);
     void attach(QTcpSocket *socket, const LanAddress &link, QByteArray expected, bool withInput = false);
     bool prepareNetwork();
     bool startNetwork();
@@ -170,6 +197,12 @@ class DesktopSession final : public QObject {
     bool preferCursor_ = true, captureCursor_ = true;
     bool rttProtocol_ = false;
     bool frameRateProtocol_ = false, frameRateFallbackPending_ = false;
+    bool codecProtocol_ = false, formatFallbackPending_ = false, awaitFormatBoundary_ = false;
+    Format format_ = Avc420, preferredFormat_ = Avc420, formatLimit_ = Avc420;
+    std::optional<Format> initialFormat_;
+    QFutureWatcher<VideoCodecCapabilities> capabilityProbe_;
+    QTimer firstVideoFrame_, retryVideo_;
+    int retryVideoDelay_ = 350;
     int frameRate_ = videoFps, frameRateLimit_ = videoFps, hardwareFrameRateLimit_ = 120;
     DesktopDisplay frameRateDisplay_;
     QTimer rttTimer_;
