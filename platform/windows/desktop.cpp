@@ -18,7 +18,9 @@
 #include <QtEndian>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -108,7 +110,8 @@ struct Gpu {
     explicit Gpu(bool capturing, quint64 display = 0)
     {
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI 初始化失败");
-        ComPtr<IDXGIAdapter1> selected;
+        constexpr UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        ComPtr<IDXGIAdapter> selected;
         if (capturing) {
             const auto monitor = display ? reinterpret_cast<HMONITOR>(quintptr(display))
                                          : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -136,16 +139,50 @@ struct Gpu {
             }
             if (!selected)
                 throw Failure{QStringLiteral("所选显示器已断开。")};
+        } else {
+            for (UINT a = 0;; ++a) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (FAILED(factory->EnumAdapters1(a, &adapter)))
+                    break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                    continue;
+                ComPtr<ID3D11Device> candidateDevice;
+                ComPtr<ID3D11DeviceContext> candidateContext;
+                ComPtr<ID3D11VideoDevice> candidateVideo;
+                ComPtr<ID3D11VideoContext> candidateVideoContext;
+                if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, deviceFlags,
+                                             nullptr, 0, D3D11_SDK_VERSION, &candidateDevice, nullptr, &candidateContext)) ||
+                    FAILED(candidateDevice.As(&candidateVideo)) || FAILED(candidateContext.As(&candidateVideoContext)))
+                    continue;
+                selected = adapter;
+                device = std::move(candidateDevice);
+                context = std::move(candidateContext);
+                video = std::move(candidateVideo);
+                vctx = std::move(candidateVideoContext);
+                break;
+            }
         }
-        check(D3D11CreateDevice(selected.Get(), selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-                                nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                                nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context),
-              "创建 D3D11 视频设备失败");
+        if (!device) {
+            check(D3D11CreateDevice(selected.Get(), selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                                    nullptr, deviceFlags, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context),
+                  "创建 D3D11 视频设备失败");
+            check(device.As(&video), "系统不支持 D3D11 视频处理");
+            check(context.As(&vctx), "系统不支持 D3D11 视频上下文");
+        }
+        if (!capturing) {
+            if (!selected) {
+                ComPtr<IDXGIDevice> dxgiDevice;
+                if (SUCCEEDED(device.As(&dxgiDevice)))
+                    dxgiDevice->GetAdapter(&selected);
+            }
+            ComPtr<IDXGIFactory2> adapterFactory;
+            if (selected && SUCCEEDED(selected->GetParent(IID_PPV_ARGS(&adapterFactory))))
+                factory = std::move(adapterFactory);
+        }
         ComPtr<ID3D10Multithread> safe;
         check(device.As(&safe), "无法保护多线程 D3D11 设备");
         safe->SetMultithreadProtected(TRUE);
-        check(device.As(&video), "系统不支持 D3D11 视频处理");
-        check(context.As(&vctx), "系统不支持 D3D11 视频上下文");
         UINT token = 0;
         check(MFCreateDXGIDeviceManager(&token, &manager), "创建硬件视频管理器失败");
         check(manager->ResetDevice(device.Get(), token), "初始化硬件视频管理器失败");
@@ -246,35 +283,52 @@ ComPtr<IMFSample> makeSample(IMFMediaBuffer *buf, LONGLONG time, int fps = video
     check(s->SetSampleDuration(10000000 / fps), "设置视频时长失败");
     return s;
 }
+ComPtr<IMFSample> compressedSample(const QByteArray &data, LONGLONG time, int fps)
+{
+    const auto size = DWORD(data.size());
+    ComPtr<IMFMediaBuffer> buffer;
+    check(MFCreateMemoryBuffer(size, &buffer), "分配压缩数据缓冲失败");
+    BYTE *ptr = nullptr;
+    check(buffer->Lock(&ptr, nullptr, nullptr), "复制压缩数据失败");
+    std::memcpy(ptr, data.constData(), size);
+    check(buffer->Unlock(), "解锁压缩视频缓冲失败");
+    check(buffer->SetCurrentLength(size), "设置压缩视频长度失败");
+    return makeSample(buffer.Get(), time, fps);
+}
 struct Transform {
     ComPtr<IMFActivate> activation;
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> events;
     DWORD inID = 0, outID = 0;
     unsigned inputs = 0, outputs = 0;
+    bool drainComplete = false;
     ~Transform()
     {
         if (activation)
             activation->ShutdownObject();
     }
-    void setup(IMFTransform *transform, Gpu &gpu)
+    bool setup(IMFTransform *transform, Gpu &gpu, bool requireD3d11Aware = false)
     {
         mft = transform;
         ComPtr<IMFAttributes> attrs;
-        if (SUCCEEDED(mft->GetAttributes(&attrs))) {
+        const auto attributesResult = mft->GetAttributes(&attrs);
+        if (requireD3d11Aware && (FAILED(attributesResult) || !attrs ||
+                                 !MFGetAttributeUINT32(attrs.Get(), MF_SA_D3D11_AWARE, FALSE)))
+            return false;
+        if (SUCCEEDED(attributesResult) && attrs) {
             if (MFGetAttributeUINT32(attrs.Get(), MF_TRANSFORM_ASYNC, FALSE)) {
                 check(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE), "解锁异步硬件编解码器失败");
                 check(mft.As(&events), "硬件编解码事件不可用");
             }
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         }
-        check(
-            mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(gpu.manager.Get())),
-            "编解码器不接受 D3D11 设备");
+        const auto manager = reinterpret_cast<ULONG_PTR>(static_cast<IUnknown *>(gpu.manager.Get()));
+        check(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager), "编解码器不接受 D3D11 设备");
         auto hr = mft->GetStreamIDs(1, &inID, 1, &outID);
         if (hr != E_NOTIMPL)
             check(hr, "获取编解码流编号失败");
         codecValue(mft.Get(), CODECAPI_AVLowLatencyMode, 1, true);
+        return true;
     }
     void start()
     {
@@ -298,8 +352,10 @@ struct Transform {
             ev->GetType(&event);
             if (event == METransformNeedInput)
                 ++inputs;
-            if (event == METransformHaveOutput)
+            else if (event == METransformHaveOutput)
                 ++outputs;
+            else if (event == METransformDrainComplete)
+                drainComplete = true;
         }
     }
     bool inputReady() const { return !events || inputs; }
@@ -313,10 +369,10 @@ struct Transform {
             --inputs;
         return true;
     }
-    // Each accepted output sample is owned exactly once, including MFT-provided surfaces.
-    template <class Format, class Sink> void drain(Format change, Sink consume)
+    // 返回 false 表示 MFT 需要更多输入。异步 MFT 每收到一个输出事件取一次输出。
+    template <class Format, class Sink> bool drain(Format change, Sink consume, unsigned maxCalls = 32)
     {
-        for (unsigned i = 0; i < 32 && (!events || outputs); ++i) {
+        for (unsigned i = 0; i < maxCalls && (!events || outputs); ++i) {
             MFT_OUTPUT_STREAM_INFO info{};
             check(mft->GetOutputStreamInfo(outID, &info), "读取硬件输出格式失败");
             ComPtr<IMFSample> supplied;
@@ -341,18 +397,20 @@ struct Transform {
             ComPtr<IMFSample> owned;
             if (out.pSample && out.pSample != supplied.Get())
                 owned.Attach(out.pSample);
+            if (events)
+                --outputs;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 change();
                 continue;
             }
-            if (events && outputs)
-                --outputs;
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
-                break;
+                return false;
             check(hr, "硬件视频输出失败");
-            if (out.pSample)
+            // NO_SAMPLE 含有 STREAM_END 位，按位判断可同时排除两种状态。
+            if (out.pSample && !(out.dwStatus & MFT_OUTPUT_DATA_BUFFER_STREAM_END))
                 consume(out.pSample);
         }
+        return true;
     }
 };
 QByteArray sampleBytes(IMFSample *sample)
@@ -396,13 +454,17 @@ QByteArray parameterSets(IMFTransform *mft, DWORD id, VideoCodec codec, int &len
     return videoParameterSets(data, codec, lengthSize);
 }
 
+constexpr UINT32 hardwareTransformFlags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+constexpr UINT32 hevcDxvaTransformFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+                                         MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+
 struct HardwareTransforms {
     IMFActivate **items = nullptr;
     UINT count = 0;
-    HardwareTransforms(GUID category, const MFT_REGISTER_TYPE_INFO *input, const MFT_REGISTER_TYPE_INFO *output)
+    HardwareTransforms(GUID category, const MFT_REGISTER_TYPE_INFO *input, const MFT_REGISTER_TYPE_INFO *output,
+                       UINT32 flags = hardwareTransformFlags)
     {
-        check(MFTEnumEx(category, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, input, output, &items, &count),
-              "枚举硬件编解码器失败");
+        check(MFTEnumEx(category, flags, input, output, &items, &count), "枚举硬件编解码器失败");
     }
     HardwareTransforms(const HardwareTransforms &) = delete;
     HardwareTransforms &operator=(const HardwareTransforms &) = delete;
@@ -412,16 +474,27 @@ struct HardwareTransforms {
             items[i]->Release();
         CoTaskMemFree(items);
     }
-    template<class Configure> std::unique_ptr<Transform> open(Gpu &gpu, Configure configure) const
+    static bool hasCandidates(GUID category, const MFT_REGISTER_TYPE_INFO *input,
+                              const MFT_REGISTER_TYPE_INFO *output, UINT32 flags = hardwareTransformFlags)
+    {
+        try {
+            return HardwareTransforms(category, input, output, flags).count != 0;
+        } catch (const Failure &) {
+            return false;
+        }
+    }
+    template<class Configure> std::unique_ptr<Transform> open(Gpu &gpu, Configure configure,
+                                                             bool requireD3d11Aware = false) const
     {
         for (UINT i = 0; i < count; ++i) {
+            auto t = std::make_unique<Transform>();
             ComPtr<IMFTransform> candidate;
             if (FAILED(items[i]->ActivateObject(IID_PPV_ARGS(&candidate))))
                 continue;
+            t->activation = items[i];
             try {
-                auto t = std::make_unique<Transform>();
-                t->activation = items[i];
-                t->setup(candidate.Get(), gpu);
+                if (!t->setup(candidate.Get(), gpu, requireD3d11Aware))
+                    continue;
                 configure(*t);
                 t->start();
                 return t;
@@ -705,23 +778,35 @@ std::unique_ptr<Transform> hardwareDecoder(Gpu &gpu, QSize size, int fps, VideoC
     if (!hevc && chroma == VideoChroma::YUV444)
         throw Failure{QStringLiteral("全色度解码需要 HEVC。")};
     MFT_REGISTER_TYPE_INFO compressed{MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
-    auto input = videoType(compressed.guidSubtype, size, fps);
-    if (hevc)
-        check(input->SetUINT32(MF_MT_MPEG2_PROFILE, hevcProfile(chroma)), "设置 HEVC 解码配置失败");
     QByteArray config;
     for (auto unit : nalUnits(keyframe)) {
         const int type = hevc ? (quint8(unit[0]) >> 1) & 63 : quint8(unit[0]) & 31;
         if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8)
             config.append(prefix, 4).append(unit);
     }
-    check(input->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<const BYTE *>(config.constData()),
-                         UINT32(config.size())), "设置视频解码参数集失败");
     auto configure = [&](Transform &decoder) {
-        check(decoder.mft->SetInputType(decoder.inID, input.Get(), 0), "硬件解码输入格式不可用");
+        auto input = videoType(compressed.guidSubtype, size, fps);
+        if (hevc)
+            check(input->SetUINT32(MF_MT_MPEG2_PROFILE, hevcProfile(chroma)), "设置 HEVC 解码配置失败");
+        check(input->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, reinterpret_cast<const BYTE *>(config.constData()),
+                             UINT32(config.size())), "设置视频解码参数集失败");
+        auto hr = decoder.mft->SetInputType(decoder.inID, input.Get(), 0);
+        if (FAILED(hr) && hevc && chroma == VideoChroma::YUV420) {
+            check(input->DeleteItem(MF_MT_MPEG2_PROFILE), "移除 HEVC 解码配置失败");
+            hr = decoder.mft->SetInputType(decoder.inID, input.Get(), 0);
+        }
+        check(hr, "硬件解码输入格式不可用");
         decoderOutput(decoder, codec, chroma);
     };
-    if (hevc)
-        return HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &compressed, nullptr).open(gpu, configure);
+    if (hevc) {
+        try {
+            return HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &compressed, nullptr).open(gpu, configure);
+        } catch (const Failure &) {
+            // 微软 HEVC 视频扩展可能注册为同步 MFT，仍可通过 DXVA 使用硬件解码。
+        }
+        return HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &compressed, nullptr, hevcDxvaTransformFlags)
+            .open(gpu, configure, true);
+    }
     auto decoder = std::make_unique<Transform>();
     ComPtr<IMFTransform> system;
     check(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&system)),
@@ -730,6 +815,71 @@ std::unique_ptr<Transform> hardwareDecoder(Gpu &gpu, QSize size, int fps, VideoC
     configure(*decoder);
     decoder->start();
     return decoder;
+}
+
+ComPtr<ID3D11Texture2D> decodedTexture(IMFSample *sample, VideoChroma chroma, UINT *slice = nullptr)
+{
+    ComPtr<IMFMediaBuffer> buffer;
+    check(sample->GetBufferByIndex(0, &buffer), "读取解码纹理失败");
+    ComPtr<IMFDXGIBuffer> dxgiBuffer;
+    check(buffer.As(&dxgiBuffer), "当前驱动未提供 D3D11 硬件解码纹理");
+    ComPtr<ID3D11Texture2D> texture;
+    check(dxgiBuffer->GetResource(IID_PPV_ARGS(&texture)), "读取 GPU 视频纹理失败");
+    if (chroma == VideoChroma::YUV444) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_AYUV)
+            throw Failure{QStringLiteral("硬件解码器未输出 AYUV 全色度表面。")};
+    }
+    if (slice)
+        check(dxgiBuffer->GetSubresourceIndex(slice), "读取解码纹理层失败");
+    return texture;
+}
+
+bool probeHardwareDecoder(Gpu &gpu, VideoChroma chroma, const QByteArray &probeFrame)
+{
+    try {
+        const auto size = videoPictureSize(probeFrame, VideoCodec::HEVC);
+        if (!size.isValid())
+            return false;
+        constexpr int fps = 30;
+        auto decoder = hardwareDecoder(gpu, size, fps, VideoCodec::HEVC, chroma, probeFrame);
+        auto sample = compressedSample(probeFrame, 0, fps);
+        check(sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE), "设置解码探针同步点失败");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        constexpr auto pollInterval = std::chrono::milliseconds(1);
+        while (!decoder->inputReady() && std::chrono::steady_clock::now() < deadline) {
+            decoder->poll();
+            if (!decoder->inputReady())
+                std::this_thread::sleep_for(pollInterval);
+        }
+        if (!decoder->inputReady() || !decoder->submit(sample.Get()))
+            return false;
+        const auto hr = decoder->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, decoder->inID);
+        if (hr != E_NOTIMPL)
+            check(hr, "通知解码探针输入结束失败");
+        check(decoder->mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0), "刷新解码探针输出失败");
+
+        bool decoded = false;
+        auto selectOutput = [&] { decoderOutput(*decoder, VideoCodec::HEVC, chroma); };
+        auto verifyOutput = [&](IMFSample *output) { decoded = bool(decodedTexture(output, chroma)); };
+        while (std::chrono::steady_clock::now() < deadline) {
+            decoder->poll();
+            if (decoder->events && !decoder->outputs) {
+                if (decoder->drainComplete)
+                    break;
+                std::this_thread::sleep_for(pollInterval);
+                continue;
+            }
+            if (!decoder->drain(selectOutput, verifyOutput, 1) && !decoder->events)
+                break;
+            if (decoded)
+                return true;
+        }
+    } catch (const Failure &) {
+        // 仅在解码器实际返回所需的 GPU 纹理时公布解码能力。
+    }
+    return false;
 }
 
 class WinPlayer final : public DesktopPlayer
@@ -793,20 +943,8 @@ class WinPlayer final : public DesktopPlayer
         ComPtr<IMFSample> latest;
         auto draw = [&](IMFSample *sample) {
             redraw = false;
-            ComPtr<IMFMediaBuffer> buf;
-            check(sample->GetBufferByIndex(0, &buf), "读取解码纹理失败");
-            ComPtr<IMFDXGIBuffer> dx;
-            check(buf.As(&dx), "当前驱动未提供 D3D11 硬件解码纹理");
-            ComPtr<ID3D11Texture2D> tex;
             UINT slice = 0;
-            check(dx->GetResource(IID_PPV_ARGS(&tex)), "读取 GPU 视频纹理失败");
-            if (chroma == VideoChroma::YUV444) {
-                D3D11_TEXTURE2D_DESC desc{};
-                tex->GetDesc(&desc);
-                if (desc.Format != DXGI_FORMAT_AYUV)
-                    throw Failure{QStringLiteral("硬件解码器未输出 AYUV 全色度表面。")};
-            }
-            check(dx->GetSubresourceIndex(&slice), "读取解码纹理层失败");
+            auto tex = decodedTexture(sample, chroma, &slice);
             RECT bounds{};
             if (!GetClientRect(view_, &bounds) || bounds.right < 1 || bounds.bottom < 1)
                 return;
@@ -893,15 +1031,8 @@ class WinPlayer final : public DesktopPlayer
             }
             if (!decoder->inputReady())
                 continue;
-            ComPtr<IMFMediaBuffer> buf;
-            check(MFCreateMemoryBuffer(DWORD(pending->data.size()), &buf), "分配压缩数据缓冲失败");
-            BYTE *ptr = nullptr;
-            check(buf->Lock(&ptr, nullptr, nullptr), "复制压缩数据失败");
-            memcpy(ptr, pending->data.constData(), pending->data.size());
-            check(buf->Unlock(), "解锁压缩视频缓冲失败");
-            check(buf->SetCurrentLength(DWORD(pending->data.size())), "设置压缩视频长度失败");
-            // Convert the 90 kHz RTP timestamp to Media Foundation's 100 ns timebase.
-            auto sample = makeSample(buf.Get(), (LONGLONG(pending->stamp) * 1000 + 8) / 9, decoderFps);
+            // 将 90 kHz 的 RTP 时间戳换算为 Media Foundation 的 100 纳秒单位。
+            auto sample = compressedSample(pending->data, (LONGLONG(pending->stamp) * 1000 + 8) / 9, decoderFps);
             if (decoder->submit(sample.Get()))
                 pending.reset();
             decoder->poll();
@@ -1018,9 +1149,9 @@ VideoCodecCapabilities localVideoCapabilities()
             Runtime runtime;
             MFT_REGISTER_TYPE_INFO hevc{MFMediaType_Video, MFVideoFormat_HEVC};
             MFT_REGISTER_TYPE_INFO nv12{MFMediaType_Video, MFVideoFormat_NV12};
-            found.hevcEncode = HardwareTransforms(MFT_CATEGORY_VIDEO_ENCODER, &nv12, &hevc).count != 0;
-            found.hevcDecode = HardwareTransforms(MFT_CATEGORY_VIDEO_DECODER, &hevc, nullptr).count != 0;
-            if (found.hevcEncode || found.hevcDecode) {
+            found.hevcEncode = HardwareTransforms::hasCandidates(MFT_CATEGORY_VIDEO_ENCODER, &nv12, &hevc);
+            if (found.hevcEncode || HardwareTransforms::hasCandidates(MFT_CATEGORY_VIDEO_DECODER, &hevc, nullptr) ||
+                HardwareTransforms::hasCandidates(MFT_CATEGORY_VIDEO_DECODER, &hevc, nullptr, hevcDxvaTransformFlags)) {
                 Gpu gpu(false);
                 if (found.hevcEncode) {
                     try {
@@ -1031,9 +1162,9 @@ VideoCodecCapabilities localVideoCapabilities()
                         // 仅接受 NV12 的驱动仍能编码普通 HEVC。
                     }
                 }
+                found.hevcDecode = probeHardwareDecoder(gpu, VideoChroma::YUV420, hevc420ProbeFrame());
                 if (found.hevcDecode)
-                    found.hevc444Decode = bool(hardwareDecoder(gpu, {128, 96}, 30, VideoCodec::HEVC,
-                                                               VideoChroma::YUV444, hevc444ProbeFrame()));
+                    found.hevc444Decode = probeHardwareDecoder(gpu, VideoChroma::YUV444, hevc444ProbeFrame());
             }
         } catch (const Failure &) {
             // 保留已验证的方向和格式。

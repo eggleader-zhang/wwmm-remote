@@ -808,6 +808,22 @@ class DesktopTest final : public QObject
         QCOMPARE(desktopSize({3840, 2160}), QSize(1920, 1080));
         QCOMPARE(desktopSize({1080, 1920}), QSize(606, 1080));
     }
+    void hevc420Probe()
+    {
+        constexpr auto hevc = VideoCodec::HEVC;
+        const auto probe = hevc420ProbeFrame();
+        bool key = false;
+        QVERIFY(validAccessUnit(probe, key, hevc, VideoChroma::YUV420));
+        QVERIFY(key);
+        QCOMPARE(videoPictureSize(probe, hevc), QSize(256, 192));
+        QVERIFY(!validAccessUnit(probe, key, hevc, VideoChroma::YUV444));
+        const auto units = nalUnits(probe);
+        QCOMPARE(units.size(), 4);
+        QCOMPARE((quint8(units[0][0]) >> 1) & 63, 32);
+        QCOMPARE((quint8(units[1][0]) >> 1) & 63, 33);
+        QCOMPARE((quint8(units[2][0]) >> 1) & 63, 34);
+        QCOMPARE((quint8(units[3][0]) >> 1) & 63, 20);
+    }
     void hevcRtpAndParser()
     {
         constexpr auto hevc = VideoCodec::HEVC;
@@ -2205,6 +2221,37 @@ class DesktopTest final : public QObject
     }
 
 #ifdef Q_OS_MACOS
+    void macHevc420ProbeDecode()
+    {
+        if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+            QSKIP("当前环境未提供 HEVC 硬件解码");
+        constexpr auto hevc = VideoCodec::HEVC;
+        constexpr quint32 stamp = 90000;
+        QSize picture;
+        quint32 decodedStamp = 0;
+        OSType pixel = 0;
+        auto decode = [&](const QByteArray &data) {
+            QString error;
+            {
+                MacVideoDecoder decoder([&](CVPixelBufferRef frame, quint32 time) {
+                    picture = {int(CVPixelBufferGetWidth(frame)), int(CVPixelBufferGetHeight(frame))};
+                    decodedStamp = time;
+                    pixel = CVPixelBufferGetPixelFormatType(frame);
+                }, [&](QString reason) { error = reason; }, hevc, VideoChroma::YUV420);
+                decoder.push(data, stamp);
+            }
+            return error;
+        };
+        const auto error = decode(hevc420ProbeFrame());
+        // 用已有的 HEVC Main 码流确认当前环境能启动解码会话。
+        if (!error.isEmpty() && decode(weakNetworkGop(hevc).first()) == error)
+            QSKIP(qPrintable(error));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(picture, QSize(256, 192));
+        QCOMPARE(decodedStamp, stamp);
+        QCOMPARE(pixel, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    }
+
     void macHevcHardwareLoopback_data()
     {
         QTest::addColumn<VideoChroma>("chroma");

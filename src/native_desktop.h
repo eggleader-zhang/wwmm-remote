@@ -18,6 +18,16 @@ struct VideoCodecCapabilities {
 };
 VideoCodecCapabilities localVideoCapabilities();
 
+inline QByteArray hevc420ProbeFrame()
+{
+    // 含 VPS、SPS 和 PPS 的 256×192 HEVC Main 4:2:0 8 位 IDR，由 x265 编码。
+    return QByteArray::fromHex(
+        "0000000140010c01ffff01600000030090000003000003003cba0240"
+        "0000000142010101600000030090000003000003003ca008080c165ba924caf0168080000003008000000f04"
+        "000000014401c172b42240"
+        "000000012801af78ebaefbfe7557cac1714316f5c2406f034465000003000003016f");
+}
+
 inline QByteArray hevc444ProbeFrame()
 {
     // 独立的 128×96 Main 4:4:4 IDR，使解码能力探测无需本机编码器。
