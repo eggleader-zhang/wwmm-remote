@@ -113,6 +113,33 @@ CGPoint location(ScreenPoint p, CGDirectDisplayID display)
             bounds.origin.y + p.y * std::max(0., bounds.size.height - 1) / 65535.};
 }
 
+// 采集和输入注入都在主线程，状态由当前的输入实例持有。
+CursorVisibilityState *activeCursorVisibility = nullptr;
+
+bool systemCursorVisible()
+{
+    static const auto isVisible = reinterpret_cast<boolean_t (*)()>(dlsym(RTLD_DEFAULT, "CGCursorIsVisible"));
+    return !isVisible || isVisible();
+}
+
+void wakeSystemCursor()
+{
+    using SetConnectionProperty = CGError (*)(int, int, CFStringRef, CFTypeRef);
+    static const auto mainConnection = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+    static const auto setProperty =
+        reinterpret_cast<SetConnectionProperty>(dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty"));
+    static int preparedConnection = 0;
+    if (mainConnection && setProperty) {
+        const int connection = mainConnection();
+        if (connection && connection != preparedConnection) {
+            setProperty(connection, connection, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+            preparedConnection = connection;
+        }
+    }
+    // 只清除输入后临时隐藏的标志，保留应用显式隐藏的计数。
+    [NSCursor setHiddenUntilMouseMoves:NO];
+}
+
 class MacInput final : public InputSink {
     CGEventSourceRef source_ = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGDirectDisplayID display_;
@@ -120,6 +147,8 @@ class MacInput final : public InputSink {
     quint8 swallowedDockKey_ = 0;
     quint8 otherSwallowedDockKey_ = 0;
     bool upArrowPosted_ = false, f11Posted_ = false;
+    std::optional<CGPoint> lastPointer_;
+    CursorVisibilityState cursorVisibility_;
 
     struct Click {
         CGPoint point{};
@@ -137,6 +166,12 @@ class MacInput final : public InputSink {
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
         return true;
+    }
+
+    void recordKeyboardInput()
+    {
+        Q_ASSERT([NSThread isMainThread]);
+        cursorVisibility_.keyboardInput(systemCursorVisible(), NSProcessInfo.processInfo.systemUptime);
     }
 
     bool swallowDockKey(quint8 usage, bool down, bool repeat)
@@ -172,12 +207,17 @@ class MacInput final : public InputSink {
   public:
     explicit MacInput(CGDirectDisplayID display) : display_(display)
     {
+        Q_ASSERT([NSThread isMainThread]);
+        activeCursorVisibility = &cursorVisibility_;
         if (source_)
             CGEventSourceSetLocalEventsSuppressionInterval(source_, 0);
     }
 
     ~MacInput() override
     {
+        Q_ASSERT([NSThread isMainThread]);
+        if (activeCursorVisibility == &cursorVisibility_)
+            activeCursorVisibility = nullptr;
         if (source_)
             CFRelease(source_);
     }
@@ -209,6 +249,8 @@ class MacInput final : public InputSink {
         CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, repeat);
         if (postedDockKey)
             *postedDockKey = down;
+        if (down)
+            recordKeyboardInput();
         return post(event, flagsFor(mods_) | hardwareFlagsFor(usage));
     }
 
@@ -247,6 +289,8 @@ class MacInput final : public InputSink {
                     return false;
                 CGEventKeyboardSetUnicodeString(event, n,
                                                 reinterpret_cast<const UniChar *>(value.utf16() + i));
+                if (i == 0 && down)
+                    recordKeyboardInput();
                 if (!post(event, 0))
                     return false;
             }
@@ -257,6 +301,7 @@ class MacInput final : public InputSink {
 
     bool pointer(ScreenPoint p, MouseButton button, InputKind kind) override
     {
+        Q_ASSERT([NSThread isMainThread]);
         const bool down = kind == InputKind::ButtonDown, move = kind == InputKind::Move;
         int index = move ? 0 : int(button) - 1;
         if (index < 0 || index >= int(clicks_.size()))
@@ -275,6 +320,20 @@ class MacInput final : public InputSink {
         auto event = CGEventCreateMouseEvent(source_, type, point, CGMouseButton(index));
         if (!event)
             return false;
+        if (!lastPointer_) {
+            // 首次注入也可能是一次有效移动，用系统光标位置作为起点。
+            if (auto current = CGEventCreate(nullptr)) {
+                lastPointer_ = CGEventGetLocation(current);
+                CFRelease(current);
+            }
+        }
+        const auto dx = lastPointer_ ? std::lround(point.x - lastPointer_->x) : 0;
+        const auto dy = lastPointer_ ? std::lround(point.y - lastPointer_->y) : 0;
+        if (move) {
+            CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx);
+            CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, dy);
+        }
+        lastPointer_ = point;
         if (!move) {
             auto &click = clicks_[index];
             if (down) {
@@ -287,7 +346,15 @@ class MacInput final : public InputSink {
                 buttons_ &= ~quint8(1u << index);
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click.count);
         }
-        return post(event, flagsFor(mods_));
+        if (!down && dx == 0 && dy == 0)
+            return post(event, flagsFor(mods_));
+        const bool visible = systemCursorVisible();
+        cursorVisibility_.observeSystemVisibility(visible, NSProcessInfo.processInfo.systemUptime);
+        const bool posted = post(event, flagsFor(mods_));
+        if (!visible)
+            wakeSystemCursor();
+        cursorVisibility_.pointerActivity(visible || systemCursorVisible());
+        return posted;
     }
 
     bool wheel(ScreenPoint p, qint16 x, qint16 y, bool pixels) override
@@ -377,8 +444,11 @@ std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)
     if (![NSThread isMainThread])
         return std::nullopt;
     static const auto readSeed = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed"));
-    static const auto isVisible = reinterpret_cast<boolean_t (*)()>(dlsym(RTLD_DEFAULT, "CGCursorIsVisible"));
-    if (isVisible && !isVisible()) {
+    const bool systemVisible = systemCursorVisible();
+    const bool visible = activeCursorVisibility ? activeCursorVisibility->observeSystemVisibility(
+                                                    systemVisible, NSProcessInfo.processInfo.systemUptime)
+                                                : systemVisible;
+    if (!visible) {
         if (lastToken == 1)
             return std::nullopt;
         lastToken = 1;
@@ -386,13 +456,15 @@ std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)
         hidden.visible = false;
         return hidden;
     }
-    // 0 表示尚未采集，1 表示隐藏。系统种子保持不变时跳过 AppKit 和 PNG 编码。
-    const quint64 seedToken = readSeed ? quint64(quint32(readSeed())) + 2 : 0;
+    // 0 表示尚未采集，1 表示隐藏。系统种子和可见状态均不变时跳过编码。
+    const quint64 seedToken = readSeed ? 2 + quint64(quint32(readSeed())) * 2 + quint64(!systemVisible) : 0;
     if (seedToken != 0 && lastToken == seedToken)
         return std::nullopt;
 
     @autoreleasepool {
         NSCursor *cursor = [NSCursor currentSystemCursor];
+        if (!cursor && !systemVisible)
+            cursor = NSCursor.arrowCursor;
         NSImage *image = cursor.image;
         if (!image)
             return std::nullopt;

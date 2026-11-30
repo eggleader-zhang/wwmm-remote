@@ -353,7 +353,7 @@ struct DesktopTransportTest final : VideoLink {
     }
 #endif
 
-    static bool startCursorViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput)
+    static bool startViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput)
     {
 #ifdef Q_OS_UNIX
         if (host.probe.endpoints().isEmpty()) {
@@ -569,6 +569,133 @@ class DesktopTest final : public QObject
         QVERIFY(!paste.isPasteShortcut(DesktopOS::windows));
         paste.mods = 12;
         QVERIFY(!paste.isPasteShortcut(DesktopOS::windows));
+    }
+
+    void windowsKeyMapping()
+    {
+        QCOMPARE(hidKey(DesktopOS::windows, 0x136), quint8(229));
+        QCOMPARE(hidKey(DesktopOS::windows, 0x145), quint8(83));
+        QCOMPARE(nativeKeyCode(DesktopOS::windows, 229), 0x36);
+        QCOMPARE(nativeKeyCode(DesktopOS::windows, 83), 0x45);
+
+        constexpr std::array<quint32, 8> virtualKeys{0xa2, 0xa0, 0xa4, 0x5b, 0xa3, 0xa1, 0xa5, 0x5c};
+        for (std::size_t i = 0; i < virtualKeys.size(); ++i) {
+            const auto vk = virtualKeys[i];
+            QCOMPARE(windowsKeyUsage(vk, 0, false), quint8(224 + i));
+            QCOMPARE(windowsKeyUsage(vk, 0x1e, true), quint8(224 + i));
+        }
+        QCOMPARE(windowsKeyUsage(0x13, 0, false), quint8(72));
+        QCOMPARE(windowsKeyUsage(0x90, 0, false), quint8(83));
+        QCOMPARE(windowsKeyUsage(0xa1, 0x36, true), quint8(229));
+        QCOMPARE(windowsKeyUsage(0x90, 0x45, true), quint8(83));
+        QCOMPARE(windowsKeyUsage(0xa2, 0x21d, false), quint8(0));
+        QCOMPARE(windowsKeyUsage(0x41, 0x1e, false), quint8(4));
+        QCOMPARE(windowsKeyUsage(0x10, 0x36, true), quint8(229));
+        QCOMPARE(windowsKeyUsage(0x00, 0x45, true), quint8(83));
+        QCOMPARE(windowsKeyUsage(0x27, 0xe04d, true), quint8(79));
+        QCOMPARE(windowsKeyUsage(0x66, 0x4d, false), quint8(94));
+        QCOMPARE(windowsKeyUsage(0x41, 0, false), quint8(0));
+    }
+
+    void windowsRightShiftCombinations_data()
+    {
+        QTest::addColumn<bool>("macTarget");
+        QTest::addColumn<bool>("macKeyboard");
+        QTest::newRow("Windows") << false << false;
+        QTest::newRow("Mac") << true << false;
+        QTest::newRow("Mac-mapped") << true << true;
+    }
+
+    void windowsRightShiftCombinations()
+    {
+        QFETCH(bool, macTarget);
+        QFETCH(bool, macKeyboard);
+        const auto target = macTarget ? DesktopOS::macOS : DesktopOS::windows;
+        RecordingSink sink;
+        HostInput host(DesktopOS::windows, target, sink);
+        host.setFocus(InputFocus::Text);
+        auto send = [&](InputKind kind, quint8 usage, quint8 mods, quint8 letter = 0) {
+            auto event = keyEvent(kind, usage, mods, letter);
+            event.macKeyboard = macKeyboard;
+            const auto packet = readInput(packInput(event));
+            return packet && host.apply(*packet);
+        };
+        using enum InputKind;
+        const auto shift = windowsKeyUsage(0xa1, 0x36, true);
+        const auto shiftBit = modifierBit(shift);
+        for (const auto usage : {windowsKeyUsage(0x41, 0x1e, false), windowsKeyUsage(0x31, 0x02, false),
+                                 windowsKeyUsage(0x27, 0x4d, true)}) {
+            QVERIFY(send(KeyDown, shift, shiftBit));
+            QVERIFY(send(KeyDown, usage, shiftBit));
+            QVERIFY(send(KeyUp, usage, shiftBit));
+            QVERIFY(send(KeyUp, shift, 0));
+            QCOMPARE(sink.keys, QList<int>({229, usage, -int(usage), -229}));
+            sink.keys.clear();
+        }
+
+        constexpr quint8 control = 224;
+        const auto controlBit = modifierBit(control);
+        const auto shortcutMods = quint8(controlBit | shiftBit);
+        const int targetControl = macTarget && !macKeyboard ? 227 : control;
+        QVERIFY(send(KeyDown, control, controlBit));
+        QVERIFY(send(KeyDown, shift, shortcutMods));
+        QVERIFY(send(KeyDown, 6, shortcutMods, 'C'));
+        QVERIFY(send(KeyUp, 6, shortcutMods, 'C'));
+        QVERIFY(send(KeyUp, control, shiftBit));
+        QVERIFY(send(KeyUp, shift, 0));
+        QCOMPARE(sink.keys, QList<int>({targetControl, 229, 6, -6, -targetControl, -229}));
+    }
+
+    void cursorVisibilityAfterTyping()
+    {
+        CursorVisibilityState cursor;
+        cursor.keyboardInput(true, 1.0);
+        QVERIFY(cursor.observeSystemVisibility(true, 1.05));
+        QVERIFY(!cursor.observeSystemVisibility(false, 1.1));
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.0));
+        cursor.pointerActivity(false);
+        QVERIFY(cursor.observeSystemVisibility(false, 3.1));
+
+        cursor.keyboardInput(false, 3.2);
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.3));
+        cursor.pointerActivity(false);
+        QVERIFY(cursor.observeSystemVisibility(false, 3.4));
+        QVERIFY(cursor.observeSystemVisibility(true, 3.5));
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.6));
+        cursor.pointerActivity(false);
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.7));
+
+        cursor.keyboardInput(true, 4.0);
+        QVERIFY(!cursor.observeSystemVisibility(false, 4.1));
+        cursor.pointerActivity(true);
+        QVERIFY(cursor.observeSystemVisibility(true, 4.2));
+        QVERIFY(!cursor.observeSystemVisibility(false, 4.3));
+    }
+
+    void cursorVisibilityWithoutRecentInput()
+    {
+        CursorVisibilityState cursor;
+        QVERIFY(!cursor.observeSystemVisibility(false, 1.0));
+        cursor.pointerActivity(false);
+        QVERIFY(!cursor.observeSystemVisibility(false, 1.1));
+        cursor.keyboardInput(false, 1.2);
+        QVERIFY(!cursor.observeSystemVisibility(false, 1.3));
+        cursor.pointerActivity(false);
+        QVERIFY(!cursor.observeSystemVisibility(false, 1.4));
+
+        cursor.keyboardInput(true, 2.0);
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.0));
+        cursor.pointerActivity(false);
+        QVERIFY(!cursor.observeSystemVisibility(false, 3.1));
+
+        cursor.keyboardInput(true, 4.0);
+        QVERIFY(!cursor.observeSystemVisibility(false, 4.1));
+        cursor.pointerActivity(false);
+        QVERIFY(cursor.observeSystemVisibility(false, 4.2));
+        cursor = {};
+        QVERIFY(!cursor.observeSystemVisibility(false, 4.3));
+        cursor.pointerActivity(false);
+        QVERIFY(!cursor.observeSystemVisibility(false, 4.4));
     }
 
     void remoteSystemShortcuts_data()
@@ -1803,7 +1930,7 @@ class DesktopTest final : public QObject
         QCOMPARE(peer.cursorShape, withHint);
 
         auto &view = viewer.session, &share = host.session;
-        QVERIFY(DesktopTransportTest::startCursorViewer(viewer, host, peer, version, withInput));
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, version, withInput));
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QSignalSpy wire(DesktopTransportTest::control(view), &TrustedChannel::message);
         QSignalSpy received(&view, &DesktopSession::cursorShapeReceived);
@@ -1857,7 +1984,7 @@ class DesktopTest final : public QObject
         peer.cursorShape = true;
         auto &view = viewer.session, &share = host.session;
         view.setRemoteCursorVisible(false);
-        QVERIFY(DesktopTransportTest::startCursorViewer(viewer, host, peer, 20, true));
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 20, true));
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QSignalSpy wire(DesktopTransportTest::control(view), &TrustedChannel::message);
         QSignalSpy received(&view, &DesktopSession::cursorShapeReceived);
@@ -1915,6 +2042,36 @@ class DesktopTest final : public QObject
         QTRY_VERIFY(view.peerSound());
         QCOMPARE(received.size(), count);
         QVERIFY(cursorFrames(wire).isEmpty());
+    }
+
+    void videoFormatPreferenceSurvivesReconnect()
+    {
+        const auto capabilities = [] { return VideoCodecCapabilities{true, true, true, true}; };
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.extendedDesktop = peer.richMedia = peer.adaptiveVideo = peer.cursorVisibility = peer.rttProbe = true;
+        peer.frameRateControl = peer.codecNegotiation = peer.hevc = peer.hevc444 = true;
+        auto &view = viewer.session, &share = host.session;
+        for (const bool reconnect : {false, true}) {
+            QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 19, false));
+            QTRY_COMPARE(share.state(), DesktopSession::Requested);
+            share.accept();
+            QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+            QCOMPARE(view.codec(), reconnect ? VideoCodec::H264 : VideoCodec::HEVC);
+            QCOMPARE(share.codec(), view.codec());
+            if (!reconnect) {
+                view.chooseVideoFormat(VideoCodec::H264, VideoChroma::YUV420);
+                QTRY_COMPARE(view.codec(), VideoCodec::H264);
+                QCOMPARE(share.codec(), VideoCodec::H264);
+            }
+            view.stop();
+            QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        }
     }
 
     void hevcNegotiationAndFallback_data()

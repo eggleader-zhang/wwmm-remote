@@ -34,6 +34,19 @@
 namespace wwmm {
 namespace {
 constexpr quint8 leftControl = 224, leftGui = 227, tab = 43;
+constexpr auto videoFormatSetting = "desktop/videoFormat";
+
+struct VideoFormatPreference {
+    VideoCodec codec;
+    VideoChroma chroma;
+    const char *value;
+};
+
+constexpr VideoFormatPreference videoFormatPreferences[] = {
+    {VideoCodec::H264, VideoChroma::YUV420, "h264"},
+    {VideoCodec::HEVC, VideoChroma::YUV420, "hevc"},
+    {VideoCodec::HEVC, VideoChroma::YUV444, "hevc444"},
+};
 
 bool isWindowsTaskViewKey(const InputEvent &event)
 {
@@ -337,6 +350,12 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
                                  QAction *macKeysAction)
     : QWidget(parent), session_(session), discovery_(discovery), macKeysAction_(macKeysAction)
 {
+    const auto savedFormat = QSettings().value(videoFormatSetting).toString();
+    for (const auto &format : videoFormatPreferences)
+        if (savedFormat == QLatin1StringView(format.value)) {
+            session_.chooseVideoFormat(format.codec, format.chroma);
+            break;
+        }
     auto cursorAction = [this, settings](const QString &label, const QString &key) {
         auto *action = new QAction(label, this);
         action->setCheckable(true);
@@ -634,6 +653,8 @@ void DesktopControls::updateConnectionStats()
 {
     if (!viewer_ || session_.state() != DesktopSession::Viewing)
         return;
+    viewer_->showVideoFormat(session_.preferredCodec(), session_.preferredChroma(), session_.codec(), session_.chroma(),
+                             session_.codecProtocol(), session_.supportsHevc(), session_.supportsChroma444());
     auto stats = session_.connectionStats();
     stats.framesPerSecond = presentedFps_;
     stats.frameSize = viewer_->inputSurface()->pictureSize();
@@ -1011,6 +1032,14 @@ void DesktopControls::openViewer()
     });
     connect(viewer_, &DesktopViewer::qualityRequested, &session_, &DesktopSession::chooseQuality);
     connect(viewer_, &DesktopViewer::frameRateRequested, &session_, &DesktopSession::chooseFrameRate);
+    connect(viewer_, &DesktopViewer::videoFormatRequested, this, [this](VideoCodec codec, VideoChroma chroma) {
+        for (const auto &format : videoFormatPreferences)
+            if (format.codec == codec && format.chroma == chroma) {
+                QSettings().setValue(videoFormatSetting, QLatin1StringView(format.value).toString());
+                session_.chooseVideoFormat(codec, chroma);
+                break;
+            }
+    });
     connect(viewer_, &DesktopViewer::soundRequested, &session_, &DesktopSession::enableSound);
     viewer_->setPeerName(name);
     viewer_->setWindowTitle(title);

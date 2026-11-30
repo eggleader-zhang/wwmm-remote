@@ -47,11 +47,31 @@ int nativeKeyCode(DesktopOS os, quint8 usage)
 
 quint8 hidKey(DesktopOS os, int code)
 {
+    if (os == DesktopOS::windows && (code == 0x136 || code == 0x145))
+        code &= 0xff;
     if (code >= 0)
         for (auto k : codes)
             if ((os == DesktopOS::macOS ? k.mac : k.win) == code)
                 return k.usage;
     return 0;
+}
+
+quint8 windowsKeyUsage(quint32 vk, quint32 scanCode, bool extended)
+{
+    // 优先使用区分左右的虚拟键。AltGr 的伴生左 Ctrl 不属于实际输入。
+    switch (vk) {
+    case 0xa2: return (scanCode & 0x200) ? 0 : 224;
+    case 0xa0: return 225;
+    case 0xa4: return 226;
+    case 0x5b: return 227;
+    case 0xa3: return 228;
+    case 0xa1: return 229;
+    case 0xa5: return 230;
+    case 0x5c: return 231;
+    case 0x13: return 72;
+    case 0x90: return 83;
+    default: return hidKey(DesktopOS::windows, int(scanCode & 0xff) | (extended ? 0x100 : 0));
+    }
 }
 
 quint8 modifierBit(quint8 usage)

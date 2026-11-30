@@ -34,6 +34,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScreen>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -255,6 +256,25 @@ QString resolutionText(VideoQuality quality)
 QString qualityText(VideoQuality quality)
 {
     return quality == VideoQuality::HD ? DesktopViewer::tr("720p 自适应") : resolutionText(quality);
+}
+
+struct VideoFormatOption {
+    VideoCodec codec;
+    VideoChroma chroma;
+    const char *label, *buttonName;
+};
+
+constexpr std::array<VideoFormatOption, 3> videoFormats{{
+    {VideoCodec::H264, VideoChroma::YUV420, "H.264", "videoFormatH264"},
+    {VideoCodec::HEVC, VideoChroma::YUV420, "H.265", "videoFormatHevc"},
+    {VideoCodec::HEVC, VideoChroma::YUV444, "H.265 4:4:4", "videoFormatHevc444"},
+}};
+
+int videoFormatIndex(VideoCodec codec, VideoChroma chroma)
+{
+    if (codec == VideoCodec::H264)
+        return 0;
+    return chroma == VideoChroma::YUV444 ? 2 : 1;
 }
 
 QString peerViewSettings(const QByteArray &key)
@@ -868,7 +888,7 @@ class ControlCenterPopup final : public QWidget {
     Q_DECLARE_TR_FUNCTIONS(ControlCenterPopup)
   public:
     struct Actions {
-        QMenu *quality, *frameRate;
+        QMenu *quality, *frameRate, *videoFormat;
         QAction *fit, *original, *fullscreen, *fullscreenBall, *sound, *localCursor, *remoteCursor, *dynamicCursor,
             *macKeys, *stats, *end;
     };
@@ -876,13 +896,22 @@ class ControlCenterPopup final : public QWidget {
     ControlCenterPopup(DesktopViewer *viewer, QPushButton *anchor, const Actions &actions)
         : QWidget(viewer, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint),
           viewer_(viewer), anchor_(anchor), currentAnchor_(anchor), menu_(viewer->sessionMenu()),
-          quality_(actions.quality), frameRate_(actions.frameRate), stats_(actions.stats)
+          quality_(actions.quality), frameRate_(actions.frameRate), videoFormat_(actions.videoFormat), stats_(actions.stats)
     {
         setObjectName("controlCenterPopup");
         setAccessibleName(tr("控制中心"));
         setAttribute(Qt::WA_TranslucentBackground);
-        setFixedWidth(320);
-        auto *column = new QVBoxLayout(this);
+        auto *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(1, 2, 1, 2);
+        scroll_ = new QScrollArea(this);
+        scroll_->setFrameShape(QFrame::NoFrame);
+        scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll_->setWidgetResizable(true);
+        scroll_->setFocusPolicy(Qt::NoFocus);
+        scroll_->viewport()->setAutoFillBackground(false);
+        outer->addWidget(scroll_);
+        auto *content = new QWidget;
+        auto *column = new QVBoxLayout(content);
         column->setContentsMargins(11, 10, 11, 10);
         column->setSpacing(7);
 
@@ -916,6 +945,21 @@ class ControlCenterPopup final : public QWidget {
         frameRateNotice_->setObjectName("frameRateFallbackNotice");
         frameRateNotice_->hide();
         frameRateLayout->addWidget(frameRateNotice_);
+
+        auto *videoFormatLayout = addSection(column, tr("编码"), false);
+        videoFormatSection_ = videoFormatLayout->parentWidget();
+        videoFormatSection_->setObjectName("videoFormatSection");
+        auto *formats = addSegments(videoFormatLayout);
+        for (auto *action : videoFormat_->actions()) {
+            const auto &format = videoFormats[std::size_t(action->data().toInt())];
+            auto *button = addButton(formats->parentWidget(), format.buttonName);
+            formats->addWidget(button, 1);
+            bind({button, action});
+        }
+        videoFormatNotice_ = new QLabel(videoFormatSection_);
+        videoFormatNotice_->setObjectName("videoFormatFallbackNotice");
+        videoFormatNotice_->hide();
+        videoFormatLayout->addWidget(videoFormatNotice_);
 
         auto *display = addSection(column, tr("显示"), false);
         auto *displayRow = new QHBoxLayout;
@@ -970,11 +1014,14 @@ class ControlCenterPopup final : public QWidget {
         });
         setStatsCorner(viewer_->statsCorner());
 
-        auto *end = addButton(this, "endSessionButton");
+        auto *end = addButton(content, "endSessionButton");
         column->addWidget(end);
         bind({.button = end, .action = actions.end, .dismiss = true});
 
-        for (auto *menu : {menu_, quality_, frameRate_})
+        scroll_->setWidget(content);
+        content->setAutoFillBackground(false);
+        content->installEventFilter(this);
+        for (auto *menu : {menu_, quality_, frameRate_, videoFormat_})
             if (menu)
                 menu->installEventFilter(this);
         syncActions();
@@ -992,6 +1039,7 @@ class ControlCenterPopup final : public QWidget {
             }
         syncActions();
         placeBelowButton();
+        scroll_->verticalScrollBar()->setValue(0);
         show();
     }
 
@@ -999,12 +1047,20 @@ class ControlCenterPopup final : public QWidget {
     {
         constexpr int gap = 4;
         constexpr int sideGap = 8;
-        layout()->activate();
-        resize(width(), layout()->sizeHint().height());
+        constexpr int popupWidth = 320;
         QWidget *target = currentAnchor_ ? currentAnchor_.data() : anchor_;
         const auto *screen = (target && target->screen()) ? target->screen() : viewer_->screen();
         const QRect area =
             screen ? (viewer_->isFullScreen() ? screen->geometry() : screen->availableGeometry()) : QRect{};
+        auto *content = scroll_->widget();
+        auto *contentLayout = content->layout();
+        contentLayout->activate();
+        const int contentHeight = contentLayout->sizeHint().height();
+        content->setMinimumHeight(contentHeight);
+        const auto margins = layout()->contentsMargins();
+        const int popupHeight = contentHeight + margins.top() + margins.bottom();
+        setFixedSize(area.isEmpty() ? QSize(popupWidth, popupHeight)
+                                    : QSize(qMin(popupWidth, area.width()), qMin(popupHeight, area.height())));
 
         QPoint origin;
         if (target == anchor_ && target->isVisible()) {
@@ -1051,6 +1107,10 @@ class ControlCenterPopup final : public QWidget {
             origin.setX(qMax(clamp.left() + margin, clamp.right() + 1 - margin - width()));
             origin.setY(clamp.top() + margin);
         }
+        if (!area.isEmpty()) {
+            origin.setX(qBound(area.left(), origin.x(), area.right() + 1 - width()));
+            origin.setY(qBound(area.top(), origin.y(), area.bottom() + 1 - height()));
+        }
         move(origin);
     }
 
@@ -1071,15 +1131,25 @@ class ControlCenterPopup final : public QWidget {
         frameRateNotice_->setVisible(active < limit);
     }
 
+    void setVideoFormat(int preferred, int active, bool supported)
+    {
+        const bool fallback = supported && active < preferred;
+        const auto label = QLatin1StringView(videoFormats[std::size_t(active)].label);
+        videoFormatNotice_->setText(fallback ? tr("已自动回退至 %1").arg(label) : QString{});
+        videoFormatNotice_->setVisible(fallback);
+    }
+
     void setDark(bool dark)
     {
         dark_ = dark;
         const auto &theme = viewerTheme(dark);
         setStyleSheet(QStringLiteral(R"(
+            QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
             QLabel { color: %1; }
             QLabel#popupSectionTitle { color: %2; font-weight: 600; }
             QLabel#adaptiveQualityNotice { color: %2; padding-left: 4px; }
-            QLabel#frameRateFallbackNotice { color: %2; padding-left: 4px; font-size: 11px; }
+            QLabel#frameRateFallbackNotice, QLabel#videoFormatFallbackNotice {
+                color: %2; padding-left: 4px; font-size: 11px; }
             QFrame#popupDivider { background: %3; }
             QWidget#popupSegments { background: %4; border-radius: 9px; }
             QPushButton { color: %1; background: %4; border: 1px solid %3; border-radius: 7px; padding: 3px 6px; }
@@ -1119,6 +1189,10 @@ class ControlCenterPopup final : public QWidget {
         case QEvent::EnabledChange:
             syncActions();
             break;
+        case QEvent::LayoutRequest:
+            if (object == scroll_->widget() && isVisible())
+                placeBelowButton();
+            break;
         default:
             break;
         }
@@ -1147,7 +1221,7 @@ class ControlCenterPopup final : public QWidget {
 
     QVBoxLayout *addSection(QVBoxLayout *column, const QString &title, bool divider = true)
     {
-        auto *section = new QWidget(this);
+        auto *section = new QWidget(column->parentWidget());
         column->addWidget(section);
         auto *layout = new QVBoxLayout(section);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -1237,16 +1311,18 @@ class ControlCenterPopup final : public QWidget {
         qualitySection_->setVisible(quality_->menuAction()->isVisible());
         qualitySection_->setEnabled(quality_->menuAction()->isEnabled());
         frameRateSection_->setVisible(frameRate_->menuAction()->isVisible());
+        videoFormatSection_->setVisible(videoFormat_->menuAction()->isVisible());
         cornerGroup_->buttons().constFirst()->parentWidget()->setVisible(stats_->isVisible());
     }
 
     DesktopViewer *viewer_;
     QPushButton *anchor_;
     QPointer<QWidget> currentAnchor_;
-    QMenu *menu_, *quality_, *frameRate_;
+    QMenu *menu_, *quality_, *frameRate_, *videoFormat_;
     QAction *stats_;
-    QWidget *qualitySection_, *frameRateSection_;
-    QLabel *qualityNotice_, *frameRateNotice_;
+    QScrollArea *scroll_;
+    QWidget *qualitySection_, *frameRateSection_, *videoFormatSection_;
+    QLabel *qualityNotice_, *frameRateNotice_, *videoFormatNotice_;
     QButtonGroup *cornerGroup_;
     QList<ActionControl> controls_;
     QList<PopupSwitch *> switches_;
@@ -1735,6 +1811,21 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         emit frameRateRequested(action->data().toInt());
         focusVideo();
     });
+    videoFormat_ = menu->addMenu(tr("视频编码"));
+    videoFormat_->setObjectName("videoFormatMenu");
+    videoFormat_->setToolTipsVisible(true);
+    auto *formats = new QActionGroup(videoFormat_);
+    for (int i = 0; const auto &format : videoFormats) {
+        auto *action = videoFormat_->addAction(QString::fromLatin1(format.label));
+        action->setCheckable(true);
+        action->setData(i++);
+        formats->addAction(action);
+    }
+    connect(videoFormat_, &QMenu::triggered, this, [this](QAction *action) {
+        const auto &format = videoFormats[std::size_t(action->data().toInt())];
+        emit videoFormatRequested(format.codec, format.chroma);
+        focusVideo();
+    });
     auto *scale = new QActionGroup(menu);
     fit_ = menu->addAction(tr("适应窗口"));
     original_ = menu->addAction(tr("原始像素（1:1）"));
@@ -1818,7 +1909,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     connect(end, &QAction::triggered, this, &QDialog::accept);
 
     popup_ = new ControlCenterPopup(this, controlCenter_, {
-        .quality = quality_, .frameRate = frameRate_,
+        .quality = quality_, .frameRate = frameRate_, .videoFormat = videoFormat_,
         .fit = fit_, .original = original_, .fullscreen = fullScreen_, .fullscreenBall = fullscreenBallAction_,
         .sound = sound_, .localCursor = cursorActions.value(0), .remoteCursor = cursorActions.value(1),
         .dynamicCursor = interactive ? cursorActions.value(2) : nullptr,
@@ -2257,6 +2348,7 @@ void DesktopViewer::showInterrupted(const QString &message, bool canRetry)
     displays_->menuAction()->setVisible(false);
     quality_->menuAction()->setVisible(false);
     frameRate_->menuAction()->setVisible(false);
+    videoFormat_->menuAction()->setVisible(false);
     sound_->setVisible(false);
     collaboration_->setVisible(false);
     monitoring_->setVisible(false);
@@ -2285,6 +2377,27 @@ void DesktopViewer::showFrameRate(int limit, int active, bool supported)
     popup_->setFrameRate(limit, active);
 }
 
+void DesktopViewer::showVideoFormat(VideoCodec preferredCodec, VideoChroma preferredChroma,
+                                    VideoCodec activeCodec, VideoChroma activeChroma,
+                                    bool supported, bool hevcSupported, bool chroma444Supported)
+{
+    const int preferred = videoFormatIndex(preferredCodec, preferredChroma);
+    const int active = videoFormatIndex(activeCodec, activeChroma);
+    for (auto *action : videoFormat_->actions()) {
+        const int index = action->data().toInt();
+        QString tooltip;
+        if (index > 0 && !hevcSupported)
+            tooltip = tr("当前设备或对端硬件不支持 H.265");
+        else if (index == 2 && !chroma444Supported)
+            tooltip = tr("当前设备或对端硬件不支持 H.265 4:4:4");
+        action->setEnabled(tooltip.isEmpty());
+        action->setToolTip(tooltip);
+        action->setChecked(index == preferred);
+    }
+    videoFormat_->menuAction()->setVisible(supported);
+    popup_->setVideoFormat(preferred, active, supported);
+}
+
 void DesktopViewer::showDesktop(bool rich, bool frameRateControl)
 {
     clearRemoteCursorShape();
@@ -2297,6 +2410,7 @@ void DesktopViewer::showDesktop(bool rich, bool frameRateControl)
     sound_->setVisible(rich);
     showQuality(VideoQuality::FullHD, VideoQuality::FullHD);
     showFrameRate(videoFps, videoFps, rich && frameRateControl);
+    videoFormat_->menuAction()->setVisible(false);
     setDisplays({}, 0);
     showSound(false, false);
     preedit_.clear();

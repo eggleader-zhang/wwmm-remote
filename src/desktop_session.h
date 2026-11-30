@@ -67,9 +67,9 @@ class DesktopSession final : public QObject {
     bool supportsHevc() const { return formatLimit_ >= Hevc420; }
     bool supportsChroma444() const { return formatLimit_ >= Hevc444; }
     VideoCodec codec() const { return format_ == Avc420 ? VideoCodec::H264 : VideoCodec::HEVC; }
-    VideoCodec preferredCodec() const { return preferredFormat_ == Avc420 ? VideoCodec::H264 : VideoCodec::HEVC; }
+    VideoCodec preferredCodec() const { return preferredVideoFormat() == Avc420 ? VideoCodec::H264 : VideoCodec::HEVC; }
     VideoChroma chroma() const { return format_ == Hevc444 ? VideoChroma::YUV444 : VideoChroma::YUV420; }
-    VideoChroma preferredChroma() const { return preferredFormat_ == Hevc444 ? VideoChroma::YUV444 : VideoChroma::YUV420; }
+    VideoChroma preferredChroma() const { return preferredVideoFormat() == Hevc444 ? VideoChroma::YUV444 : VideoChroma::YUV420; }
     void chooseVideoFormat(VideoCodec codec, VideoChroma chroma);
     bool reduceVideoFormat(const QString &reason = {});
     bool recoverVideo(const QString &reason = {});
@@ -150,6 +150,7 @@ class DesktopSession final : public QObject {
     MediaFactory mediaFactory_;
     // v19 的格式按保真度排列，同一数值也是协议中的单字节标识。
     enum Format : quint8 { Avc420, Hevc420, Hevc444 };
+    Format preferredVideoFormat() const;
     Format localFormatLimit(bool encoding) const;
     void startControl();
     void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint);

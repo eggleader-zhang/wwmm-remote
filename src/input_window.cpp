@@ -81,17 +81,12 @@ quint8 physicalKey(const QKeyEvent &e)
         e.nativeModifiers())
         return hidKey(DesktopOS::macOS, int(e.nativeVirtualKey()));
 #else
-    if (e.nativeScanCode()) {
-        const auto native = e.nativeScanCode();
-        int scan = int(native & 0xff);
-        if ((native & 0xff00) == 0xe000 || (native & 0x100) || (e.nativeModifiers() & 0x01000000))
-            scan |= 0x100;
-        if (e.nativeVirtualKey() == 0x13)
-            return 72; // VK_PAUSE
-        if (e.nativeVirtualKey() == 0xa5 || e.key() == Qt::Key_AltGr)
-            scan = 0x138;
-        return hidKey(DesktopOS::windows, scan);
-    }
+    if (e.key() == Qt::Key_AltGr)
+        return 230;
+    const auto native = e.nativeScanCode();
+    const bool extended = (native & 0xff00) == 0xe000 || (native & 0x100) || (e.nativeModifiers() & 0x01000000);
+    if (const auto usage = windowsKeyUsage(e.nativeVirtualKey(), native, extended))
+        return usage;
 #endif
     return fallbackKey(e.key());
 }
@@ -299,6 +294,11 @@ void InputWindow::handleKey(QKeyEvent *event)
     const bool down = event->type() == QEvent::KeyPress;
     if (!down && event->isAutoRepeat())
         return;
+#ifdef Q_OS_WIN
+    // 忽略 AltGr 的伴生左 Ctrl，避免回退映射或修饰键状态误用该事件。
+    if (event->nativeVirtualKey() == 0xa2 && (event->nativeScanCode() & 0x200))
+        return;
+#endif
     const auto code = physicalKey(*event);
     const auto bit = modifierBit(code);
     InputEvent e;

@@ -40,6 +40,47 @@ bool newerInput(quint32 a, quint32 b);
 quint8 modifierBit(quint8 usage);
 int nativeKeyCode(DesktopOS os, quint8 usage);
 quint8 hidKey(DesktopOS os, int nativeCode);
+quint8 windowsKeyUsage(quint32 vk, quint32 scanCode, bool extended);
+
+class CursorVisibilityState {
+  public:
+    void keyboardInput(bool systemVisible, double now)
+    {
+        observeSystemVisibility(systemVisible, now);
+        if (systemVisible)
+            lastKey_ = now;
+        else if (state_ == State::ForcedVisible)
+            state_ = State::HiddenAfterInput;
+    }
+
+    bool observeSystemVisibility(bool systemVisible, double now)
+    {
+        if (systemVisible) {
+            state_ = State::Normal;
+            return true;
+        }
+        if (state_ == State::Normal && lastKey_) {
+            // 应用处理合成键盘事件和光标采样均有延迟，时间单位为秒。
+            if (now - *lastKey_ <= 0.5)
+                state_ = State::HiddenAfterInput;
+            lastKey_.reset();
+        }
+        return state_ == State::ForcedVisible;
+    }
+
+    void pointerActivity(bool visibleAfterWake)
+    {
+        if (visibleAfterWake)
+            state_ = State::Normal;
+        else if (state_ == State::HiddenAfterInput)
+            state_ = State::ForcedVisible;
+    }
+
+  private:
+    enum class State { Normal, HiddenAfterInput, ForcedVisible };
+    State state_ = State::Normal;
+    std::optional<double> lastKey_;
+};
 
 class InputSink {
   public:

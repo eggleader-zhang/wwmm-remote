@@ -27,6 +27,12 @@ DesktopSession::Format DesktopSession::localFormatLimit(bool encoding) const
     return (encoding ? caps.hevc444Encode : caps.hevc444Decode) ? Hevc444 : Hevc420;
 }
 
+DesktopSession::Format DesktopSession::preferredVideoFormat() const
+{
+    // 查看端保留用户选择，协商上限只约束实际使用的格式。
+    return state_ == Viewing ? initialFormat_.value_or(preferredFormat_) : preferredFormat_;
+}
+
 void DesktopSession::chooseVideoFormat(VideoCodec codec, VideoChroma chroma)
 {
     if ((codec != VideoCodec::H264 && codec != VideoCodec::HEVC) ||
@@ -42,8 +48,11 @@ void DesktopSession::chooseVideoFormat(VideoCodec codec, VideoChroma chroma)
         return;
     if (state_ == Sharing)
         applyVideoFormat(choice, choice);
-    else if (state_ == Viewing && !control_->send(QByteArray("E") + char(choice)))
-        interrupt(tr("视频格式设置连接已断开。"));
+    else if (state_ == Viewing) {
+        initialFormat_ = choice;
+        if (!control_->send(QByteArray("E") + char(choice)))
+            interrupt(tr("视频格式设置连接已断开。"));
+    }
 }
 
 void DesktopSession::applyVideoFormat(Format active, Format preferred)

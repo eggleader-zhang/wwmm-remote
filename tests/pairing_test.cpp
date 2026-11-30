@@ -19,6 +19,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QCheckBox>
 #include <QFile>
@@ -31,6 +32,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -1496,6 +1498,58 @@ class PairTest : public QObject
     }
 
 #ifdef Q_OS_WIN
+    void viewerWindowsPhysicalKeys()
+    {
+        QList<InputEvent> keys;
+        InputWindow surface(true);
+        connect(&surface, &InputWindow::input, &surface, [&](const InputEvent &event) { keys.append(event); });
+        QFocusEvent focus(QEvent::FocusIn);
+        QCoreApplication::sendEvent(&surface, &focus);
+        surface.presented();
+        auto send = [&surface](QEvent::Type type, Qt::Key key, Qt::KeyboardModifiers mods,
+                               quint32 scan, quint32 vk, quint32 flags = 0) {
+            QKeyEvent event(type, key, mods, scan, vk, flags);
+            QCoreApplication::sendEvent(&surface, &event);
+        };
+        using enum QEvent::Type;
+        for (const bool mapped : {false, true}) {
+            surface.setMacKeyboard(mapped);
+            QVERIFY(!surface.keyboardGrabbed());
+            send(KeyPress, Qt::Key_Shift, Qt::ShiftModifier, 0, VK_RSHIFT);
+            send(KeyPress, Qt::Key_A, Qt::ShiftModifier, 0x1e, 'A');
+            send(KeyRelease, Qt::Key_A, Qt::ShiftModifier, 0x1e, 'A');
+            send(KeyPress, Qt::Key_Exclam, Qt::ShiftModifier, 0x02, '1');
+            send(KeyRelease, Qt::Key_Exclam, Qt::ShiftModifier, 0x02, '1');
+            send(KeyPress, Qt::Key_Right, Qt::ShiftModifier, 0xe04d, VK_RIGHT);
+            send(KeyRelease, Qt::Key_Right, Qt::ShiftModifier, 0x14d, VK_RIGHT);
+            send(KeyRelease, Qt::Key_Shift, Qt::NoModifier, 0x36, VK_SHIFT, 0x01000000);
+            const QList<int> expected{229, 4, -4, 30, -30, 79, -79, -229};
+            QCOMPARE(keys.size(), expected.size());
+            for (qsizetype i = 0; i < keys.size(); ++i) {
+                const auto &key = keys.at(i);
+                QCOMPARE(key.kind, expected.at(i) > 0 ? InputKind::KeyDown : InputKind::KeyUp);
+                QCOMPARE(key.key, quint8(qAbs(expected.at(i))));
+                QCOMPARE(key.mods, i == keys.size() - 1 ? quint8(0) : quint8(0x20));
+            }
+            keys.clear();
+        }
+
+        send(KeyPress, Qt::Key_Control, Qt::ControlModifier, 0x21d, VK_LCONTROL);
+        send(KeyPress, Qt::Key_AltGr, Qt::GroupSwitchModifier, 0, 0);
+        send(KeyRelease, Qt::Key_AltGr, Qt::NoModifier, 0, 0);
+        send(KeyPress, Qt::Key_Pause, Qt::NoModifier, 0, VK_PAUSE);
+        send(KeyRelease, Qt::Key_Pause, Qt::NoModifier, 0, VK_PAUSE);
+        send(KeyPress, Qt::Key_NumLock, Qt::NoModifier, 0, VK_NUMLOCK);
+        send(KeyRelease, Qt::Key_NumLock, Qt::NoModifier, 0, VK_NUMLOCK);
+        send(KeyPress, Qt::Key_B, Qt::NoModifier, 0xff, 'B');
+        send(KeyRelease, Qt::Key_B, Qt::NoModifier, 0xff, 'B');
+        const QList<int> expected{230, -230, 72, -72, 83, -83, 5, -5};
+        QList<int> actual;
+        for (const auto &key : keys)
+            actual << (key.kind == InputKind::KeyDown ? int(key.key) : -int(key.key));
+        QCOMPARE(actual, expected);
+    }
+
     void macKeyPreferences()
     {
         const auto org = QCoreApplication::organizationName();
@@ -2318,6 +2372,170 @@ class PairTest : public QObject
         dialog.showFrameRate(60, 60, false);
         QVERIFY(row->isHidden() && notice->isHidden() && !menu->menuAction()->isVisible());
         QCOMPARE(requests.size(), 3);
+    }
+
+    void viewerVideoFormatControls()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        DesktopViewer dialog(nullptr, false, true);
+        auto *menu = dialog.sessionMenu()->findChild<QMenu *>("videoFormatMenu");
+        auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
+        auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
+        QVERIFY(menu && center && popup);
+        auto *row = popup->findChild<QWidget *>("videoFormatSection");
+        auto *frameRate = popup->findChild<QWidget *>("frameRateSection");
+        auto *fit = popup->findChild<QPushButton *>("fitWindowButton");
+        auto *notice = popup->findChild<QLabel *>("videoFormatFallbackNotice");
+        auto *scroll = popup->findChild<QScrollArea *>();
+        auto *end = popup->findChild<QPushButton *>("endSessionButton");
+        QVERIFY(row && frameRate && fit && notice && scroll && end);
+        QCOMPARE(menu->title(), QStringLiteral("视频编码"));
+        QVERIFY(!menu->menuAction()->isVisible() && row->isHidden() && notice->isHidden());
+        const auto *layout = row->parentWidget()->layout();
+        const int index = layout->indexOf(row);
+        QVERIFY(index > 0);
+        QCOMPARE(layout->itemAt(index - 1)->widget(), frameRate);
+        QVERIFY(layout->itemAt(index + 1)->widget()->isAncestorOf(fit));
+
+        constexpr auto h264 = VideoCodec::H264, hevc = VideoCodec::HEVC;
+        constexpr auto yuv420 = VideoChroma::YUV420, yuv444 = VideoChroma::YUV444;
+        dialog.showDesktop(true, true);
+        dialog.showVideoFormat(hevc, yuv420, hevc, yuv420, true, true, true);
+        dialog.pictureShown();
+        const auto screen = dialog.screen()->availableGeometry();
+        dialog.resize(qMin(720, screen.width()), qMin(440, screen.height()));
+        dialog.move(screen.left(), screen.bottom() + 1 - dialog.height());
+        dialog.show();
+        center->click();
+        QTRY_VERIFY(popup->isVisible() && row->isVisible());
+        QVERIFY(menu->menuAction()->isVisible() && notice->isHidden() && menu->toolTipsVisible());
+        QTRY_VERIFY(screen.contains(popup->frameGeometry()));
+        const auto actions = menu->actions();
+        QCOMPARE(actions.size(), 3);
+        const QList<QPushButton *> buttons{row->findChild<QPushButton *>("videoFormatH264"),
+                                           row->findChild<QPushButton *>("videoFormatHevc"),
+                                           row->findChild<QPushButton *>("videoFormatHevc444")};
+        const QStringList labels{"H.264", "H.265", "H.265 4:4:4"};
+        QVERIFY(actions.at(1)->isChecked());
+        QSignalSpy requests(&dialog, &DesktopViewer::videoFormatRequested);
+        for (qsizetype i = 0; i < actions.size(); ++i) {
+            auto *button = buttons.at(i);
+            auto *action = actions.at(i);
+            QVERIFY(button && button->isVisible() && button->isEnabled() && button->isCheckable());
+            QCOMPARE(button->text(), labels.at(i));
+            QCOMPARE(action->text(), labels.at(i));
+            if (i == 1)
+                action->trigger();
+            else
+                QTest::mouseClick(button, Qt::LeftButton);
+            QCOMPARE(requests.size(), i + 1);
+            QCOMPARE(requests.last().at(0).value<VideoCodec>(), i == 0 ? h264 : hevc);
+            QCOMPARE(requests.last().at(1).value<VideoChroma>(), i == 2 ? yuv444 : yuv420);
+            for (qsizetype j = 0; j < actions.size(); ++j) {
+                QCOMPARE(actions.at(j)->isChecked(), i == j);
+                QCOMPARE(buttons.at(j)->isChecked(), i == j);
+            }
+        }
+
+        dialog.showVideoFormat(hevc, yuv444, hevc, yuv420, true, true, false);
+        QVERIFY(buttons.at(1)->isEnabled() && buttons.at(2)->isChecked() && !buttons.at(2)->isEnabled());
+        QVERIFY(!actions.at(2)->isEnabled() && actions.at(2)->isChecked());
+        QCOMPARE(buttons.at(2)->toolTip(), QStringLiteral("当前设备或对端硬件不支持 H.265 4:4:4"));
+        QVERIFY(notice->isVisible());
+        QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.265"));
+        dialog.showVideoFormat(hevc, yuv444, h264, yuv420, true, false, false);
+        QVERIFY(buttons.at(0)->isEnabled());
+        for (qsizetype i = 1; i < actions.size(); ++i) {
+            QVERIFY(!buttons.at(i)->isEnabled() && !actions.at(i)->isEnabled());
+            QCOMPARE(actions.at(i)->toolTip(), QStringLiteral("当前设备或对端硬件不支持 H.265"));
+            QCOMPARE(buttons.at(i)->toolTip(), actions.at(i)->toolTip());
+            buttons.at(i)->click();
+        }
+        QCOMPARE(requests.size(), 3);
+        QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.264"));
+        QTRY_VERIFY(screen.contains(popup->frameGeometry()));
+        const auto endIsReachable = [&] {
+            scroll->ensureWidgetVisible(end);
+            return scroll->viewport()->rect().contains(QRect(end->mapTo(scroll->viewport(), QPoint{}), end->size()));
+        };
+        QTRY_VERIFY(endIsReachable());
+
+        dialog.showVideoFormat(h264, yuv420, hevc, yuv420, true, true, true);
+        QVERIFY(buttons.at(2)->isEnabled() && buttons.at(0)->isChecked() && notice->isHidden());
+        QVERIFY(!buttons.at(2)->toolTip().contains(QStringLiteral("不支持")));
+        dialog.showVideoFormat(hevc, yuv420, h264, yuv420, false, false, false);
+        QVERIFY(row->isHidden() && notice->isHidden() && !menu->menuAction()->isVisible());
+        dialog.showVideoFormat(hevc, yuv420, hevc, yuv420, true, true, true);
+        dialog.showInterrupted(QStringLiteral("会话已中断"), true);
+        QVERIFY(row->isHidden() && !menu->menuAction()->isVisible());
+    }
+
+    void viewerVideoFormatPreference()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        constexpr auto key = "desktop/videoFormat";
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        const auto full = [] { return VideoCodecCapabilities{true, true, true, true}; };
+
+        for (const bool reload : {false, true}) {
+            DesktopSession view(viewer.probe, viewer.store, {}, nullptr, full);
+            DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, [reload] {
+                return VideoCodecCapabilities{true, true, !reload, !reload};
+            });
+            QWidget window;
+            QMenu settingsMenu;
+            DesktopControls controls(view, discovery, &settingsMenu, &window);
+            if (reload) {
+                QCOMPARE(view.preferredCodec(), VideoCodec::HEVC);
+                QCOMPARE(view.preferredChroma(), VideoChroma::YUV444);
+            }
+            DesktopTransportTest::startCursorSession(view, share, host.links.first(), host.store.publicKey());
+            QTRY_COMPARE(share.state(), DesktopSession::Requested);
+            share.accept();
+            QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+            QCOMPARE(view.codec(), VideoCodec::HEVC);
+            QCOMPARE(view.chroma(), VideoChroma::YUV420);
+
+            auto *dialog = controls.findChild<DesktopViewer *>();
+            QVERIFY(dialog);
+            auto *menu = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
+            auto *notice = dialog->findChild<QLabel *>("videoFormatFallbackNotice");
+            QVERIFY(menu && notice && menu->menuAction()->isVisible());
+            const auto actions = menu->actions();
+            QCOMPARE(actions.size(), 3);
+            if (reload) {
+                QVERIFY(!view.supportsChroma444());
+                QCOMPARE(view.preferredChroma(), VideoChroma::YUV444);
+                QVERIFY(actions.at(2)->isChecked() && !actions.at(2)->isEnabled());
+                QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.265"));
+            } else {
+                QVERIFY(!QSettings().contains(key) && actions.at(1)->isChecked());
+                const QStringList values{"h264", "hevc", "hevc444"};
+                for (qsizetype i = 0; i < actions.size(); ++i) {
+                    actions.at(i)->trigger();
+                    QCOMPARE(QSettings().value(key).toString(), values.at(i));
+                    QTRY_COMPARE(view.codec(), i == 0 ? VideoCodec::H264 : VideoCodec::HEVC);
+                    QTRY_COMPARE(view.chroma(), i == 2 ? VideoChroma::YUV444 : VideoChroma::YUV420);
+                }
+                QVERIFY(share.reduceVideoFormat());
+                QTRY_COMPARE(view.chroma(), VideoChroma::YUV420);
+                QVERIFY(actions.at(2)->isChecked());
+                QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.265"));
+                QCOMPARE(QSettings().value(key).toString(), QStringLiteral("hevc444"));
+            }
+            view.stop();
+            QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        }
     }
 
     void viewerStatsCornersAndTrend()

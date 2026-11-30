@@ -60,12 +60,11 @@ LRESULT CALLBACK WindowsKeyboardGrab::keyboardProc(int code, WPARAM message, LPA
 
 bool WindowsKeyboardGrab::handle(const KBDLLHOOKSTRUCT &event, bool down)
 {
-    // Windows marks the synthetic companion Ctrl for AltGr with the 0x200 scan bit.
-    // The physical right Alt is a single right Command on the Mac.
+    // Windows 用扫描码的 0x200 位标记 AltGr 的伴生 Ctrl。物理右 Alt 单独映射为 Mac 的右 Command。
     if (event.vkCode == VK_LCONTROL && (event.scanCode & 0x200))
         return !preexisting_ && !releasing_;
-    const int scan = int(event.scanCode & 0xff) | ((event.flags & LLKHF_EXTENDED) ? 0x100 : 0);
-    const quint8 usage = event.vkCode == VK_PAUSE ? 72 : hidKey(DesktopOS::windows, scan);
+    const auto usage = windowsKeyUsage(quint32(event.vkCode), quint32(event.scanCode),
+                                       (event.flags & LLKHF_EXTENDED) != 0);
     if (!usage || nativeKeyCode(DesktopOS::macOS, usage) < 0)
         return false;
     const auto bit = modifierBit(usage);

@@ -57,6 +57,9 @@ class DesktopViewer final : public QDialog {
     void insertSessionAction(QAction *action);
     void showQuality(VideoQuality limit, VideoQuality active);
     void showFrameRate(int limit, int active, bool supported = true);
+    void showVideoFormat(wwmm::VideoCodec preferredCodec, wwmm::VideoChroma preferredChroma,
+                         wwmm::VideoCodec activeCodec, wwmm::VideoChroma activeChroma,
+                         bool supported, bool hevcSupported, bool chroma444Supported);
     void showInterrupted(const QString &message, bool canRetry);
     void showDesktop(bool rich, bool frameRateControl = false);
     void showSound(bool local, bool peer);
@@ -69,6 +72,7 @@ class DesktopViewer final : public QDialog {
     void displayRequested(quint64 id);
     void qualityRequested(wwmm::VideoQuality quality);
     void frameRateRequested(int fps);
+    void videoFormatRequested(wwmm::VideoCodec codec, wwmm::VideoChroma chroma);
     void soundRequested(bool enable);
     void fileDropped(const QString &path);
     void filesDropped(const QStringList &paths);
@@ -125,7 +129,7 @@ class DesktopViewer final : public QDialog {
     QTabBar *displayTabs_;
     QLabel *shield_, *networkSignal_, *sessionTime_;
     StatsOverlay *statsOverlay_;
-    QMenu *menu_, *displays_, *quality_, *frameRate_;
+    QMenu *menu_, *displays_, *quality_, *frameRate_, *videoFormat_;
     QAction *fit_, *original_, *fullScreen_, *fullscreenBallAction_, *sound_, *collaboration_, *monitoring_, *stats_;
     QMenu *shortcuts_ = nullptr;
     QList<DesktopDisplay> displayList_;
