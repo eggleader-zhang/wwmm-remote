@@ -15,7 +15,7 @@ constexpr int timeoutMs = 3000;
 constexpr int maxInbound = 16;
 // 第七字节的高四位不是 UUID v4 的版本号，普通检测生成的随机数不会带上此标记。
 constexpr QByteArrayView endpointTag("WWMMep01");
-constexpr quint8 desktopVersion = 19;
+constexpr quint8 desktopVersion = 20;
 constexpr int maxInfoSize = probeMessageSize + 1 + 32;
 }
 

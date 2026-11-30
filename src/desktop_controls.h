@@ -31,6 +31,9 @@ class DesktopControls final : public QWidget {
     struct Callbacks;
     void updateState();
     void updateCursorAction();
+    bool dynamicCursorActive() const;
+    void updateCursorPolling(bool reset = false);
+    void refreshCursorShape();
     void updateConnectionStats();
     void updateHostDisplays();
     void startCapture();
@@ -58,7 +61,7 @@ class DesktopControls final : public QWidget {
     TransferBar *transfer_ = nullptr;
     QPushButton *yes_, *stop_, *rememberAccess_;
     DesktopViewer *viewer_ = nullptr;
-    QAction *localCursor_, *remoteCursor_, *macKeysAction_;
+    QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *macKeysAction_;
     std::unique_ptr<HostPrivacyBar> privacyBar_;
     std::shared_ptr<Callbacks> callbacks_;
     std::unique_ptr<DesktopCapture> capture_;
@@ -66,8 +69,10 @@ class DesktopControls final : public QWidget {
     std::unique_ptr<InputSink> inputSink_;
     std::unique_ptr<HostInput> input_;
     QTimer *focusTimer_;
-    QTimer settleMotion_, topology_, frameTimer_;
-    QElapsedTimer lastPolish_, frameClock_;
+    QTimer settleMotion_, topology_, frameTimer_, cursorTimer_;
+    QElapsedTimer lastPolish_, frameClock_, lastCursorPoll_;
+    quint64 cursorToken_ = 0;
+    std::optional<CursorShape> lastCursorShape_, viewerCursorShape_;
     int presentedFps_ = 0;
     VideoQuality playerQuality_ = VideoQuality::FullHD;
     VideoCodec playerCodec_ = VideoCodec::H264;

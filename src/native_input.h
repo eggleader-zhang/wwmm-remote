@@ -1,4 +1,5 @@
 #pragma once
+#include "cursor_shape.h"
 #include "desktop_input.h"
 #include <QObject>
 #include <functional>
@@ -14,6 +15,7 @@ bool openSystemPermissionSettings(PermissionKind kind);
 
 bool allowRemoteInput(QString &reason);
 std::unique_ptr<InputSink> createInputSink(quint64 display = 0);
+std::optional<CursorShape> captureSystemCursor(quint64 &lastToken);
 InputFocus focusedInputKind();
 quint64 clipboardRevision();
 void watchDesktopPower(QObject *context, std::function<void(bool awake)> callback);

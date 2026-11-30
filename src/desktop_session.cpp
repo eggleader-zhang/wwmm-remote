@@ -21,6 +21,8 @@ QByteArray portMessage(char op, quint16 port)
 
 int desktopVersion(const NearbyDevice &peer)
 {
+    if (peer.cursorShape)
+        return 20;
     if (!peer.extendedDesktop)
         return 0;
     if (!peer.richMedia)
@@ -119,7 +121,14 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
         if (control_)
             stop(tr("网络范围已改变，请重新连接桌面。"));
     });
-    connect(this, &DesktopSession::displaySwitched, this, &DesktopSession::retryDisplayFrameRate);
+    cursorSendTimer_.setSingleShot(true);
+    cursorSendTimer_.setInterval(5);
+    connect(&cursorSendTimer_, &QTimer::timeout, this, &DesktopSession::flushCursorShape);
+    connect(this, &DesktopSession::displaySwitched, this, [this](bool formatOnly) {
+        if (!formatOnly)
+            resetCursorShapes();
+        retryDisplayFrameRate(formatOnly);
+    });
     firstVideoFrame_.setSingleShot(true);
     firstVideoFrame_.setInterval(900);
     retryVideo_.setSingleShot(true);
@@ -207,8 +216,13 @@ void DesktopSession::setState(State s)
 {
     state_ = s;
     stateClock_.start();
-    if (s == Viewing && rttProtocol_)
-        rttTimer_.start(400);
+    if (s == Viewing) {
+        setRemoteCursorVisible(preferCursor_);
+        if (state_ != Viewing)
+            return;
+        if (rttProtocol_)
+            rttTimer_.start(400);
+    }
     emit changed();
     if (frameRateProtocol_ && (s == Sharing || s == Viewing))
         emit frameRateChanged();
@@ -239,6 +253,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     rttProtocol_ = version >= 17;
     frameRateProtocol_ = version >= 18;
     codecProtocol_ = version >= 19;
+    cursorShapeProtocol_ = version >= 20;
     captureCursor_ = !cursorProtocol_ || preferCursor_;
     macKeyboardProtocol_ = version >= 15 && withInput && localOS() == DesktopOS::windows && os == DesktopOS::macOS;
 }
@@ -314,13 +329,15 @@ void DesktopSession::startControl()
 void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteArray expected, bool withInput)
 {
     ++epoch_;
+    resetCursorShapes();
     host_ = expected.isEmpty();
     interactive_ = withInput;
     format_ = preferredFormat_ = formatLimit_ = Avc420;
     if (host_) {
         codecProtocol_ = false;
         frameRateProtocol_ = false;
-        rttProtocol_ = cursorProtocol_ = macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
+        rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = false;
+        macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
     }
     cursorUnavailable_ = false;
@@ -501,7 +518,7 @@ bool DesktopSession::startNetwork()
 void DesktopSession::handle(const QByteArray &data)
 {
     lastSeen_.restart();
-    if (data == "K")
+    if (data.isEmpty() || data == "K")
         return;
     if (extended_ && (state_ == Sharing || state_ == Viewing)) {
         if (rich_ && mediaMessage(data))
@@ -548,9 +565,10 @@ void DesktopSession::handle(const QByteArray &data)
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool codecOffer = modern && data.size() == baseSize + 4 && data[baseSize] == 19 &&
+    const bool codecOffer = modern && data.size() == baseSize + 4 && (data[baseSize] == 19 || data[baseSize] == 20) &&
                             quint8(data[baseSize + 1]) <= 1 && quint8(data[baseSize + 2]) <= Hevc444 &&
                             quint8(data.back()) <= quint8(data[baseSize + 2]);
+    const bool cursorShapeOffer = codecOffer && data[baseSize] == 20;
     const bool frameRateOffer = codecOffer || (cursorOptions && data[baseSize] == 18);
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
@@ -560,7 +578,7 @@ void DesktopSession::handle(const QByteArray &data)
          (!host_ && localOS() == DesktopOS::windows && quint8(data[3]) == quint8(DesktopOS::macOS)));
     const bool adaptiveOffer = cursorOffer || macKeysOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 14);
     const bool richOffer = adaptiveOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 13);
-    if ((!richOffer && data.size() != baseSize) ||
+    if (data.size() < baseSize || (!richOffer && data.size() != baseSize) ||
         (controlOffer && quint8(data[3]) != quint8(DesktopOS::macOS) &&
          quint8(data[3]) != quint8(DesktopOS::windows)))
         return stop(tr("对方发送了无效的桌面消息。"));
@@ -574,6 +592,7 @@ void DesktopSession::handle(const QByteArray &data)
         adaptive_ = adaptiveOffer;
         macKeyboardProtocol_ = macKeysOffer;
         cursorProtocol_ = cursorOffer;
+        cursorShapeProtocol_ = cursorShapeOffer;
         rttProtocol_ = rttOffer;
         frameRateProtocol_ = frameRateOffer;
         codecProtocol_ = codecOffer;
@@ -594,6 +613,7 @@ void DesktopSession::handle(const QByteArray &data)
     } else if (!host_ && state_ == Waiting && modern == extended_ && richOffer == rich_ && adaptiveOffer == adaptive_ &&
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
                frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
+               cursorShapeOffer == cursorShapeProtocol_ &&
                (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
@@ -610,7 +630,6 @@ void DesktopSession::handle(const QByteArray &data)
             return stop(tr("无法启动加密视频接收。"));
         retrying_ = false;
         setState(Viewing);
-        setRemoteCursorVisible(preferCursor_);
     } else
         stop(tr("桌面请求状态已改变。"));
 }
@@ -941,6 +960,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     latestPosition_.reset();
     imagePaste_.reset();
     afterPaste_.clear();
+    resetCursorShapes();
     data_.reset();
     displays_.clear();
     announced_.clear();
@@ -953,7 +973,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     frameRate_ = frameRateLimit_ = videoFps;
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};
-    rttProtocol_ = cursorProtocol_ = cursorUnavailable_ = macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
+    rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = cursorUnavailable_ = false;
+    macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
     displayReady_ = needDisplayIdr_ = listing_ = false;
     captureCursor_ = true;
     qualityLimit_ = quality_ = VideoQuality::FullHD;

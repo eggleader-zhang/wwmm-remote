@@ -106,6 +106,30 @@ QByteArray transferBytes()
     return data;
 }
 
+CursorShape testCursorShape(QByteArray png)
+{
+    CursorShape shape;
+    shape.width = 32;
+    shape.height = 24;
+    shape.hotX = 3;
+    shape.hotY = 4;
+    shape.scaleMilli = 1500;
+    shape.png = std::move(png);
+    shape.hash = computeCursorShapeHash(shape);
+    return shape;
+}
+
+QList<QByteArray> cursorFrames(const QSignalSpy &spy)
+{
+    QList<QByteArray> frames;
+    for (const auto &entry : spy) {
+        const auto frame = entry.first().toByteArray();
+        if (isCursorShapeFrame(frame))
+            frames.append(frame);
+    }
+    return frames;
+}
+
 bool writeFile(const QString &path, const QByteArray &bytes)
 {
     QFile file(path);
@@ -275,7 +299,8 @@ struct DesktopTransportTest final : VideoLink {
     {
         return s.state_ == DesktopSession::Idle && !s.network_ && !s.control_ && !s.timer_.isActive() &&
                !s.stillFrame_.isActive() && !s.pasteTimer_.isActive() && !s.settlePointer_.isActive() &&
-               !s.rttTimer_.isActive() && !s.firstVideoFrame_.isActive() && !s.retryVideo_.isActive();
+               !s.rttTimer_.isActive() && !s.firstVideoFrame_.isActive() && !s.retryVideo_.isActive() &&
+               !s.cursorSendTimer_.isActive();
     }
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
@@ -302,10 +327,11 @@ struct DesktopTransportTest final : VideoLink {
             return true;
         }
     };
-    static void startLocalViewer(DesktopSession &s, QTcpSocket *socket, const LanAddress &link, const QByteArray &peer)
+    static void startLocalViewer(DesktopSession &s, QTcpSocket *socket, const LanAddress &link, const QByteArray &peer,
+                                 int version = 19, bool withInput = true)
     {
-        s.setPeerProtocol(localOS(), 19, true);
-        s.attach(socket, link, peer, true);
+        s.setPeerProtocol(localOS(), version, withInput);
+        s.attach(socket, link, peer, withInput);
         s.startControl();
     }
 
@@ -326,6 +352,40 @@ struct DesktopTransportTest final : VideoLink {
         });
     }
 #endif
+
+    static bool startCursorViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput)
+    {
+#ifdef Q_OS_UNIX
+        if (host.probe.endpoints().isEmpty()) {
+            // 回环监听受限时仍在本地套接字对上验证实际的 TLS 控制帧。
+            SocketPair stream;
+            if (::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) != 0)
+                return false;
+            auto *server = new LocalSocket(&host.session);
+            auto *client = new LocalSocket(&viewer.session);
+            if (!server->adopt(stream.fd[0]) || !client->adopt(stream.fd[1]))
+                return false;
+            const auto media = [](bool sending, QObject *parent) {
+                auto *link = new DesktopTransportTest(sending, parent);
+                link->send = [](const QByteArray &) { return true; };
+                return link;
+            };
+            factory(viewer.session, media);
+            factory(host.session, media);
+            startLocalViewer(viewer.session, client, peer.link, peer.key, version, withInput);
+            if (!QTest::qWaitFor([&] { return server->bytesAvailable() >= 4; }) || server->read(4) != "WMV3")
+                return false;
+            emit host.probe.desktopRequested(server, peer.link);
+            return true;
+        }
+#else
+        Q_UNUSED(version);
+        Q_UNUSED(host);
+#endif
+        viewer.session.view(peer, withInput);
+        return true;
+    }
+
   private:
     quint16 openSocket(const LanAddress &, NetworkScope) override { return port; }
     bool writeDatagram(const QByteArray &wire) override { return send(wire); }
@@ -1607,6 +1667,256 @@ class DesktopTest final : public QObject
         QVERIFY(peer.hevc && !peer.hevc444);
     }
 
+    void cursorShapeWireAndLru()
+    {
+        const auto shape = testCursorShape(QByteArray(600, 'p'));
+        QVERIFY(shape.isValid());
+        QCOMPARE(shape.hash, quint64(0x49c03a4e29e11da5));
+        const auto frames = encodeCursorShape(shape);
+        QCOMPARE(frames.size(), 5);
+        QCOMPARE(frames.first(), QByteArray::fromHex("6d49c03a4e29e11da5002000180003000405dc0258"));
+        QCOMPARE(frames.at(1).size(), 255);
+        QCOMPARE(frames.at(2).size(), 255);
+        QCOMPARE(frames.at(3).size(), 123);
+        QCOMPARE(qFromBigEndian<quint16>(frames.at(2).constData() + 9), 244u);
+        QCOMPARE(frames.last(), QByteArray::fromHex("4d0149c03a4e29e11da5"));
+
+        CursorShapeReceiver receiver;
+        for (const auto &frame : frames.sliced(0, frames.size() - 1))
+            QVERIFY(!receiver.receive(frame));
+        QVERIFY(receiver.receive(frames.last()) == shape);
+        QCOMPARE(encodeCursorShape(shape, true), QList<QByteArray>{frames.last()});
+        CursorShape hidden;
+        hidden.visible = false;
+        const auto hiddenFrames = encodeCursorShape(hidden);
+        QCOMPARE(hiddenFrames, QList<QByteArray>{QByteArray("M\0", 2)});
+        QVERIFY(receiver.receive(hiddenFrames.first()) == hidden);
+
+        const auto first = testCursorShape("first");
+        for (const auto &frame : encodeCursorShape(first))
+            receiver.receive(frame);
+        for (int i = 0; i < cursorShapeCacheLimit - 2; ++i) {
+            const auto next = testCursorShape(QByteArray::number(i));
+            for (const auto &frame : encodeCursorShape(next))
+                receiver.receive(frame);
+        }
+        QVERIFY(receiver.receive(frames.last()) == shape);
+        for (const auto &frame : encodeCursorShape(testCursorShape("new")))
+            receiver.receive(frame);
+        QVERIFY(!receiver.receive(encodeCursorShape(first, true).first()));
+        QVERIFY(receiver.receive(frames.last()) == shape);
+        receiver.clear();
+        QVERIFY(!receiver.receive(frames.last()));
+    }
+
+    void cursorShapeRejectsMalformedFrames()
+    {
+        const auto shape = testCursorShape(QByteArray(300, 'p'));
+        const auto frames = encodeCursorShape(shape);
+        QCOMPARE(frames.size(), 4);
+        const auto &definition = frames[0], &first = frames[1], &last = frames[2], &activate = frames[3];
+        CursorShapeReceiver receiver;
+        auto rejected = [&receiver](const QList<QByteArray> &wire) {
+            for (const auto &frame : wire)
+                if (receiver.receive(frame))
+                    return false;
+            return true;
+        };
+        QVERIFY(rejected({{}, "m", "n", "M", QByteArray("M\x02", 2), first, last, activate}));
+        QVERIFY(rejected({definition.chopped(1), first, last, activate}));
+        QVERIFY(rejected({definition, first.chopped(244), last, activate}));
+        QVERIFY(rejected({definition, first + 'x', last, activate}));
+        QVERIFY(rejected({definition, last, first, activate}));
+        QVERIFY(rejected({definition, first, first, last, activate}));
+        QVERIFY(rejected({definition, first, activate, last, activate}));
+        QVERIFY(rejected({definition, first, last + 'x', activate}));
+        auto corrupt = last;
+        corrupt[1] ^= 1;
+        QVERIFY(rejected({definition, first, corrupt, activate}));
+        corrupt = last;
+        corrupt.back() ^= 1;
+        QVERIFY(rejected({definition, first, corrupt, activate}));
+
+        const std::pair<int, quint16> invalidFields[] = {
+            {9, 129}, {11, 0}, {13, shape.width}, {15, shape.height}, {17, 499}, {17, 4001}, {19, 0}, {19, 32769}};
+        for (const auto &[offset, value] : invalidFields) {
+            auto bad = definition;
+            qToBigEndian(value, bad.data() + offset);
+            QVERIFY(rejected({bad, first, last, activate}));
+        }
+        QVERIFY(encodeCursorShape(testCursorShape(QByteArray(cursorShapeMaxPngBytes + 1, 'x'))).isEmpty());
+        QVERIFY(encodeCursorShape(testCursorShape({})).isEmpty());
+        QVERIFY(rejected({definition, first}));
+        receiver.clear();
+        QVERIFY(rejected({last, activate}));
+        QVERIFY(rejected({definition, first, last}));
+        QVERIFY(receiver.receive(activate) == shape);
+    }
+
+    void cursorShapeNegotiation_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<bool>("withInput");
+        QTest::newRow("v20-control") << 20 << true;
+        QTest::newRow("v20-view-only") << 20 << false;
+        QTest::newRow("v19-control") << 19 << true;
+        QTest::newRow("v18-control") << 18 << true;
+        QTest::newRow("v17-control") << 17 << true;
+    }
+
+    void cursorShapeNegotiation()
+    {
+        QFETCH(int, version);
+        QFETCH(bool, withInput);
+        const bool withHint = version == 20;
+        class Browser final : public DnsSdBackend {
+          public:
+            using DnsSdBackend::DnsSdBackend;
+            void start(const QList<unsigned> &, const QList<Advertisement> &) override {}
+        };
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        const auto key = host.store.publicKey();
+        Browser *browser = nullptr;
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), "Local", [&](QObject *parent) {
+            return browser = new Browser(parent);
+        });
+        QVERIFY(browser);
+        ServiceFields fields{{"v", "2"}, {"pk", QString::fromLatin1(key.toHex())}, {"name", "UGVlcg"},
+                             {"addr", listener.link.address.toString()}, {"os", osName(localOS())},
+                             {"desk", "3"}, {"input", "1"}, {"office", "1"}, {"media", "13"}, {"adapt", "1"},
+                             {"cursor", "1"}, {"rtt", "1"}};
+        if (version >= 18)
+            fields.insert("fps", "1");
+        if (version >= 19)
+            fields.insert("hevc", "0");
+        if (withHint)
+            fields.insert("cshape", "1");
+        emit browser->resolved(listener.link.interfaceIndex, "peer", listener.port, fields);
+        QVERIFY(discovery.devicesByKey().contains(key));
+        const auto peer = discovery.devicesByKey().value(key);
+        QCOMPARE(peer.cursorShape, withHint);
+
+        auto &view = viewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startCursorViewer(viewer, host, peer, version, withInput));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QSignalSpy wire(DesktopTransportTest::control(view), &TrustedChannel::message);
+        QSignalSpy received(&view, &DesktopSession::cursorShapeReceived);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        for (auto *session : {&share, &view}) {
+            QCOMPARE(session->supportsCursorShape(), withHint);
+            QCOMPARE(session->canSyncCursorShape(), withHint);
+            QCOMPARE(session->interactive(), withInput);
+            QCOMPARE(session->codecProtocol(), version >= 19);
+            QCOMPARE(session->frameRateProtocol(), version >= 18);
+            QVERIFY(session->supportsRttProbe());
+        }
+        QVERIFY(!wire.isEmpty());
+        const auto reply = wire.first().first().toByteArray();
+        const int options = version >= 19 ? 4 : 2;
+        QCOMPARE(reply.size(), (withInput ? 4 : 3) + options);
+        QCOMPARE(reply[reply.size() - options], char(version));
+        const auto shape = testCursorShape("cursor");
+        share.sendCursorShape(shape);
+        share.enableSound(true);
+        QTRY_VERIFY(view.peerSound());
+        if (withHint && withInput) {
+            QCOMPARE(received.size(), 1);
+            QCOMPARE(cursorFrames(wire), encodeCursorShape(shape));
+        } else {
+            QVERIFY(received.isEmpty());
+            QVERIFY(cursorFrames(wire).isEmpty());
+            if (withHint) {
+                auto *channel = DesktopTransportTest::control(share);
+                for (const auto &frame : encodeCursorShape(shape))
+                    QVERIFY(channel->send(frame));
+                share.enableSound(false);
+                QTRY_VERIFY(!view.peerSound());
+                QVERIFY(received.isEmpty());
+                QCOMPARE(view.state(), DesktopSession::Viewing);
+            }
+        }
+    }
+
+    void cursorShapeTransport()
+    {
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.cursorShape = true;
+        auto &view = viewer.session, &share = host.session;
+        view.setRemoteCursorVisible(false);
+        QVERIFY(DesktopTransportTest::startCursorViewer(viewer, host, peer, 20, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QSignalSpy wire(DesktopTransportTest::control(view), &TrustedChannel::message);
+        QSignalSpy received(&view, &DesktopSession::cursorShapeReceived);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QVERIFY(!share.captureCursorVisible());
+
+        auto send = [&](const CursorShape &shape) {
+            wire.clear();
+            const auto count = received.size();
+            share.sendCursorShape(shape);
+            return QTest::qWaitFor([&] { return received.size() > count; });
+        };
+        const auto shape = testCursorShape(QByteArray(cursorShapeMaxPngBytes, 'p'));
+        QVERIFY(send(shape));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(shape));
+        QCOMPARE(received.last().first().value<CursorShape>(), shape);
+        QVERIFY(send(shape));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(shape, true));
+        QCOMPARE(cursorFrames(wire).first().size(), 10);
+
+        for (int i = 0; i < cursorShapeCacheLimit - 1; ++i)
+            QVERIFY(send(testCursorShape(QByteArray::number(i))));
+        QVERIFY(send(shape));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(shape, true));
+        QVERIFY(send(testCursorShape("extra")));
+        const auto evicted = testCursorShape("0");
+        QVERIFY(send(evicted));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(evicted));
+
+        CursorShape hidden;
+        hidden.visible = false;
+        QVERIFY(send(hidden));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(hidden));
+        QCOMPARE(received.last().first().value<CursorShape>(), hidden);
+
+        share.updateHostDisplays({{1, "Main", {1920, 1080}, true, "primary"}});
+        QTRY_COMPARE(view.displayId(), 1u);
+        QVERIFY(send(evicted));
+        QCOMPARE(cursorFrames(wire), encodeCursorShape(evicted));
+
+        QSignalSpy unavailable(&view, &DesktopSession::remoteCursorUnavailable);
+        share.reportCursorUnavailable();
+        QTRY_COMPARE(unavailable.size(), 1);
+        for (auto *session : {&share, &view}) {
+            QVERIFY(session->supportsCursorShape());
+            QVERIFY(!session->canSyncCursorShape());
+            QVERIFY(session->captureCursorVisible());
+        }
+        QVERIFY(!view.prefersRemoteCursor());
+        wire.clear();
+        const auto count = received.size();
+        share.sendCursorShape(shape);
+        share.enableSound(true);
+        QTRY_VERIFY(view.peerSound());
+        QCOMPARE(received.size(), count);
+        QVERIFY(cursorFrames(wire).isEmpty());
+    }
+
     void hevcNegotiationAndFallback_data()
     {
         QTest::addColumn<int>("version");
@@ -2491,6 +2801,11 @@ class DesktopTest final : public QObject
             QCOMPARE(view.state(), DesktopSession::Idle);
         }
         view.setRemoteCursorVisible(false);
+        std::optional<EndpointInfo> endpointInfo;
+        viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
+                                   [&](auto info) { endpointInfo = info; });
+        QTRY_VERIFY(endpointInfo.has_value());
+        QCOMPARE(endpointInfo->desktopVersion, 20u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());
@@ -2505,6 +2820,7 @@ class DesktopTest final : public QObject
         for (auto *session : {&view, &share}) {
             QVERIFY(session->extended() && session->richMedia() && session->canSetRemoteCursor());
             QVERIFY(session->supportsRttProbe() && session->frameRateProtocol() && session->codecProtocol());
+            QVERIFY(session->supportsCursorShape() && session->canSyncCursorShape());
             QVERIFY(session->supportsHevc() && session->supportsChroma444());
             QCOMPARE(session->codec(), VideoCodec::HEVC);
         }

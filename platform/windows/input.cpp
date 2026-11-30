@@ -1,7 +1,13 @@
 #include "native_input.h"
-#include <QCoreApplication>
 #include <QAbstractNativeEventFilter>
+#include <QBuffer>
+#include <QCoreApplication>
+#include <QHashFunctions>
+#include <QImage>
+#include <QPoint>
+#include <QScopeGuard>
 #include <windows.h>
+#include <shellscalingapi.h>
 #include <uiautomationclient.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -10,6 +16,122 @@
 
 namespace wwmm {
 namespace {
+constexpr int maxNativeCursorDimension = 1024;
+
+QImage readCursorBitmap(HDC dc, HBITMAP bitmap, int width, int height)
+{
+    QImage image(width, height, QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull())
+        return {};
+    BITMAPV5HEADER info{};
+    info.bV5Size = DWORD(sizeof(info));
+    info.bV5Width = width;
+    info.bV5Height = -height;
+    info.bV5Planes = 1;
+    info.bV5BitCount = 32;
+    info.bV5Compression = BI_RGB;
+    info.bV5AlphaMask = 0xff000000u;
+    info.bV5CSType = LCS_sRGB;
+    if (GetDIBits(dc, bitmap, 0, UINT(height), image.bits(), reinterpret_cast<BITMAPINFO *>(&info),
+                  DIB_RGB_COLORS) != height)
+        return {};
+    return image;
+}
+
+void applyCursorMask(QImage &image, const QImage &mask, bool monochrome)
+{
+    constexpr auto dark = qRgb(32, 32, 32), light = qRgb(245, 245, 245);
+    const int inset = monochrome ? 1 : 0;
+    const int width = mask.width(), height = monochrome ? mask.height() / 2 : mask.height();
+    for (int y = 0; y < height; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(image.scanLine(y + inset)) + inset;
+        const auto *andRow = reinterpret_cast<const QRgb *>(mask.constScanLine(y));
+        const auto *xorRow = monochrome ? reinterpret_cast<const QRgb *>(mask.constScanLine(y + height)) : nullptr;
+        for (int x = 0; x < width; ++x) {
+            const bool andBit = qRed(andRow[x]) != 0;
+            if (!monochrome)
+                row[x] = andBit ? 0 : row[x] | 0xff000000u;
+            else if (qRed(xorRow[x]))
+                row[x] = andBit ? dark : qRgb(255, 255, 255);
+            else
+                row[x] = andBit ? 0 : qRgb(0, 0, 0);
+        }
+    }
+    if (!monochrome)
+        return;
+
+    // 原生位图光标无法反色，给 AND/XOR 反色像素加一像素浅色描边。
+    for (int y = 1; y <= height; ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        for (int x = 1; x <= width; ++x) {
+            if (row[x] != dark)
+                continue;
+            for (int dy = y - 1; dy <= y + 1; ++dy) {
+                auto *neighbor = reinterpret_cast<QRgb *>(image.scanLine(dy));
+                for (int dx = x - 1; dx <= x + 1; ++dx)
+                    if (neighbor[dx] == 0)
+                        neighbor[dx] = light;
+            }
+        }
+    }
+}
+
+QImage cursorBitmap(HDC dc, const ICONINFO &icon, QPoint &hotSpot)
+{
+    BITMAP mask{};
+    if (GetObjectW(icon.hbmMask, int(sizeof(mask)), &mask) != int(sizeof(mask)) ||
+        mask.bmWidth <= 0 || mask.bmWidth > maxNativeCursorDimension || mask.bmHeight <= 0)
+        return {};
+    const bool monochrome = !icon.hbmColor;
+    if (monochrome && mask.bmHeight % 2 != 0)
+        return {};
+    const int width = int(mask.bmWidth), height = int(monochrome ? mask.bmHeight / 2 : mask.bmHeight);
+    if (height > maxNativeCursorDimension)
+        return {};
+    const int inset = monochrome ? 1 : 0;
+    hotSpot = QPoint(int(qMin(icon.xHotspot, DWORD(width - 1))) + inset,
+                     int(qMin(icon.yHotspot, DWORD(height - 1))) + inset);
+    QImage image;
+    if (!monochrome) {
+        BITMAP color{};
+        if (GetObjectW(icon.hbmColor, int(sizeof(color)), &color) != int(sizeof(color)) ||
+            color.bmWidth != width || color.bmHeight != height)
+            return {};
+        image = readCursorBitmap(dc, icon.hbmColor, width, height);
+        if (image.isNull())
+            return {};
+        if (color.bmBitsPixel == 32) {
+            bool hasAlpha = false, straightAlpha = false;
+            for (int y = 0; y < height; ++y) {
+                const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const auto pixel = row[x];
+                    const int alpha = qAlpha(pixel);
+                    if (alpha != 0) {
+                        hasAlpha = true;
+                        straightAlpha |= qRed(pixel) > alpha || qGreen(pixel) > alpha || qBlue(pixel) > alpha;
+                    }
+                }
+            }
+            if (hasAlpha) {
+                if (straightAlpha)
+                    image.reinterpretAsFormat(QImage::Format_ARGB32);
+                return image;
+            }
+        }
+    } else {
+        image = QImage(width + 2 * inset, height + 2 * inset, QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull())
+            return {};
+        image.fill(Qt::transparent);
+    }
+    const auto maskImage = readCursorBitmap(dc, icon.hbmMask, width, int(mask.bmHeight));
+    if (maskImage.isNull())
+        return {};
+    applyCursorMask(image, maskImage, monochrome);
+    return image;
+}
+
 INPUT keyInput(WORD scan, DWORD flags)
 {
     INPUT i{};
@@ -33,7 +155,7 @@ INPUT moveTo(ScreenPoint p, const RECT &rect)
     auto i = mouseInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
     auto axis = [](quint16 u, int start, int length, int origin, int span) {
         const qint64 px = start + std::llround(u * (length - 1) / 65535.) - origin;
-        return LONG(std::clamp<qint64>((px * 65536 + 32768) / std::max(1, span), 0, 65535));
+        return LONG(std::clamp<qint64>((px * 65536 + 32768) / qMax(1, span), 0, 65535));
     };
     i.mi.dx = axis(p.x, rect.left, rect.right - rect.left, GetSystemMetrics(SM_XVIRTUALSCREEN),
                    GetSystemMetrics(SM_CXVIRTUALSCREEN));
@@ -203,6 +325,88 @@ bool allowRemoteInput(QString &)
 std::unique_ptr<InputSink> createInputSink(quint64 display)
 {
     return std::make_unique<WinInput>(display);
+}
+
+std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)
+{
+    CURSORINFO info{};
+    info.cbSize = DWORD(sizeof(info));
+    if (!GetCursorInfo(&info))
+        return std::nullopt;
+    if (!(info.flags & CURSOR_SHOWING)) {
+        if (lastToken == 1)
+            return std::nullopt;
+        lastToken = 1;
+        CursorShape hidden;
+        hidden.visible = false;
+        return hidden;
+    }
+    if (!info.hCursor)
+        return std::nullopt;
+    // 光标句柄不变但移到另一块屏幕时，也要重新读取其缩放比例。
+    const auto monitor = MonitorFromPoint(info.ptScreenPos, MONITOR_DEFAULTTOPRIMARY);
+    const auto identity = qHashMulti(size_t(0), reinterpret_cast<quintptr>(info.hCursor),
+                                    reinterpret_cast<quintptr>(monitor));
+    const auto token = (quint64(1) << 63) | quint64(identity);
+    if (lastToken == token)
+        return std::nullopt;
+
+    ICONINFO icon{};
+    const bool iconRead = GetIconInfo(info.hCursor, &icon) != FALSE;
+    const auto releaseBitmaps = qScopeGuard([&] {
+        if (icon.hbmMask)
+            DeleteObject(icon.hbmMask);
+        if (icon.hbmColor)
+            DeleteObject(icon.hbmColor);
+    });
+    if (!iconRead)
+        return std::nullopt;
+    const auto dc = GetDC(nullptr);
+    if (!dc)
+        return std::nullopt;
+    const auto releaseDc = qScopeGuard([dc] { ReleaseDC(nullptr, dc); });
+    QPoint hotSpot;
+    const auto image = cursorBitmap(dc, icon, hotSpot);
+    if (image.isNull())
+        return std::nullopt;
+
+    UINT dpiX = 0, dpiY = 0;
+    if (!monitor || FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) || !dpiX) {
+        const int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        dpiX = dpi > 0 ? UINT(dpi) : 96u;
+    }
+    const double scaleMilli = qBound(double(cursorShapeMinScale), dpiX * (1000.0 / 96.0), double(cursorShapeMaxScale));
+    const int longest = qMax(image.width(), image.height());
+    double ratio = qMin(1.0, double(cursorShapeMaxDimension) / longest);
+    auto pixels = [&] {
+        return QSize(qMax(1, qRound(image.width() * ratio)), qMax(1, qRound(image.height() * ratio)));
+    };
+    CursorShape shape;
+    auto encode = [&] {
+        shape.png.clear();
+        const auto bitmap = ratio < 1.0 ? image.scaled(pixels(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation) : image;
+        QBuffer buffer(&shape.png);
+        return buffer.open(QIODevice::WriteOnly) && bitmap.save(&buffer, "PNG");
+    };
+    if (!encode())
+        return std::nullopt;
+    if (shape.png.size() > cursorShapeMaxPngBytes) {
+        // 给高细节的位图留出空间，同时按比例保留逻辑大小和热点。
+        ratio = qMin(ratio, 88.0 / longest);
+        if (!encode())
+            return std::nullopt;
+    }
+    const auto bitmapSize = pixels();
+    shape.width = quint16(bitmapSize.width());
+    shape.height = quint16(bitmapSize.height());
+    shape.hotX = quint16(qBound(0, qRound(hotSpot.x() * ratio), shape.width - 1));
+    shape.hotY = quint16(qBound(0, qRound(hotSpot.y() * ratio), shape.height - 1));
+    shape.scaleMilli = quint16(qBound(int(cursorShapeMinScale), qRound(scaleMilli * ratio), int(cursorShapeMaxScale)));
+    if (!shape.isValid())
+        return std::nullopt;
+    shape.hash = computeCursorShapeHash(shape);
+    lastToken = token;
+    return shape;
 }
 
 InputFocus focusedInputKind()

@@ -31,6 +31,7 @@ struct NearbyDevice {
     bool hevc = false;
     bool hevc444 = false;
     bool codecNegotiation = false;
+    bool cursorShape = false;
     // Missing DNS-SD hints still allow an explicit, authenticated session request.
     bool canRequestDesktop(bool withInput) const
     {

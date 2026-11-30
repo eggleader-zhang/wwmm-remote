@@ -3,11 +3,42 @@
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include "native_input.h"
+#include <QBuffer>
+#include <QImage>
+#include <QScopeGuard>
 #include <algorithm>
 #include <cmath>
+#include <dlfcn.h>
 
 namespace wwmm {
 namespace {
+QImage rasterCursor(NSImage *source, QSize pixels)
+{
+    QImage image(pixels, QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull())
+        return {};
+    image.fill(Qt::transparent);
+    const auto colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!colorSpace)
+        return {};
+    const auto flags = CGBitmapInfo(kCGBitmapByteOrder32Host) | CGBitmapInfo(kCGImageAlphaPremultipliedFirst);
+    const auto context = CGBitmapContextCreate(image.bits(), size_t(pixels.width()), size_t(pixels.height()),
+                                               8, size_t(image.bytesPerLine()), colorSpace, flags);
+    CGColorSpaceRelease(colorSpace);
+    if (!context)
+        return {};
+    const auto releaseContext = qScopeGuard([context] { CGContextRelease(context); });
+
+    const auto size = source.size;
+    CGContextScaleCTM(context, pixels.width() / size.width, pixels.height() / size.height);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:NO];
+    [source drawInRect:NSMakeRect(0, 0, size.width, size.height) fromRect:NSZeroRect
+             operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:NO hints:nil];
+    [NSGraphicsContext restoreGraphicsState];
+    return image;
+}
+
 CGEventFlags flagsFor(quint8 mods)
 {
     CGEventFlags f = 0;
@@ -246,6 +277,81 @@ bool allowRemoteInput(QString &reason)
 std::unique_ptr<InputSink> createInputSink(quint64 display)
 {
     return std::make_unique<MacInput>(display ? CGDirectDisplayID(display) : CGMainDisplayID());
+}
+
+std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)
+{
+    if (![NSThread isMainThread])
+        return std::nullopt;
+    static const auto readSeed = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed"));
+    static const auto isVisible = reinterpret_cast<boolean_t (*)()>(dlsym(RTLD_DEFAULT, "CGCursorIsVisible"));
+    if (isVisible && !isVisible()) {
+        if (lastToken == 1)
+            return std::nullopt;
+        lastToken = 1;
+        CursorShape hidden;
+        hidden.visible = false;
+        return hidden;
+    }
+    // 0 表示尚未采集，1 表示隐藏。系统种子保持不变时跳过 AppKit 和 PNG 编码。
+    const quint64 seedToken = readSeed ? quint64(quint32(readSeed())) + 2 : 0;
+    if (seedToken != 0 && lastToken == seedToken)
+        return std::nullopt;
+
+    @autoreleasepool {
+        NSCursor *cursor = [NSCursor currentSystemCursor];
+        NSImage *image = cursor.image;
+        if (!image)
+            return std::nullopt;
+        const auto size = image.size;
+        if (!std::isfinite(size.width) || !std::isfinite(size.height) || size.width <= 0 || size.height <= 0)
+            return std::nullopt;
+        const auto mouse = NSEvent.mouseLocation;
+        NSScreen *screen = NSScreen.mainScreen;
+        for (NSScreen *candidate in NSScreen.screens) {
+            if (NSPointInRect(mouse, candidate.frame)) {
+                screen = candidate;
+                break;
+            }
+        }
+        const double longest = qMax(size.width, size.height);
+        double scale = qMin(screen ? qBound(1.0, double(screen.backingScaleFactor), 2.0) : 1.0,
+                            cursorShapeMaxDimension / longest);
+        auto pixels = [&] {
+            return QSize(qMax(1, qRound(size.width * scale)), qMax(1, qRound(size.height * scale)));
+        };
+        CursorShape shape;
+        auto encode = [&] {
+            shape.png.clear();
+            QBuffer buffer(&shape.png);
+            return buffer.open(QIODevice::WriteOnly) && rasterCursor(image, pixels()).save(&buffer, "PNG");
+        };
+        if (!encode())
+            return std::nullopt;
+        if (shape.png.size() > cursorShapeMaxPngBytes) {
+            // 给高细节的位图留出空间，同时按比例保留逻辑大小和热点。
+            scale = qMin(scale, 88.0 / longest);
+            if (!encode())
+                return std::nullopt;
+        }
+        const auto bitmapSize = pixels();
+        const auto hot = cursor.hotSpot;
+        if (!std::isfinite(hot.x) || !std::isfinite(hot.y))
+            return std::nullopt;
+        shape.width = quint16(bitmapSize.width());
+        shape.height = quint16(bitmapSize.height());
+        shape.hotX = quint16(qRound(qBound(0.0, hot.x * shape.width / size.width, double(shape.width - 1))));
+        shape.hotY = quint16(qRound(qBound(0.0, hot.y * shape.height / size.height, double(shape.height - 1))));
+        shape.scaleMilli = quint16(qBound(int(cursorShapeMinScale), qRound(scale * 1000), int(cursorShapeMaxScale)));
+        if (!shape.isValid())
+            return std::nullopt;
+        shape.hash = computeCursorShapeHash(shape);
+        const quint64 token = seedToken ? seedToken : (shape.hash < 2 ? shape.hash + 2 : shape.hash);
+        if (lastToken == token)
+            return std::nullopt;
+        lastToken = token;
+        return shape;
+    }
 }
 
 InputFocus focusedInputKind()

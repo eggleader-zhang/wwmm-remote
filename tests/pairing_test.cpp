@@ -6,10 +6,12 @@
 #include "input_window.h"
 #include "main_window.h"
 #include "transfer_bar.h"
+#include "video_link.h"
 #include <QApplication>
 #include <QAction>
 #include <QBuffer>
 #include <QClipboard>
+#include <QCursor>
 #include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -19,6 +21,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFocusEvent>
+#include <QImage>
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -94,7 +97,13 @@ struct MemoryVault {
 class PairTestSocket final : public QTcpSocket
 {
   public:
-    PairTestSocket() { QIODevice::open(ReadWrite | Unbuffered); }
+    explicit PairTestSocket(const QHostAddress &address = {}, QByteArray prefix = "WMP2")
+        : prefix_(std::move(prefix))
+    {
+        setLocalAddress(address);
+        setPeerAddress(address);
+        QIODevice::open(ReadWrite | Unbuffered);
+    }
     PairTestSocket *other = nullptr;
     qint64 bytesAvailable() const override { return incoming_.size(); }
 
@@ -110,7 +119,7 @@ class PairTestSocket final : public QTcpSocket
     qint64 writeData(const char *data, qint64 size) override
     {
         const QByteArray packet(data, size);
-        if (packet != "WMP2") {
+        if (packet != prefix_) {
             QTimer::singleShot(0, other, [peer = other, packet] {
                 peer->incoming_.append(packet);
                 emit peer->readyRead();
@@ -120,7 +129,7 @@ class PairTestSocket final : public QTcpSocket
     }
 
   private:
-    QByteArray incoming_;
+    QByteArray incoming_, prefix_;
 };
 class FakeDns final : public DnsSdBackend
 {
@@ -182,6 +191,23 @@ class IsolatedViewerSettings {
                                              "wwmm-settings-path").fileName()).absolutePath();
     const QString organization_ = QCoreApplication::organizationName();
 };
+
+CursorShape testViewerCursor()
+{
+    CursorShape shape;
+    shape.width = 32;
+    shape.height = 24;
+    shape.hotX = 7;
+    shape.hotY = 5;
+    shape.scaleMilli = 2000;
+    QImage image(shape.width, shape.height, QImage::Format_ARGB32_Premultiplied);
+    image.fill(QColor(30, 90, 140, 192));
+    QBuffer buffer(&shape.png);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
+        qFatal("无法生成光标测试图片");
+    shape.hash = computeCursorShapeHash(shape);
+    return shape;
+}
 
 bool connectSessionData(Node &sender, SessionData &outgoing, Node &receiver, SessionData &incoming)
 {
@@ -270,6 +296,36 @@ void runKeyboardTestOnOwnDesktop()
 }
 #endif
 } // namespace
+
+namespace wwmm {
+struct DesktopTransportTest {
+    static void startCursorSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
+                                   const QByteArray &peer)
+    {
+        // 使用内存字节流建立真实的控制会话，独立验证界面联动。
+        class TestVideoLink final : public VideoLink {
+          public:
+            using VideoLink::VideoLink;
+
+          private:
+            quint16 openSocket(const LanAddress &, NetworkScope) override { return 3511; }
+            bool writeDatagram(const QByteArray &) override { return true; }
+        };
+        const auto media = [](bool sender, QObject *parent) { return new TestVideoLink(sender, parent); };
+        share.mediaFactory_ = view.mediaFactory_ = media;
+        auto *server = new PairTestSocket(link.address, "WMV3");
+        auto *client = new PairTestSocket(link.address, "WMV3");
+        server->other = client;
+        client->other = server;
+        share.attach(server, link, {});
+        share.startControl();
+        view.setPeerProtocol(localOS(), 20, true);
+        view.attach(client, link, peer, true);
+        view.startControl();
+    }
+};
+} // wwmm 命名空间
+
 class PairTest : public QObject
 {
     Q_OBJECT
@@ -402,6 +458,7 @@ class PairTest : public QObject
         auto fields = ad.fields;
         QCOMPARE(fields.value("rtt"), QStringLiteral("1"));
         QCOMPARE(fields.value("fps"), QStringLiteral("1"));
+        QCOMPARE(fields.value("cshape"), QStringLiteral("1"));
         const auto index = ad.local.link.interfaceIndex;
         emit bus->resolved(index, "ours", ad.local.port, fields);
         QVERIFY(find.devices().isEmpty());
@@ -416,16 +473,23 @@ class PairTest : public QObject
         auto legacy = fields;
         legacy.remove("rtt");
         legacy.remove("fps");
+        legacy.remove("cshape");
         emit bus->resolved(index, "one", otherPort, legacy);
         QCOMPARE(find.devices().size(), 1);
         QVERIFY(!find.devices().first().rttProbe);
         QVERIFY(!find.devices().first().frameRateControl);
+        QVERIFY(!find.devices().first().cursorShape);
         emit bus->resolved(index, "two", ad.local.port, fields);
         QCOMPARE(find.devices().size(), 1);
         QVERIFY(find.devices().first().rttProbe);
+        QVERIFY(find.devices().first().cursorShape);
         legacy["rtt"] = "1";
         emit bus->resolved(index, "one", otherPort, legacy);
         QVERIFY(find.devices().first().frameRateControl);
+        QCOMPARE(find.devices().first().endpoint.port, ad.local.port);
+        legacy["fps"] = "1";
+        emit bus->resolved(index, "one", otherPort, legacy);
+        QVERIFY(find.devices().first().cursorShape);
         QCOMPARE(find.devices().first().endpoint.port, ad.local.port);
         auto partial = fields;
         partial.remove("desk");
@@ -1404,10 +1468,11 @@ class PairTest : public QObject
     {
         const IsolatedViewerSettings settings;
         QVERIFY(settings.isValid());
-        QAction localCursor, remoteCursor, macKeys;
-        for (auto *action : {&localCursor, &remoteCursor, &macKeys})
+        QAction localCursor, remoteCursor, dynamicCursor(QStringLiteral("动态同步远端光标")), macKeys;
+        for (auto *action : {&localCursor, &remoteCursor, &dynamicCursor, &macKeys})
             action->setCheckable(true);
-        DesktopViewer dialog(nullptr, true, true, {&localCursor, &remoteCursor}, &macKeys);
+        dynamicCursor.setChecked(true);
+        DesktopViewer dialog(nullptr, true, true, {&localCursor, &remoteCursor, &dynamicCursor}, &macKeys);
         auto *quickButton = dialog.findChild<QPushButton *>("quickActionsButton");
         auto *headerFull = dialog.findChild<QPushButton *>("headerFullScreenButton");
         auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
@@ -1440,6 +1505,7 @@ class PairTest : public QObject
         auto *soundSwitch = popup->findChild<QCheckBox *>("remoteSoundSwitch");
         auto *ballSwitch = popup->findChild<QCheckBox *>("fullscreenBallSwitch");
         auto *statsSwitch = popup->findChild<QCheckBox *>("statsOverlaySwitch");
+        auto *dynamicSwitch = popup->findChild<QCheckBox *>("dynamicCursorSwitch");
         auto *localSwitch = popup->findChild<QCheckBox *>("localCursorSwitch");
         auto *remoteSwitch = popup->findChild<QCheckBox *>("remoteCursorSwitch");
         auto *macSwitch = popup->findChild<QCheckBox *>("macKeysSwitch");
@@ -1450,7 +1516,8 @@ class PairTest : public QObject
         auto *overview = quickPopup->findChild<QPushButton *>("quickShortcutOverview");
         QVERIFY(fullHd && quadHd && fourK && adaptive && fitButton && originalButton && soundSwitch && ballSwitch &&
                 statsSwitch);
-        QVERIFY(localSwitch && remoteSwitch && macSwitch && clipboard && automatic && send && switchApp && overview);
+        QVERIFY(dynamicSwitch && localSwitch && remoteSwitch && macSwitch && clipboard && automatic && send &&
+                switchApp && overview);
         QVERIFY(ballAction->isChecked() && ballSwitch->isChecked());
 
         const QRect screen = dialog.screen()->availableGeometry();
@@ -1467,6 +1534,15 @@ class PairTest : public QObject
         QCOMPARE(popup->y(), anchor.y() + 4);
         QVERIFY(fullHd->isChecked() && fitButton->isChecked() && adaptive->isHidden());
         QVERIFY(clipboard->isHidden() && automatic->isHidden() && send->isHidden());
+        QCOMPARE(dynamicSwitch->text(), dynamicCursor.text());
+        QVERIFY(dynamicSwitch->isVisible() && dynamicSwitch->isEnabled() && dynamicSwitch->isChecked());
+        QVERIFY(dynamicSwitch->y() < localSwitch->y());
+        QTest::mouseClick(dynamicSwitch, Qt::LeftButton);
+        QVERIFY(!dynamicCursor.isChecked() && !dynamicSwitch->isChecked());
+        dynamicCursor.setEnabled(false);
+        QVERIFY(!dynamicSwitch->isEnabled());
+        dynamicCursor.setVisible(false);
+        QVERIFY(dynamicSwitch->isHidden());
 
         QSignalSpy qualityRequests(&dialog, &DesktopViewer::qualityRequested);
         quality->actions().at(2)->trigger();
@@ -1575,6 +1651,139 @@ class PairTest : public QObject
         QSignalSpy accepted(&dialog, &QDialog::accepted);
         QTest::mouseClick(end, Qt::LeftButton);
         QCOMPARE(accepted.size(), 1);
+    }
+
+    void viewerRemoteCursorShape()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        DesktopViewer viewer(nullptr, true, true);
+        auto *video = viewer.findChild<QWidget *>("videoContainer");
+        QVERIFY(video);
+        auto *surface = viewer.inputSurface();
+        const auto shape = testViewerCursor();
+        viewer.setRemoteCursorShape(shape);
+        QCOMPARE(video->cursor().shape(), Qt::BitmapCursor);
+        QCOMPARE(surface->cursor().shape(), Qt::BitmapCursor);
+        const qreal viewerDpr = qBound(1.0, surface->devicePixelRatio(), 4.0);
+        const auto pixmap = surface->cursor().pixmap();
+        QCOMPARE(pixmap.size(), QSize(qRound(16 * viewerDpr), qRound(12 * viewerDpr)));
+        QCOMPARE(pixmap.devicePixelRatio(), viewerDpr);
+        QCOMPARE(surface->cursor().hotSpot(), QPoint(4, 3));
+        const auto bitmap = pixmap.cacheKey();
+
+        CursorShape hidden;
+        hidden.visible = false;
+        viewer.setRemoteCursorShape(hidden);
+        QCOMPARE(video->cursor().shape(), Qt::BlankCursor);
+        QCOMPARE(surface->cursor().shape(), Qt::BlankCursor);
+        viewer.setRemoteCursorShape(shape);
+        QCOMPARE(surface->cursor().pixmap().cacheKey(), bitmap);
+        viewer.setLocalCursorVisible(false);
+        QCOMPARE(surface->cursor().shape(), Qt::BitmapCursor);
+        viewer.clearRemoteCursorShape();
+        QCOMPARE(surface->cursor().shape(), Qt::BlankCursor);
+        viewer.setLocalCursorVisible(true);
+        QCOMPARE(video->cursor().shape(), Qt::ArrowCursor);
+
+        auto invalid = shape;
+        invalid.png = "invalid";
+        invalid.hash = computeCursorShapeHash(invalid);
+        viewer.setRemoteCursorShape(shape);
+        viewer.setRemoteCursorShape(invalid);
+        QCOMPARE(video->cursor().shape(), Qt::ArrowCursor);
+        QCOMPARE(surface->cursor().shape(), Qt::ArrowCursor);
+
+        auto wrongSize = shape;
+        --wrongSize.width;
+        wrongSize.hash = computeCursorShapeHash(wrongSize);
+        viewer.setRemoteCursorShape(shape);
+        viewer.setRemoteCursorShape(wrongSize);
+        QCOMPARE(surface->cursor().shape(), Qt::ArrowCursor);
+
+        viewer.setRemoteCursorShape(shape);
+        viewer.showInterrupted("中断", true);
+        QCOMPARE(surface->cursor().shape(), Qt::ArrowCursor);
+        viewer.setRemoteCursorShape(hidden);
+        viewer.showDesktop(true);
+        QCOMPARE(surface->cursor().shape(), Qt::ArrowCursor);
+    }
+
+    void viewerDynamicCursorControls()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        QSettings().setValue("viewer/showLocalCursor", false);
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, capabilities);
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, capabilities);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        auto *action = controls.findChild<QAction *>("dynamicCursor");
+        QVERIFY(action && menu.actions().contains(action) && action->isChecked());
+        DesktopTransportTest::startCursorSession(view, share, host.links.first(), host.store.publicKey());
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_VERIFY(!share.captureCursorVisible());
+        QVERIFY(view.prefersRemoteCursor());
+
+        auto *dialog = controls.findChild<DesktopViewer *>();
+        QVERIFY(dialog);
+        auto *center = dialog->findChild<QPushButton *>("controlCenterButton");
+        auto *popup = dialog->findChild<QWidget *>("controlCenterPopup");
+        QVERIFY(center && popup);
+        auto *dynamic = popup->findChild<QCheckBox *>("dynamicCursorSwitch");
+        auto *local = popup->findChild<QCheckBox *>("localCursorSwitch");
+        auto *remote = popup->findChild<QCheckBox *>("remoteCursorSwitch");
+        QVERIFY(dynamic && local && remote);
+        center->click();
+        QTRY_VERIFY(popup->isVisible());
+        QCOMPARE(dynamic->text(), action->text());
+        QVERIFY(dynamic->isVisible() && dynamic->isEnabled() && dynamic->isChecked());
+        QVERIFY(dynamic->y() < local->y());
+        QVERIFY(!local->isEnabled() && !remote->isEnabled());
+        QVERIFY(local->toolTip().contains(action->text()) && remote->toolTip().contains(action->text()));
+        QVERIFY(!local->isChecked() && remote->isChecked());
+
+        const auto shape = testViewerCursor();
+        share.sendCursorShape(shape);
+        QTRY_COMPARE(dialog->inputSurface()->cursor().shape(), Qt::BitmapCursor);
+        dynamic->click();
+        QVERIFY(!action->isChecked() && !QSettings().value("viewer/dynamicCursor", true).toBool());
+        QVERIFY(local->isEnabled() && remote->isEnabled());
+        QTRY_VERIFY(share.captureCursorVisible());
+        QCOMPARE(dialog->inputSurface()->cursor().shape(), Qt::BlankCursor);
+
+        remote->click();
+        QTRY_VERIFY(!share.captureCursorVisible());
+        QVERIFY(!view.prefersRemoteCursor());
+        QSignalSpy received(&view, &DesktopSession::cursorShapeReceived);
+        share.sendCursorShape(shape);
+        QTRY_COMPARE(received.size(), 1);
+        QCOMPARE(dialog->inputSurface()->cursor().shape(), Qt::BlankCursor);
+        dynamic->click();
+        QVERIFY(action->isChecked() && QSettings().value("viewer/dynamicCursor", false).toBool());
+        QCOMPARE(dialog->inputSurface()->cursor().shape(), Qt::BitmapCursor);
+
+        share.reportCursorUnavailable();
+        QTRY_VERIFY(!dynamic->isEnabled());
+        QVERIFY(dynamic->isVisible() && dynamic->isChecked());
+        QVERIFY(local->isEnabled() && !remote->isEnabled());
+        QVERIFY(!view.prefersRemoteCursor() && view.captureCursorVisible());
+        QCOMPARE(dialog->inputSurface()->cursor().shape(), Qt::BlankCursor);
+        action->setVisible(false);
+        QVERIFY(dynamic->isHidden());
     }
 
     void viewerFrameRateControls()

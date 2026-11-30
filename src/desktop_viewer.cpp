@@ -1,4 +1,5 @@
 #include "desktop_viewer.h"
+#include "cursor_shape.h"
 #include "desktop_session.h"
 #include "input_window.h"
 #include "transfer_bar.h"
@@ -6,6 +7,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QBuffer>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QCoreApplication>
@@ -16,6 +18,8 @@
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QImage>
+#include <QImageReader>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -25,6 +29,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QPixmap>
 #include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -864,8 +869,8 @@ class ControlCenterPopup final : public QWidget {
   public:
     struct Actions {
         QMenu *quality, *frameRate;
-        QAction *fit, *original, *fullscreen, *fullscreenBall, *sound, *localCursor, *remoteCursor, *macKeys, *stats,
-            *end;
+        QAction *fit, *original, *fullscreen, *fullscreenBall, *sound, *localCursor, *remoteCursor, *dynamicCursor,
+            *macKeys, *stats, *end;
     };
 
     ControlCenterPopup(DesktopViewer *viewer, QPushButton *anchor, const Actions &actions)
@@ -940,6 +945,7 @@ class ControlCenterPopup final : public QWidget {
         addSwitch("remoteSoundSwitch", actions.sound);
         addSwitch("sessionClipboardSyncSwitch", nullptr, {}, "sessionClipboardSync");
         addSwitch("autoClipboardSyncSwitch", nullptr, tr("连接时自动同步剪贴板"), "autoClipboardSync");
+        addSwitch("dynamicCursorSwitch", actions.dynamicCursor, tr("动态同步远端光标"));
         addSwitch("localCursorSwitch", actions.localCursor, tr("显示本机鼠标"));
         addSwitch("remoteCursorSwitch", actions.remoteCursor, tr("显示远程鼠标"));
         addSwitch("macKeysSwitch", actions.macKeys, tr("自动映射 Mac 按键"));
@@ -1533,9 +1539,15 @@ class StatsOverlay final : public QWidget {
     StatsTrend *trend_;
 };
 
+struct DesktopViewer::RemoteCursorCache {
+    CursorShapeCache<QPair<quint64, qreal>, QCursor> rendered;
+    std::optional<CursorShape> active;
+};
+
 DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const QList<QAction *> &cursorActions,
                              QAction *macKeysAction)
-    : QDialog(parent, Qt::Window), surface_(new InputWindow(interactive))
+    : QDialog(parent, Qt::Window), surface_(new InputWindow(interactive)),
+      remoteCursors_(std::make_unique<RemoteCursorCache>())
 {
     column_ = new QVBoxLayout(this);
     column_->setContentsMargins(0, 0, 0, 0);
@@ -1809,6 +1821,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         .quality = quality_, .frameRate = frameRate_,
         .fit = fit_, .original = original_, .fullscreen = fullScreen_, .fullscreenBall = fullscreenBallAction_,
         .sound = sound_, .localCursor = cursorActions.value(0), .remoteCursor = cursorActions.value(1),
+        .dynamicCursor = interactive ? cursorActions.value(2) : nullptr,
         .macKeys = interactive ? macKeysAction : nullptr, .stats = stats_, .end = end});
     connect(controlCenter_, &QPushButton::clicked, this, [this] {
         if (quickActionsPopup_)
@@ -1842,6 +1855,10 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     connect(surface_, &QWindow::widthChanged, this, resized);
     connect(surface_, &QWindow::heightChanged, this, resized);
     connect(surface_, &InputWindow::pixelRatioChanged, this, resized);
+    connect(surface_, &InputWindow::pixelRatioChanged, this, [this] {
+        if (remoteCursors_->active && remoteCursors_->active->visible)
+            setRemoteCursorShape(*remoteCursors_->active);
+    });
     connect(surface_, &InputWindow::pictureSizeChanged, this, &DesktopViewer::updateViewport);
     connect(layoutTimer, &QTimer::timeout, this, [this] {
         updateViewport();
@@ -2227,6 +2244,7 @@ void DesktopViewer::showQuality(VideoQuality limit, VideoQuality active)
 
 void DesktopViewer::showInterrupted(const QString &message, bool canRetry)
 {
+    clearRemoteCursorShape();
     if (sessionClock_.isValid()) {
         updateSessionTime();
         sessionClock_.invalidate();
@@ -2269,6 +2287,7 @@ void DesktopViewer::showFrameRate(int limit, int active, bool supported)
 
 void DesktopViewer::showDesktop(bool rich, bool frameRateControl)
 {
+    clearRemoteCursorShape();
     pages_->setCurrentIndex(0);
     displayTabs_->setEnabled(true);
     quality_->menuAction()->setVisible(rich);
@@ -2376,6 +2395,9 @@ void DesktopViewer::setPeerOS(DesktopOS os)
 
 void DesktopViewer::setLocalCursorVisible(bool visible)
 {
+    localCursorVisible_ = visible;
+    if (remoteCursors_->active)
+        return;
     if (visible) {
         video_->unsetCursor();
         surface_->unsetCursor();
@@ -2383,6 +2405,63 @@ void DesktopViewer::setLocalCursorVisible(bool visible)
         video_->setCursor(Qt::BlankCursor);
         surface_->setCursor(Qt::BlankCursor);
     }
+}
+
+void DesktopViewer::setRemoteCursorShape(const CursorShape &shape)
+{
+    if (!shape.visible) {
+        remoteCursors_->active = shape;
+        video_->setCursor(Qt::BlankCursor);
+        surface_->setCursor(Qt::BlankCursor);
+        return;
+    }
+    if (!shape.isValid() || !shape.png.startsWith(QByteArrayView("\x89PNG\r\n\x1a\n", 8)))
+        return clearRemoteCursorShape();
+
+    const qreal viewerDpr = qBound(1.0, surface_->devicePixelRatio(), 4.0);
+    const auto key = qMakePair(shape.hash, viewerDpr);
+    auto &cache = remoteCursors_->rendered;
+    const auto *cursor = cache.find(key);
+    if (!cursor) {
+        QBuffer buffer;
+        buffer.setData(shape.png);
+        if (!buffer.open(QIODevice::ReadOnly))
+            return clearRemoteCursorShape();
+        QImageReader reader(&buffer, "png");
+        reader.setAutoDetectImageFormat(false);
+        // 解码前核对实际像素尺寸，限制压缩图片可以分配的位图大小。
+        const QSize size(shape.width, shape.height);
+        if (reader.size() != size)
+            return clearRemoteCursorShape();
+        auto image = reader.read();
+        if (image.size() != size)
+            return clearRemoteCursorShape();
+
+        const auto sourceScale = qBound(0.5, shape.scaleMilli / 1000.0, 4.0);
+        const int logicalW = qMax(1, qRound(shape.width / sourceScale));
+        const int logicalH = qMax(1, qRound(shape.height / sourceScale));
+        const int hotX = qBound(0, qRound(shape.hotX / sourceScale), logicalW - 1);
+        const int hotY = qBound(0, qRound(shape.hotY / sourceScale), logicalH - 1);
+        const QSize targetSize(qMax(1, qRound(logicalW * viewerDpr)), qMax(1, qRound(logicalH * viewerDpr)));
+        if (image.size() != targetSize)
+            image = image.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        auto pixmap = QPixmap::fromImage(image);
+        if (pixmap.isNull())
+            return clearRemoteCursorShape();
+        pixmap.setDevicePixelRatio(viewerDpr);
+        cache.insert(key, QCursor(pixmap, hotX, hotY));
+        cursor = cache.find(key);
+    }
+    remoteCursors_->active = shape;
+    video_->setCursor(*cursor);
+    surface_->setCursor(*cursor);
+}
+
+void DesktopViewer::clearRemoteCursorShape()
+{
+    remoteCursors_->active.reset();
+    remoteCursors_->rendered.clear();
+    setLocalCursorVisible(localCursorVisible_);
 }
 
 void DesktopViewer::focusVideo()

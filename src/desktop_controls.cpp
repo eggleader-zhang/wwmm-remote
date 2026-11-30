@@ -347,15 +347,28 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     };
     localCursor_ = cursorAction(tr("是否显示本机鼠标"), QStringLiteral("viewer/showLocalCursor"));
     remoteCursor_ = cursorAction(tr("是否显示远程鼠标"), QStringLiteral("viewer/showRemoteCursor"));
-    localCursor_->setToolTip(tr("在远控画面中显示这台电脑的指针"));
+    dynamicCursor_ = cursorAction(tr("动态同步远端光标"), QStringLiteral("viewer/dynamicCursor"));
+    dynamicCursor_->setObjectName("dynamicCursor");
     session.setRemoteCursorVisible(remoteCursor_->isChecked());
-    updateCursorAction();
-    connect(localCursor_, &QAction::triggered, this, [this](bool visible) {
+    connect(localCursor_, &QAction::toggled, this, [this](bool visible) {
         if (viewer_)
             viewer_->setLocalCursorVisible(visible);
     });
-    connect(remoteCursor_, &QAction::triggered, &session, &DesktopSession::setRemoteCursorVisible);
+    connect(remoteCursor_, &QAction::triggered, this, [this](bool visible) {
+        if (visible)
+            viewerCursorShape_.reset();
+        session_.setRemoteCursorVisible(visible);
+    });
+    connect(dynamicCursor_, &QAction::toggled, this, &DesktopControls::updateCursorAction);
+    connect(&session, &DesktopSession::cursorShapeReceived, this, [this](const CursorShape &shape) {
+        if (!viewer_ || session_.captureCursorVisible())
+            return;
+        viewerCursorShape_ = shape;
+        if (dynamicCursorActive())
+            viewer_->setRemoteCursorShape(shape);
+    });
     connect(&session, &DesktopSession::remoteCursorUnavailable, this, [this] {
+        viewerCursorShape_.reset();
         updateCursorAction();
         if (viewer_)
             viewer_->setStatus(tr("共享端无法隐藏系统指针，已恢复显示远程鼠标。"));
@@ -365,7 +378,11 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             retireMedia(true);
             startCapture();
         }
+        updateCursorPolling();
     });
+    cursorTimer_.setInterval(25);
+    cursorTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&cursorTimer_, &QTimer::timeout, this, &DesktopControls::refreshCursorShape);
     column_ = new QVBoxLayout(this);
     column_->setContentsMargins(0, 0, 0, 0);
     auto *row = new QHBoxLayout;
@@ -510,6 +527,8 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             session_.stop(tr("系统未能执行远程输入。请确认输入权限并返回普通桌面后重试。"));
             return;
         }
+        if (event.kind != InputKind::Reset)
+            refreshCursorShape();
         if (capture_ && (event.kind == InputKind::KeyDown || event.kind == InputKind::Text ||
                          event.kind == InputKind::Wheel || event.kind == InputKind::ButtonDown))
             capture_->inputActivity();
@@ -626,6 +645,7 @@ void DesktopControls::endMedia(bool keepViewer)
     closeSound();
     retireMedia();
     topology_.stop();
+    viewerCursorShape_.reset();
     viewerHasPicture_ = false;
     if (!keepViewer)
         macHintShown_ = false;
@@ -667,11 +687,70 @@ void DesktopControls::updateReconnect()
 
 void DesktopControls::updateCursorAction()
 {
-    const bool available = session_.state() != DesktopSession::Viewing || session_.canSetRemoteCursor();
+    const bool viewing = session_.state() == DesktopSession::Viewing;
+    const bool available = !viewing || session_.canSetRemoteCursor();
+    const bool supported = viewing && session_.interactive() && session_.canSyncCursorShape();
+    const bool dynamic = dynamicCursorActive();
+    const auto managed = tr("已由“动态同步远端光标”接管");
+    dynamicCursor_->setVisible(!viewing || session_.interactive());
+    dynamicCursor_->setEnabled(supported || (!viewing && !viewer_));
+    dynamicCursor_->setToolTip(viewing && !supported ? tr("当前会话无法同步远端光标")
+                                                    : tr("用本机指针显示远端系统光标的样式"));
+    localCursor_->setEnabled(!dynamic);
+    localCursor_->setToolTip(dynamic ? managed : tr("在远控画面中显示这台电脑的指针"));
     remoteCursor_->setChecked(!available || session_.prefersRemoteCursor());
-    remoteCursor_->setEnabled(available);
-    remoteCursor_->setToolTip(available ? tr("在远程画面中显示共享端的系统指针")
-                                        : tr("当前共享端不支持隐藏鼠标指针"));
+    remoteCursor_->setEnabled(available && !dynamic);
+    remoteCursor_->setToolTip(dynamic ? managed : available ? tr("在远程画面中显示共享端的系统指针")
+                                                           : tr("当前共享端不支持隐藏鼠标指针"));
+    if (viewer_) {
+        if (!dynamic)
+            viewer_->clearRemoteCursorShape();
+        else if (viewerCursorShape_)
+            viewer_->setRemoteCursorShape(*viewerCursorShape_);
+    }
+    if (viewing) {
+        const bool capture = !dynamic && session_.prefersRemoteCursor();
+        if (capture)
+            viewerCursorShape_.reset();
+        session_.setRemoteCursorVisible(capture, false);
+    }
+}
+
+bool DesktopControls::dynamicCursorActive() const
+{
+    return session_.state() == DesktopSession::Viewing && session_.interactive() &&
+           session_.canSyncCursorShape() && dynamicCursor_->isChecked();
+}
+
+void DesktopControls::updateCursorPolling(bool reset)
+{
+    const bool poll = session_.state() == DesktopSession::Sharing && session_.interactive() &&
+                      session_.supportsCursorShape() && !session_.captureCursorVisible() &&
+                      QGuiApplication::platformName() != "offscreen";
+    if (!poll || reset || !cursorTimer_.isActive()) {
+        cursorToken_ = 0;
+        lastCursorShape_.reset();
+        lastCursorPoll_.invalidate();
+        if (poll) {
+            cursorTimer_.start();
+            refreshCursorShape();
+        } else {
+            cursorTimer_.stop();
+        }
+    }
+}
+
+void DesktopControls::refreshCursorShape()
+{
+    if (!cursorTimer_.isActive() || (lastCursorPoll_.isValid() && !lastCursorPoll_.hasExpired(4)))
+        return;
+    lastCursorPoll_.start();
+    const auto shape = captureSystemCursor(cursorToken_);
+    if (!shape || (lastCursorShape_ && lastCursorShape_->visible == shape->visible &&
+                   (!shape->visible || lastCursorShape_->hash == shape->hash)))
+        return;
+    lastCursorShape_ = shape;
+    session_.sendCursorShape(*shape);
 }
 
 void DesktopControls::updateState()
@@ -682,7 +761,6 @@ void DesktopControls::updateState()
         privacyBar_->hide();
         privacyBar_.release()->deleteLater();
     }
-    updateCursorAction();
     setVisible(s != DesktopSession::Idle);
     yes_->setVisible(s == DesktopSession::Requested);
     rememberAccess_->setVisible(s == DesktopSession::Requested && control);
@@ -742,6 +820,8 @@ void DesktopControls::updateState()
             startPlayer();
         break;
     }
+    updateCursorPolling();
+    updateCursorAction();
 }
 
 void DesktopControls::addTransferBar()
@@ -812,9 +892,13 @@ void DesktopControls::switchDisplay(bool formatOnly)
             focusTimer_->start();
             refreshInputFocus();
         }
+        updateCursorPolling(!formatOnly);
     } else if (viewer_) {
-        if (!formatOnly)
+        if (!formatOnly) {
+            viewerCursorShape_.reset();
+            viewer_->clearRemoteCursorShape();
             viewer_->inputSurface()->changeDisplay();
+        }
         viewer_->setDisplays(session_.displays(), session_.displayId());
         viewer_->waitForPicture(formatOnly ? tr("正在调整画质…") : tr("正在切换显示器…"));
         updateConnectionStats();
@@ -914,7 +998,7 @@ void DesktopControls::openViewer()
         return;
     }
     const bool mapsMacKeys = control && localOS() == DesktopOS::windows && session_.peerOS() == DesktopOS::macOS;
-    viewer_ = new DesktopViewer(this, control, session_.richMedia(), {localCursor_, remoteCursor_},
+    viewer_ = new DesktopViewer(this, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
                                 mapsMacKeys ? macKeysAction_ : nullptr);
     viewer_->setPeerIdentity(session_.peerKey());
     viewer_->setPeerOS(session_.peerOS());

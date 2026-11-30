@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QStringList>
 #include <QTimer>
+#include <memory>
 #include <optional>
 class QMenu;
 class QVBoxLayout;
@@ -21,6 +22,7 @@ namespace wwmm {
 enum class RemoteShortcut { SwitchApp, LockScreen, Search, Overview, ShowDesktop };
 enum class StatsCorner { TopLeft, TopRight, BottomLeft, BottomRight };
 struct ConnectionStats;
+struct CursorShape;
 class ControlCenterPopup;
 class ElidedLabel;
 class FullscreenBall;
@@ -43,6 +45,8 @@ class DesktopViewer final : public QDialog {
     void setPeerIdentity(const QByteArray &key);
     void setPeerOS(DesktopOS os);
     void setLocalCursorVisible(bool visible);
+    void setRemoteCursorShape(const CursorShape &shape);
+    void clearRemoteCursorShape();
     void setStatus(const QString &text, int durationMs = 6000, bool showInFullscreen = false);
     void waitForPicture(const QString &message);
     void pictureShown();
@@ -84,6 +88,7 @@ class DesktopViewer final : public QDialog {
     void changeEvent(QEvent *event) override;
 
   private:
+    struct RemoteCursorCache;
     void updateViewport();
     void applyViewport();
     void captureWindowedGeometry();
@@ -103,6 +108,8 @@ class DesktopViewer final : public QDialog {
     void updateStatsOverlay();
 
     InputWindow *surface_;
+    std::unique_ptr<RemoteCursorCache> remoteCursors_;
+    bool localCursorVisible_ = true;
     QWidget *video_;
     QWidget *picturePage_;
     QScrollBar *horizontal_, *vertical_;

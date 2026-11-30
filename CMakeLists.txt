@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 1.7.1 LANGUAGES C CXX)
+project(WWMMRemote VERSION 1.7.2 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -33,6 +33,7 @@ add_library(wwmm_lan STATIC
     src/pair_session.cpp src/pair_session.h
     src/pairing.cpp src/pairing.h
     src/trusted_channel.cpp src/trusted_channel.h
+    src/cursor_shape.cpp src/cursor_shape.h
     src/desktop_session.cpp src/desktop_session.h src/desktop_display.h src/video_viewport.h
     src/session_data.cpp src/session_data.h src/session_displays.cpp
     src/desktop_input.cpp src/desktop_input.h src/input_keys.cpp
@@ -63,7 +64,7 @@ if(APPLE)
         platform/macos/capture.mm platform/macos/player.mm platform/macos/input.mm platform/macos/audio.mm)
     set_target_properties(wwmm_native PROPERTIES OBJCXX_STANDARD 20)
     target_compile_options(wwmm_native PRIVATE -fobjc-arc)
-    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE "-framework ScreenCaptureKit" "-framework VideoToolbox"
+    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui "-framework ScreenCaptureKit" "-framework VideoToolbox"
         "-framework CoreMedia" "-framework CoreVideo" "-framework CoreGraphics" "-framework Metal" "-framework QuartzCore" "-framework AppKit"
         "-framework ApplicationServices" "-framework Carbon" "-framework AudioToolbox" "-framework ColorSync")
 elseif(WIN32)
@@ -72,7 +73,7 @@ elseif(WIN32)
     add_library(wwmm_native STATIC platform/windows/desktop.cpp platform/windows/graphics_capture.cpp
         platform/windows/pointer.cpp platform/windows/input.cpp platform/windows/audio.cpp)
     target_compile_definitions(wwmm_native PRIVATE NOMINMAX)
-    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE d3d11 d3dcompiler dxgi dxguid mfplat mf mfuuid ole32 oleaut32 runtimeobject strmiids wmcodecdspuuid)
+    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui d3d11 d3dcompiler dxgi dxguid gdi32 mfplat mf mfuuid ole32 oleaut32 runtimeobject shcore strmiids user32 wmcodecdspuuid)
     if(MSVC)
         target_link_libraries(wwmm_native PRIVATE windowsapp)
     endif()

@@ -1,12 +1,14 @@
 #include "desktop_session.h"
 #include <QRandomGenerator>
 #include <QtEndian>
+#include <utility>
 
 namespace wwmm {
 void DesktopSession::appendMediaOptions(QByteArray &message) const
 {
     if (codecProtocol_) {
-        message.append(char(19)).append(char(captureCursor_)).append(char(formatLimit_)).append(char(preferredFormat_));
+        message.append(char(cursorShapeProtocol_ ? 20 : 19)).append(char(captureCursor_))
+            .append(char(formatLimit_)).append(char(preferredFormat_));
     } else if (cursorProtocol_) {
         message.append(char(frameRateProtocol_ ? 18 : rttProtocol_ ? 17 : 16));
         message.append(char(captureCursor_));
@@ -115,9 +117,10 @@ void DesktopSession::probeRtt()
         interrupt(tr("桌面连接已断开。"));
 }
 
-void DesktopSession::setRemoteCursorVisible(bool visible)
+void DesktopSession::setRemoteCursorVisible(bool visible, bool rememberPreference)
 {
-    preferCursor_ = visible;
+    if (rememberPreference)
+        preferCursor_ = visible;
     if (state_ != Viewing || !canSetRemoteCursor() || captureCursor_ == visible)
         return;
     if (!control_->send(QByteArray("P") + char(visible)))
@@ -132,7 +135,60 @@ void DesktopSession::reportCursorUnavailable()
     if (!control_->send("p"))
         return interrupt(tr("鼠标显示设置连接已断开。"));
     cursorUnavailable_ = captureCursor_ = true;
+    resetCursorShapes();
     emit captureCursorChanged();
+}
+
+void DesktopSession::sendCursorShape(const CursorShape &shape)
+{
+    if (state_ != Sharing || !interactive_ || !canSyncCursorShape() || !shape.isValid())
+        return;
+    pendingCursorShape_ = shape;
+    if (!cursorSendTimer_.isActive())
+        flushCursorShape();
+}
+
+void DesktopSession::flushCursorShape()
+{
+    while (pendingCursorShape_ || !cursorFrames_.isEmpty()) {
+        // 为输入和会话控制留出缓冲空间。当前定义发完后只发送最新的待发送样式。
+        if (control_->pendingBytes() > 16 * 1024) {
+            cursorSendTimer_.start();
+            return;
+        }
+        if (cursorFrames_.isEmpty()) {
+            const auto shape = std::exchange(pendingCursorShape_, std::nullopt);
+            const bool cached = shape->visible && sentCursorShapes_.find(shape->hash);
+            cursorFrames_ = encodeCursorShape(*shape, cached);
+            if (cursorFrames_.isEmpty())
+                continue;
+            if (shape->visible)
+                cursorSendHash_ = shape->hash;
+        }
+
+        auto *channel = control_;
+        if (!channel->send(cursorFrames_.takeFirst())) {
+            if (control_ == channel)
+                interrupt(tr("光标同步连接已断开。"));
+            return;
+        }
+        if (control_ != channel)
+            return;
+        if (cursorFrames_.isEmpty() && cursorSendHash_) {
+            sentCursorShapes_.insert(*cursorSendHash_, true);
+            cursorSendHash_.reset();
+        }
+    }
+}
+
+void DesktopSession::resetCursorShapes()
+{
+    cursorSendTimer_.stop();
+    cursorFrames_.clear();
+    cursorSendHash_.reset();
+    pendingCursorShape_.reset();
+    sentCursorShapes_.clear();
+    receivedCursorShapes_.clear();
 }
 
 void DesktopSession::chooseQuality(VideoQuality quality)
@@ -258,6 +314,13 @@ void DesktopSession::syncSound()
 
 bool DesktopSession::mediaMessage(const QByteArray &data)
 {
+    if (cursorShapeProtocol_ && isCursorShapeFrame(data)) {
+        if (state_ == Viewing && interactive_ && !cursorUnavailable_) {
+            if (const auto shape = receivedCursorShapes_.receive(data))
+                emit cursorShapeReceived(*shape);
+        }
+        return true;
+    }
     if (codecProtocol_ && state_ == Sharing && data.size() == 5 && data[0] == 'z') {
         if (display_ && format_ == Avc420 && quality_ == VideoQuality::HD && frameRate_ <= videoFps &&
             qFromBigEndian<quint32>(data.constData() + 1) == boundary_)
@@ -341,8 +404,11 @@ bool DesktopSession::mediaMessage(const QByteArray &data)
         return true;
     }
     if (cursorProtocol_ && state_ == Viewing && data == "p") {
-        cursorUnavailable_ = captureCursor_ = true;
-        emit remoteCursorUnavailable();
+        if (!cursorUnavailable_) {
+            cursorUnavailable_ = captureCursor_ = true;
+            resetCursorShapes();
+            emit remoteCursorUnavailable();
+        }
         return true;
     }
     if (data.size() == 5 && data[0] == 'U') {

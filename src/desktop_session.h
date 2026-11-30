@@ -1,4 +1,5 @@
 #pragma once
+#include "cursor_shape.h"
 #include "discovery.h"
 #include "desktop_display.h"
 #include "session_data.h"
@@ -106,10 +107,13 @@ class DesktopSession final : public QObject {
     bool supportsRttProbe() const { return rttProtocol_; }
     void setAutoMacKeys(bool enabled);
     bool canSetRemoteCursor() const { return cursorProtocol_ && !cursorUnavailable_; }
+    bool supportsCursorShape() const { return cursorShapeProtocol_; }
+    bool canSyncCursorShape() const { return cursorShapeProtocol_ && !cursorUnavailable_; }
     bool prefersRemoteCursor() const { return preferCursor_; }
     bool captureCursorVisible() const { return captureCursor_; }
-    void setRemoteCursorVisible(bool visible);
+    void setRemoteCursorVisible(bool visible, bool rememberPreference = true);
     void reportCursorUnavailable();
+    void sendCursorShape(const CursorShape &shape);
 
     void sendInput(InputEvent event, bool useMacKeyboard = true);
     void reportFocus(InputFocus focus);
@@ -137,6 +141,7 @@ class DesktopSession final : public QObject {
     void macKeyboardChanged(bool enabled);
     void captureCursorChanged();
     void remoteCursorUnavailable();
+    void cursorShapeReceived(const wwmm::CursorShape &shape);
 
   private:
     friend struct DesktopTransportTest;
@@ -156,6 +161,8 @@ class DesktopSession final : public QObject {
     bool displayMessage(const QByteArray &data);
     bool mediaMessage(const QByteArray &data);
     void appendMediaOptions(QByteArray &message) const;
+    void flushCursorShape();
+    void resetCursorShapes();
     void probeRtt();
     void applyQuality(VideoQuality quality, bool keepEstimate = false);
     void updateVideoBitrate(bool keepEstimate = false);
@@ -193,8 +200,14 @@ class DesktopSession final : public QObject {
     std::shared_ptr<AudioStream> sound_;
     bool interactive_ = false, extended_ = false, displayReady_ = false, needDisplayIdr_ = false;
     bool macKeyboardProtocol_ = false, autoMacKeys_ = true;
-    bool cursorProtocol_ = false, cursorUnavailable_ = false;
+    bool cursorProtocol_ = false, cursorShapeProtocol_ = false, cursorUnavailable_ = false;
     bool preferCursor_ = true, captureCursor_ = true;
+    CursorShapeCache<quint64, bool> sentCursorShapes_;
+    CursorShapeReceiver receivedCursorShapes_;
+    std::optional<CursorShape> pendingCursorShape_;
+    QList<QByteArray> cursorFrames_;
+    std::optional<quint64> cursorSendHash_;
+    QTimer cursorSendTimer_;
     bool rttProtocol_ = false;
     bool frameRateProtocol_ = false, frameRateFallbackPending_ = false;
     bool codecProtocol_ = false, formatFallbackPending_ = false, awaitFormatBoundary_ = false;
