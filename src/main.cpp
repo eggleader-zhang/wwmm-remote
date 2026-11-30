@@ -88,7 +88,7 @@ int main(int argc, char **argv)
     QObject::connect(aboutRole, &QAction::triggered, window.get(), [owner = window.get()] {
         wwmm::showAboutDialog(owner);
     });
-    // Qt 会为菜单栏常驻应用提供原生退出项，继续禁用其 Command-Q 快捷键。
+    // 禁用原生退出项，防止远控时误按 Command-Q 退出应用。
     auto *quitRole = applicationMenu->addAction(QObject::tr("退出"));
     quitRole->setMenuRole(QAction::QuitRole);
     quitRole->setEnabled(false);
@@ -103,5 +103,27 @@ int main(int argc, char **argv)
         settings.setValue(QStringLiteral("diagnostics/receive"), enabled);
     });
     window->show();
+#ifdef Q_OS_MACOS
+    // 首次显示设备窗口后，再响应应用激活和程序坞重开。
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, window.get(),
+                     [devices = window.get()](Qt::ApplicationState state) {
+        if (state != Qt::ApplicationActive || QApplication::activeModalWidget())
+            return;
+        for (const auto *widget : QApplication::topLevelWidgets()) {
+            if (!widget->isVisible() || widget->testAttribute(Qt::WA_DontShowOnScreen))
+                continue;
+            switch (widget->windowType()) {
+            case Qt::Window:
+            case Qt::Dialog:
+            case Qt::Sheet:
+            case Qt::Drawer:
+                return;
+            default:
+                break;
+            }
+        }
+        wwmm::showDevicesWindow(*devices);
+    });
+#endif
     return app.exec();
 }

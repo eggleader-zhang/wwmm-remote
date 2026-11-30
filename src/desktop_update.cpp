@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -139,6 +140,11 @@ QMessageBox *updateMessage(QWidget &parent, QMessageBox::Icon icon, const QStrin
     box->setObjectName(name);
     box->setTextFormat(Qt::PlainText);
     box->setAttribute(Qt::WA_DeleteOnClose);
+    if (icon == QMessageBox::Information) {
+        const auto pixmap = QIcon(QStringLiteral(":/icons/wwmm.png")).pixmap(QSize(64, 64), parent.devicePixelRatioF());
+        if (!pixmap.isNull())
+            box->setIconPixmap(pixmap);
+    }
     return box;
 }
 
@@ -453,7 +459,9 @@ void DesktopUpdate::offerRelease(RemoteRelease release)
 {
     const auto current = QStringLiteral(WWMM_VERSION_STRING);
     if (!isNewerRelease(release.tag, current)) {
-        QMessageBox::information(&window_, tr("检查更新"), tr("当前已是最新版本（WWMM Remote v%1）。").arg(current));
+        updateMessage(window_, QMessageBox::Information, tr("检查更新"),
+                      tr("当前已是最新版本（WWMM Remote v%1）。").arg(current),
+                      QMessageBox::Ok, QStringLiteral("updateCurrentDialog"))->exec();
         return reset();
     }
     release_ = std::move(release);
@@ -463,7 +471,7 @@ void DesktopUpdate::offerRelease(RemoteRelease release)
     if (const auto notes = notesSummary(release_.notes); !notes.isEmpty())
         text += QStringLiteral("\n\n") + notes;
 
-    auto *box = updateMessage(window_, QMessageBox::Question, tr("发现新版本"), text, QMessageBox::NoButton,
+    auto *box = updateMessage(window_, QMessageBox::Information, tr("发现新版本"), text, QMessageBox::NoButton,
                               QStringLiteral("updateReleaseDialog"));
     auto *download = box->addButton(tr("下载并更新"), QMessageBox::AcceptRole);
     download->setObjectName("downloadUpdate");

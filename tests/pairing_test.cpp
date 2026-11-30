@@ -1213,6 +1213,8 @@ class PairTest : public QObject
         updater.checkForUpdates();
         const auto confirmation = [&] { return visibleUpdateMessage(window, "updateReleaseDialog"); };
         QTRY_VERIFY_WITH_TIMEOUT(confirmation(), 3000);
+        QVERIFY(confirmation()->icon() != QMessageBox::Question);
+        QVERIFY(!confirmation()->iconPixmap().isNull());
         auto *download = confirmation()->findChild<QPushButton *>("downloadUpdate");
         QVERIFY(download);
         QCOMPARE(download, confirmation()->defaultButton());
@@ -1308,11 +1310,15 @@ class PairTest : public QObject
         QMenu menu;
         DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path()});
         QString notice;
+        Qt::WindowModality modality = Qt::NonModal;
+        bool hasIcon = false;
         QTimer dismissNotice;
         connect(&dismissNotice, &QTimer::timeout, &window, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
             if (box && box->button(QMessageBox::Ok)) {
                 notice = box->text();
+                modality = box->windowModality();
+                hasIcon = !box->iconPixmap().isNull();
                 box->button(QMessageBox::Ok)->click();
                 dismissNotice.stop();
             }
@@ -1321,8 +1327,17 @@ class PairTest : public QObject
         updater.checkForUpdates();
         QTRY_VERIFY_WITH_TIMEOUT(!notice.isEmpty(), 3000);
         QCOMPARE(notice, QStringLiteral("当前已是最新版本（WWMM Remote v" WWMM_VERSION_STRING "）。"));
+        QCOMPARE(modality, Qt::ApplicationModal);
+        QVERIFY(hasIcon);
         QCOMPARE(server.paths, QList<QByteArray>{releaseApiPath});
         QVERIFY(menu.findChild<QAction *>("checkForUpdates")->isEnabled());
+    }
+
+    void macBundleAppearsInDock()
+    {
+        QFile plist(QFINDTESTDATA("platform/macos/Info.plist.in"));
+        QVERIFY2(plist.open(QIODevice::ReadOnly), qPrintable(plist.errorString()));
+        QVERIFY(!plist.readAll().contains("LSUIElement"));
     }
 
     void deviceVersionAndAbout()
