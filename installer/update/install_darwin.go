@@ -1,14 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha1"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const payloadName = appName + ".app"
@@ -101,6 +109,9 @@ func install(stage, target string, r release, restart bool) error {
 	if e = exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", next).Run(); e != nil {
 		return errors.New("应用代码签名无效")
 	}
+	if e = preserveLocalSigning(next, target); e != nil {
+		return e
+	}
 	bin := func(app string) string { return filepath.Join(app, "Contents/MacOS", appName) }
 	if e = smoke(bin(next), r); e != nil {
 		return e
@@ -119,4 +130,158 @@ func install(stage, target string, r release, restart bool) error {
 		return e
 	}
 	return nil
+}
+
+func preserveLocalSigning(next, target string) error {
+	out, err := exec.Command("/usr/bin/codesign", "-dvvv", next).CombinedOutput()
+	if err != nil || !isAdhocCodesignOutput(string(out)) {
+		return nil
+	}
+	out, err = exec.Command("/usr/bin/codesign", "-dvvv", target).CombinedOutput()
+	if err != nil || isAdhocCodesignOutput(string(out)) {
+		return nil
+	}
+
+	dir, err := os.MkdirTemp("", "wwmm-cert-")
+	if err != nil {
+		return nil
+	}
+	defer os.RemoveAll(dir)
+	prefix := filepath.Join(dir, "cert")
+	if err := exec.Command("/usr/bin/codesign", "-d", "--extract-certificates="+prefix, target).Run(); err != nil {
+		return nil
+	}
+	der, err := os.ReadFile(prefix + "0")
+	if err != nil {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil || !isPersonalLocalCert(cert) {
+		return nil
+	}
+
+	// 钥匙串使用叶证书 DER 的 SHA-1 指纹标识签名身份。
+	fingerprint := sha1.Sum(der)
+	sha1Hex := strings.ToUpper(hex.EncodeToString(fingerprint[:]))
+	out, err = exec.Command("/usr/bin/security", "find-identity", "-v", "-p", "codesigning").Output()
+	if err != nil || !findMatchingIdentity(string(out), sha1Hex) {
+		return nil
+	}
+
+	exec.Command("/usr/bin/xattr", "-dr", "com.apple.quarantine", next).Run()
+	items, err := collectBundleSignTargets(next)
+	if err != nil {
+		return fmt.Errorf("无法收集 %q 的签名目标（%w）", next, err)
+	}
+	for _, item := range items {
+		if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", sha1Hex, "--timestamp=none", item).CombinedOutput(); err != nil {
+			return fmt.Errorf("使用本机证书签名 %q 失败（%w）\n%s", item, err, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", next).CombinedOutput(); err != nil {
+		return fmt.Errorf("重新签名后 %q 的签名校验失败（%w）\n%s", next, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+var adhocCodesignFlags = regexp.MustCompile(`(?:^|[ \t])flags=0x[0-9a-fA-F]+\((?:[^)]*,[ \t]*)?adhoc(?:[ \t]*,[^)]*)?\)`)
+
+func isAdhocCodesignOutput(out string) bool {
+	adhoc := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Authority=") || strings.HasPrefix(line, "Signature size=") {
+			return false
+		}
+		if line == "Signature=adhoc" {
+			adhoc = true
+		}
+		if (strings.HasPrefix(line, "CodeDirectory ") || strings.HasPrefix(line, "flags=")) && adhocCodesignFlags.MatchString(line) {
+			adhoc = true
+		}
+	}
+	return adhoc
+}
+
+func isPersonalLocalCert(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	for _, org := range cert.Issuer.Organization {
+		if strings.Contains(strings.ToLower(org), "apple inc.") {
+			return false
+		}
+	}
+	issuer := strings.ToLower(cert.Issuer.CommonName)
+	subject := strings.ToLower(cert.Subject.CommonName)
+	if strings.Contains(issuer, "apple") || strings.Contains(issuer, "developer id") ||
+		strings.HasPrefix(subject, "developer id ") || strings.HasPrefix(subject, "apple ") {
+		return false
+	}
+	// 个人自签叶证书可以没有 CA 权限，因此直接用其公钥验证证书签名。
+	return bytes.Equal(cert.RawIssuer, cert.RawSubject) &&
+		cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+}
+
+var codeSigningIdentity = regexp.MustCompile(`(?m)^[ \t]*[0-9]+\)[ \t]+([0-9A-Fa-f]{40})[ \t]+"[^\r\n]+"[ \t]*\r?$`)
+
+func findMatchingIdentity(out, sha1Hex string) bool {
+	for _, match := range codeSigningIdentity.FindAllStringSubmatch(out, -1) {
+		if strings.EqualFold(match[1], sha1Hex) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectBundleSignTargets(appPath string) ([]string, error) {
+	contents := filepath.Join(appPath, "Contents")
+	var targets []string
+	helper := filepath.Join(contents, "Helpers", "wwmm-update")
+	if _, err := os.Stat(helper); err == nil {
+		targets = append(targets, helper)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+
+	plugins := filepath.Join(contents, "PlugIns")
+	start := len(targets)
+	if err := filepath.WalkDir(plugins, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if path == plugins && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".dylib") {
+			targets = append(targets, path)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sort.Strings(targets[start:])
+
+	frameworks := filepath.Join(contents, "Frameworks")
+	start = len(targets)
+	if err := filepath.WalkDir(frameworks, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if path == frameworks && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".framework") {
+			targets = append(targets, path)
+			return fs.SkipDir
+		}
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".dylib") && filepath.Dir(path) == frameworks {
+			targets = append(targets, path)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sort.Strings(targets[start:])
+	return append(targets, appPath), nil
 }
