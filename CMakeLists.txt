@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 1.7.9 LANGUAGES C CXX)
+project(WWMMRemote VERSION 1.7.10 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -51,6 +51,7 @@ elseif(APPLE)
 endif()
 
 add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/devices_panel.cpp src/devices_panel.h
+    src/auto_start.cpp src/auto_start.h
     src/desktop_tray.cpp src/desktop_tray.h
     src/desktop_update.cpp src/desktop_update.h
     src/desktop_controls.cpp src/desktop_controls.h src/desktop_viewer.cpp src/desktop_viewer.h
@@ -69,7 +70,7 @@ if(APPLE)
         "-framework ApplicationServices" "-framework Carbon" "-framework AudioToolbox" "-framework ColorSync")
 elseif(WIN32)
     target_sources(wwmm_widgets PRIVATE platform/windows/keyboard_grab.cpp)
-    target_link_libraries(wwmm_widgets PRIVATE user32)
+    target_link_libraries(wwmm_widgets PRIVATE user32 advapi32)
     add_library(wwmm_native STATIC platform/windows/desktop.cpp platform/windows/graphics_capture.cpp
         platform/windows/pointer.cpp platform/windows/input.cpp platform/windows/audio.cpp)
     target_compile_definitions(wwmm_native PRIVATE NOMINMAX)

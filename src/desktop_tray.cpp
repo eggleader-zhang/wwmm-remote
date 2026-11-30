@@ -1,10 +1,13 @@
 #include "desktop_tray.h"
+#include "auto_start.h"
 #include "desktop_session.h"
 #include "desktop_update.h"
 #include "devices_panel.h"
 #include "release_version.h"
 #include <QAction>
 #include <QApplication>
+#include <QMessageBox>
+#include <QSignalBlocker>
 #include <QSysInfo>
 
 namespace wwmm {
@@ -34,17 +37,38 @@ void openDevicesWindow(QWidget &window)
 DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), icon_(this)
 {
     qApp->setQuitOnLastWindowClosed(false);
-    qApp->setWindowIcon(QIcon(QStringLiteral(":/icons/wwmm.png")));
 #ifdef Q_OS_MACOS
+    // qApp->setWindowIcon() 会触发 [NSApp setApplicationIconImage:]，用 256×256 裸位图覆盖原生 WWMM.icns，
+    // 导致启动前后程序坞图标外观和系统圆角底框不一致。
+    // 关于窗口和更新弹窗均直接加载 :/icons/wwmm.png，无需设置全局窗口图标。
     QIcon glyph(QStringLiteral(":/icons/menubar.png"));
     glyph.setIsMask(true);
     icon_.setIcon(glyph);
 #else
+    qApp->setWindowIcon(QIcon(QStringLiteral(":/icons/wwmm.png")));
     icon_.setIcon(qApp->windowIcon());
 #endif
     icon_.setToolTip(idleToolTip());
     auto *open = menu_.addAction(tr("打开设备窗口"));
     connect(open, &QAction::triggered, this, [this] { openDevicesWindow(window_); });
+    auto *autoStart = menu_.addAction(tr("开机自动启动"));
+    autoStart->setObjectName("trayAutoStartSetting");
+    autoStart->setCheckable(true);
+    autoStart->setChecked(isAutoStartEnabled());
+    connect(&menu_, &QMenu::aboutToShow, autoStart, [autoStart] {
+        const QSignalBlocker block(autoStart);
+        autoStart->setChecked(isAutoStartEnabled());
+    });
+    connect(autoStart, &QAction::triggered, this, [this, autoStart](bool enabled) {
+        QString error;
+        if (setAutoStartEnabled(enabled, &error))
+            return;
+        {
+            const QSignalBlocker block(autoStart);
+            autoStart->setChecked(!enabled);
+        }
+        QMessageBox::warning(&window_, autoStart->text(), error);
+    });
     stop_ = menu_.addAction(tr("停止共享"));
     stop_->setVisible(false);
     menu_.addSeparator();

@@ -1,3 +1,4 @@
+#include "auto_start.h"
 #include "devices_panel.h"
 #include "desktop_controls.h"
 #include "desktop_session.h"
@@ -54,6 +55,7 @@
 #include <QScreen>
 #include <QSemaphore>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSignalSpy>
 #include <QStyleHints>
 #include <QSysInfo>
@@ -66,6 +68,7 @@
 #include <QUuid>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QXmlStreamReader>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -1053,18 +1056,157 @@ class PairTest : public QObject
         QTRY_VERIFY(dialog.isNull());
     }
 
+    void macAutoStartPlistRoundTrip()
+    {
+        const auto executable = QStringLiteral("/Applications/远程 & <测试>/WWMM Remote.app/Contents/MacOS/WWMM Remote");
+        const auto plist = macAutoStartPlist(executable);
+        QVERIFY(isValidMacAutoStartPlist(plist));
+        QVERIFY(plist.contains("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\""));
+        QVERIFY(plist.contains("&amp; &lt;"));
+        QVERIFY(plist.contains("&gt;"));
+
+        QXmlStreamReader xml(plist);
+        QVERIFY(xml.readNextStartElement());
+        QCOMPARE(xml.name(), QStringView(u"plist"));
+        QCOMPARE(xml.attributes().value(u"version"), QStringView(u"1.0"));
+        QVERIFY(xml.readNextStartElement());
+        QCOMPARE(xml.name(), QStringView(u"dict"));
+        QHash<QString, QStringList> fields;
+        while (xml.readNextStartElement()) {
+            QCOMPARE(xml.name(), QStringView(u"key"));
+            const auto key = xml.readElementText();
+            QVERIFY(xml.readNextStartElement());
+            QStringList values;
+            if (xml.name() == u"array") {
+                while (xml.readNextStartElement()) {
+                    QCOMPARE(xml.name(), QStringView(u"string"));
+                    values.append(xml.readElementText());
+                }
+            } else if (xml.name() == u"true") {
+                QVERIFY(xml.readElementText().isEmpty());
+                values.append(QStringLiteral("true"));
+            } else {
+                QCOMPARE(xml.name(), QStringView(u"string"));
+                values.append(xml.readElementText());
+            }
+            fields.insert(key, values);
+        }
+        const QHash<QString, QStringList> expected{
+            {"Label", {"dev.wwmm.remote"}},
+            {"AssociatedBundleIdentifiers", {"dev.wwmm.remote"}},
+            {"ProgramArguments", {executable, "--background"}},
+            {"RunAtLoad", {"true"}},
+            {"ProcessType", {"Interactive"}},
+            {"LimitLoadToSessionType", {"Aqua"}},
+        };
+        QCOMPARE(fields, expected);
+    }
+
+    void macAutoStartRejectsInvalidPlists_data()
+    {
+        QTest::addColumn<QByteArray>("plist");
+        const QByteArray start = "<plist version=\"1.0\"><dict>", end = "</dict></plist>";
+        const QByteArray label = "<key>Label</key><string>dev.wwmm.remote</string>";
+        const QByteArray args = "<key>ProgramArguments</key><array><string>/WWMM Remote</string></array>";
+        const QByteArray run = "<key>RunAtLoad</key><true/>";
+        QTest::newRow("truncated") << (start + label + args + run);
+        QTest::newRow("trailing-content") << (start + label + args + run + end + "<plist/>");
+        QTest::newRow("unexpected-text") << (start + label + "unexpected text" + args + run + end);
+        QTest::newRow("missing-label") << (start + args + run + end);
+        QTest::newRow("wrong-label") << (start + "<key>Label</key><string>other</string>" + args + run + end);
+        QTest::newRow("missing-run-at-load") << (start + label + args + end);
+        QTest::newRow("false-run-at-load") << (start + label + args + "<key>RunAtLoad</key><false/>" + end);
+        QTest::newRow("string-run-at-load") << (start + label + args + "<key>RunAtLoad</key><string>true</string>" + end);
+        QTest::newRow("missing-program-arguments") << (start + label + run + end);
+        QTest::newRow("empty-program-arguments") << (start + label + run + "<key>ProgramArguments</key><array/>" + end);
+        QTest::newRow("empty-executable") << (start + label + run +
+            "<key>ProgramArguments</key><array><string/><string>--background</string></array>" + end);
+    }
+
+    void macAutoStartRejectsInvalidPlists()
+    {
+        QFETCH(QByteArray, plist);
+        QVERIFY(!isValidMacAutoStartPlist(plist));
+    }
+
+    void macAutoStartPlistFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto plistPath = dir.filePath("Library/LaunchAgents/dev.wwmm.remote.plist");
+        const auto executable = dir.filePath(QStringLiteral("远程 & <测试>/WWMM Remote"));
+        QString error;
+        QVERIFY(!readMacAutoStartPlistAt(plistPath));
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, {}, false, &error), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(dir.filePath("Library")));
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, executable, true, &error), qPrintable(error));
+        QVERIFY(readMacAutoStartPlistAt(plistPath));
+
+        QFile file(plistPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), macAutoStartPlist(executable));
+        file.close();
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray damaged = "<plist><dict>";
+        QCOMPARE(file.write(damaged), damaged.size());
+        file.close();
+        QVERIFY(!readMacAutoStartPlistAt(plistPath));
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, executable, true, &error), qPrintable(error));
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, executable, true, &error), qPrintable(error));
+        QVERIFY(readMacAutoStartPlistAt(plistPath));
+
+        QVERIFY(!setMacAutoStartPlistAt({}, executable, true, &error));
+        QVERIFY(error.contains(QStringLiteral("配置文件路径")));
+        QVERIFY(!setMacAutoStartPlistAt(plistPath, {}, true, &error));
+        QVERIFY(error.contains(QStringLiteral("程序路径")));
+        QVERIFY(readMacAutoStartPlistAt(plistPath));
+        QVERIFY(!setMacAutoStartPlistAt(plistPath + "/nested.plist", executable, true, &error));
+        QVERIFY(error.contains(QStringLiteral("配置目录")));
+        QVERIFY(!setMacAutoStartPlistAt(dir.path(), {}, false, &error));
+        QVERIFY(error.contains(QStringLiteral("无法删除")));
+
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, {}, false, &error), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(plistPath));
+        QVERIFY(!readMacAutoStartPlistAt(plistPath));
+        QVERIFY2(setMacAutoStartPlistAt(plistPath, {}, false, &error), qPrintable(error));
+    }
+
+    void windowsAutoStartCommands()
+    {
+        const auto executable = QStringLiteral("C:/Program Files/应用/WWMM Remote.exe");
+        const auto command = QStringLiteral("\"C:\\Program Files\\应用\\WWMM Remote.exe\" --background");
+        QCOMPARE(windowsAutoStartCommand(executable), command);
+        QCOMPARE(windowsAutoStartCommand(QStringLiteral("  \"\"%1\"\"  ").arg(executable)), command);
+        QCOMPARE(windowsAutoStartCommand(QStringLiteral("//server/share/WWMM Remote.exe")),
+                 QStringLiteral("\"\\\\server\\share\\WWMM Remote.exe\" --background"));
+        QVERIFY(windowsAutoStartMatches(command, executable));
+        QVERIFY(windowsAutoStartMatches(QStringLiteral(" \"c:/program FILES/应用/wwmm remote.EXE\"\t--background "),
+                                        executable));
+        QVERIFY(windowsAutoStartMatches("C:\\WWMM\\Remote.exe --background", "c:/wwmm/remote.exe"));
+        QVERIFY(!windowsAutoStartMatches(executable + " --background", executable));
+        QVERIFY(!windowsAutoStartMatches(QStringLiteral("\"D:/Other/WWMM Remote.exe\" --background"), executable));
+        QVERIFY(!windowsAutoStartMatches(QStringLiteral("\"%1\"").arg(executable), executable));
+        QVERIFY(!windowsAutoStartMatches(command + " --other", executable));
+        QVERIFY(!windowsAutoStartMatches({}, executable));
+        QVERIFY(windowsAutoStartCommand({}).isEmpty());
+    }
+
     void releaseTagsAndTrustedUrls()
     {
         const ReleaseVersion base{1, 7, 5};
         const ReleaseVersion revised{1, 7, 5, 2};
+        const ReleaseVersion latest{1, 7, 10};
         QCOMPARE(parseReleaseTag("v1.7.5"), std::optional(base));
         QCOMPARE(parseReleaseTag("1.7.5"), std::optional(base));
         QCOMPARE(parseReleaseTag("v1.7.5-r2"), std::optional(revised));
+        QCOMPARE(parseReleaseTag("v1.7.10"), std::optional(latest));
         for (const auto *tag : {"v1.7", "v1.7.5-r", "v1.7.5-beta", "v1.7.5\n", "v-1.7.5",
                                 "v2147483648.7.5", "v1.7.5-r2147483648"})
             QVERIFY2(!parseReleaseTag(QString::fromLatin1(tag)), tag);
         QVERIFY(isNewerRelease("v1.7.5-r2", "1.7.5"));
         QVERIFY(isNewerRelease("v1.7.10", "1.7.5-r2"));
+        QVERIFY(isNewerRelease("v1.7.10", "1.7.9"));
+        QVERIFY(!isNewerRelease("v1.7.9", "1.7.10"));
         QVERIFY(!isNewerRelease("v1.7.5", "1.7.5"));
         QVERIFY(!isNewerRelease("v1.7.5-r1", "1.7.5-r2"));
         QVERIFY(!isNewerRelease("v1.7.4", "1.7.5"));
@@ -1425,6 +1567,31 @@ class PairTest : public QObject
         QTest::mouseClick(copy, Qt::LeftButton);
         QTest::mouseClick(close, Qt::LeftButton);
         QTRY_VERIFY(dialog.isNull());
+    }
+
+    void devicesAutoStartSetting()
+    {
+        Node node("自启动测试");
+        QString error;
+        QVERIFY2(node.store.open(error), qPrintable(error));
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        auto *autoStart = panel.findChild<QAction *>("autoStartSetting");
+        QVERIFY(autoStart && autoStart->isCheckable());
+        QCOMPARE(autoStart->text(), QStringLiteral("开机自动启动"));
+        QCOMPARE(autoStart->toolTip(), QStringLiteral("登录系统后自动在后台启动 WWMM Remote"));
+        auto *menu = qobject_cast<QMenu *>(autoStart->parent());
+        QVERIFY(menu && menu->title() == QStringLiteral("设置"));
+        const auto enabled = isAutoStartEnabled();
+        QCOMPARE(autoStart->isChecked(), enabled);
+        {
+            const QSignalBlocker block(autoStart);
+            autoStart->setChecked(!enabled);
+        }
+        QSignalSpy toggled(autoStart, &QAction::toggled);
+        emit menu->aboutToShow();
+        QCOMPARE(autoStart->isChecked(), enabled);
+        QCOMPARE(toggled.size(), 0);
     }
 
     void trayLifecycle()
@@ -3205,7 +3372,16 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     if (app.arguments().contains("--qa-tray")) {
         QWidget home;
+        if (!qApp->windowIcon().isNull())
+            return 9;
         DesktopTray tray(home);
+#ifdef Q_OS_MACOS
+        if (!qApp->windowIcon().isNull())
+            return 9;
+#elif defined(Q_OS_WIN)
+        if (qApp->windowIcon().isNull())
+            return 9;
+#endif
         home.show();
         auto *icon = home.findChild<QSystemTrayIcon *>();
         if (!icon || icon->icon().isNull() || !icon->isVisible() || !icon->contextMenu())
@@ -3232,7 +3408,21 @@ int main(int argc, char **argv)
         dialog->close();
         home.show();
 #endif
-        auto actions = icon->contextMenu()->actions();
+        auto *trayMenu = icon->contextMenu();
+        auto *autoStart = trayMenu->findChild<QAction *>("trayAutoStartSetting");
+        const auto enabled = isAutoStartEnabled();
+        if (!autoStart || !autoStart->isCheckable() || autoStart->text() != QStringLiteral("开机自动启动") ||
+            autoStart->isChecked() != enabled)
+            return 10;
+        {
+            const QSignalBlocker block(autoStart);
+            autoStart->setChecked(!enabled);
+        }
+        QSignalSpy toggled(autoStart, &QAction::toggled);
+        emit trayMenu->aboutToShow();
+        if (autoStart->isChecked() != enabled || !toggled.isEmpty())
+            return 11;
+        auto actions = trayMenu->actions();
         bool reopened = false;
         QTimer::singleShot(0, &home, &QWidget::close);
         QTimer::singleShot(100, &home, [&] {

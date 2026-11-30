@@ -10,6 +10,7 @@
 #endif
 #include <QApplication>
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -23,10 +24,24 @@
 #include <QMenu>
 #include <QMenuBar>
 #endif
+#include <cstring>
 #include <memory>
 
 int main(int argc, char **argv)
 {
+    bool startInBackground = false;
+    for (int i = 1; argv && i < argc; ++i) {
+        if (argv[i] && std::strcmp(argv[i], "--background") == 0) {
+            startInBackground = true;
+            break;
+        }
+    }
+#ifdef Q_OS_MACOS
+    if (startInBackground) {
+        // Cocoa 平台插件在 QApplication 构造期间读取此环境变量，必须提前设置。
+        qputenv("QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM", "1");
+    }
+#endif
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("WWMM"));
     app.setOrganizationDomain(QStringLiteral("wwmm.dev"));
@@ -46,6 +61,8 @@ int main(int argc, char **argv)
     instanceLock.setStaleLockTime(0);
     if (!instanceLock.tryLock()) {
         if (instanceLock.error() == QLockFile::LockFailedError) {
+            if (startInBackground)
+                return 0;
             // The first launch may still be between acquiring the lock and starting its listener.
             for (int attempt = 0; attempt < 12; ++attempt) {
                 QLocalSocket existing;
@@ -55,8 +72,11 @@ int main(int argc, char **argv)
                 QThread::msleep(50);
             }
         }
-        QMessageBox::warning(nullptr, app.applicationName(),
-                             QObject::tr("无法打开设备窗口。可从菜单栏或系统托盘打开已运行的应用。"));
+        if (startInBackground)
+            qWarning() << QObject::tr("无法获取 WWMM Remote 实例锁。") << instanceLock.error();
+        else
+            QMessageBox::warning(nullptr, app.applicationName(),
+                                 QObject::tr("无法打开设备窗口。可从菜单栏或系统托盘打开已运行的应用。"));
         return 1;
     }
     QLocalServer launcher;
@@ -70,7 +90,10 @@ int main(int argc, char **argv)
     launcher.setSocketOptions(QLocalServer::UserAccessOption);
     QLocalServer::removeServer(socketName);
     if (!launcher.listen(socketName)) {
-        QMessageBox::warning(nullptr, app.applicationName(), launcher.errorString());
+        if (startInBackground)
+            qWarning().noquote() << launcher.errorString();
+        else
+            QMessageBox::warning(nullptr, app.applicationName(), launcher.errorString());
         return 1;
     }
     QSettings settings;
@@ -102,9 +125,10 @@ int main(int argc, char **argv)
     QObject::connect(&probe, &wwmm::LanProbe::receivingChanged, &app, [&](bool enabled) {
         settings.setValue(QStringLiteral("diagnostics/receive"), enabled);
     });
-    window->show();
+    if (!startInBackground)
+        window->show();
 #ifdef Q_OS_MACOS
-    // 首次显示设备窗口后，再响应应用激活和程序坞重开。
+    // 响应应用激活和程序坞重开，后台启动时也可打开设备窗口。
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, window.get(),
                      [devices = window.get()](Qt::ApplicationState state) {
         if (state != Qt::ApplicationActive || QApplication::activeModalWidget())

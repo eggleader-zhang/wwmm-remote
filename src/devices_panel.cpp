@@ -1,4 +1,5 @@
 #include "devices_panel.h"
+#include "auto_start.h"
 #include "desktop_controls.h"
 #include "desktop_tray.h"
 #include "desktop_update.h"
@@ -22,6 +23,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -464,6 +466,25 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(&probe, &LanProbe::receivingChanged, receive, &QAction::setChecked);
     auto *settings = local->menu()->addMenu(tr("设置"));
     settings->setToolTipsVisible(true);
+    auto *autoStart = settings->addAction(tr("开机自动启动"));
+    autoStart->setObjectName("autoStartSetting");
+    autoStart->setToolTip(tr("登录系统后自动在后台启动 WWMM Remote"));
+    autoStart->setCheckable(true);
+    autoStart->setChecked(isAutoStartEnabled());
+    connect(settings, &QMenu::aboutToShow, autoStart, [autoStart] {
+        const QSignalBlocker block(autoStart);
+        autoStart->setChecked(isAutoStartEnabled());
+    });
+    connect(autoStart, &QAction::triggered, this, [this, autoStart](bool enabled) {
+        QString error;
+        if (setAutoStartEnabled(enabled, &error))
+            return;
+        {
+            const QSignalBlocker block(autoStart);
+            autoStart->setChecked(!enabled);
+        }
+        QMessageBox::warning(this, autoStart->text(), error);
+    });
     autoConnect_ = settings->addAction(tr("自动连接上次的设备"));
     autoConnect_->setCheckable(true);
     autoConnect_->setChecked(QSettings().value("desktop/autoConnect", true).toBool());
