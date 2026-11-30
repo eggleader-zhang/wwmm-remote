@@ -2,9 +2,19 @@
 #include "desktop_session.h"
 #include "desktop_update.h"
 #include "devices_panel.h"
+#include "release_version.h"
+#include <QAction>
 #include <QApplication>
+#include <QSysInfo>
 
 namespace wwmm {
+namespace {
+QString idleToolTip()
+{
+    return QStringLiteral("%1 v%2").arg(qApp->applicationName(), QStringLiteral(WWMM_VERSION_STRING));
+}
+}
+
 void showDevicesWindow(QWidget &window)
 {
     if (window.isMinimized())
@@ -32,12 +42,24 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
 #else
     icon_.setIcon(qApp->windowIcon());
 #endif
-    icon_.setToolTip(qApp->applicationName());
+    icon_.setToolTip(idleToolTip());
     auto *open = menu_.addAction(tr("打开设备窗口"));
     connect(open, &QAction::triggered, this, [this] { openDevicesWindow(window_); });
     stop_ = menu_.addAction(tr("停止共享"));
     stop_->setVisible(false);
     menu_.addSeparator();
+    auto *version = menu_.addAction(tr("当前版本：v%1 (%2)")
+                                    .arg(QStringLiteral(WWMM_VERSION_STRING), QSysInfo::buildCpuArchitecture()));
+    version->setObjectName("trayVersionInfo");
+    version->setEnabled(false);
+    version->setMenuRole(QAction::NoRole);
+#ifdef Q_OS_MACOS
+    // 菜单栏常驻模式可从状态图标打开同一个关于窗口。
+    auto *about = menu_.addAction(tr("关于 WWMM Remote…"));
+    about->setObjectName("trayOpenAboutDialog");
+    about->setMenuRole(QAction::NoRole);
+    connect(about, &QAction::triggered, this, [this] { showAboutDialog(&window_); });
+#endif
     update_ = new DesktopUpdate(menu_, window, this);
     auto *quit = menu_.addAction(tr("退出 WWMM Remote"));
     quit->setMenuRole(QAction::NoRole);
@@ -62,7 +84,7 @@ void DesktopTray::watch(DesktopSession &session)
         const bool sharing = session.state() == DesktopSession::Sharing;
         stop_->setVisible(sharing);
         if (!sharing) {
-            icon_.setToolTip(qApp->applicationName());
+            icon_.setToolTip(idleToolTip());
             return;
         }
         const auto name = session.peerName();

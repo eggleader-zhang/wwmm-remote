@@ -3,6 +3,7 @@
 #include "desktop_tray.h"
 #include "main_window.h"
 #include "native_input.h"
+#include "release_version.h"
 #include "transfer_bar.h"
 #include <QAction>
 #include <QApplication>
@@ -15,20 +16,24 @@
 #include <QGridLayout>
 #include <QHideEvent>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QStringList>
 #include <QStyleHints>
 #include <QStyledItemDelegate>
+#include <QSysInfo>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -273,6 +278,79 @@ QPushButton *menuButton(const QString &title, QWidget *parent)
 }
 } // namespace
 
+void showAboutDialog(QWidget *parent)
+{
+    static QPointer<QDialog> about;
+    if (!about) {
+        auto *dialog = new QDialog(parent);
+        about = dialog;
+        dialog->setObjectName("aboutDialog");
+        dialog->setWindowTitle(QObject::tr("关于 WWMM Remote"));
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        // 关闭后即可重开，旧窗口由 Qt 延迟删除。
+        QObject::connect(dialog, &QDialog::finished, dialog, [](int) { about.clear(); });
+
+        const auto name = QStringLiteral("WWMM Remote");
+        auto version = QStringLiteral("v%1").arg(QStringLiteral(WWMM_VERSION_STRING));
+        if constexpr (WWMM_BUILD_NUMBER > 0)
+            version = QObject::tr("%1（构建 %2）").arg(version).arg(WWMM_BUILD_NUMBER);
+        const auto details = QStringList{
+            QObject::tr("版本：%1").arg(version),
+            QObject::tr("CPU 架构：%1").arg(QSysInfo::buildCpuArchitecture()),
+            QObject::tr("操作系统：%1").arg(QSysInfo::prettyProductName()),
+            QObject::tr("开源协议：%1").arg(QStringLiteral("MIT License")),
+        }.join(u'\n');
+
+        auto *layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(20, 18, 20, 16);
+        layout->setSpacing(12);
+        auto *heading = new QHBoxLayout;
+        auto *icon = new QLabel(dialog);
+        icon->setPixmap(QIcon(QStringLiteral(":/icons/wwmm.png")).pixmap(QSize(48, 48), dialog->devicePixelRatioF()));
+        heading->addWidget(icon);
+        auto *title = new QLabel(name, dialog);
+        auto font = title->font();
+        font.setPointSizeF(font.pointSizeF() + 4);
+        font.setWeight(QFont::DemiBold);
+        title->setFont(font);
+        heading->addWidget(title, 1);
+        layout->addLayout(heading);
+
+        auto *info = label(dialog);
+        info->setObjectName("aboutVersionInfo");
+        info->setText(details);
+        info->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(info);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+        auto *copy = buttons->addButton(QObject::tr("复制版本信息"), QDialogButtonBox::ActionRole);
+        copy->setObjectName("copyVersionInfo");
+        copy->setAutoDefault(false);
+        copy->setMinimumWidth(copy->sizeHint().width());
+        auto *close = buttons->button(QDialogButtonBox::Close);
+        close->setText(QObject::tr("关闭"));
+        close->setDefault(true);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+
+        auto *feedback = new QTimer(copy);
+        feedback->setSingleShot(true);
+        QObject::connect(feedback, &QTimer::timeout, dialog,
+                         [button = QPointer<QPushButton>(copy), text = copy->text()] {
+                             if (button)
+                                 button->setText(text);
+                         });
+        QObject::connect(copy, &QPushButton::clicked, dialog, [copy, feedback, summary = name + u'\n' + details] {
+            QApplication::clipboard()->setText(summary);
+            copy->setText(QObject::tr("已复制"));
+            feedback->start(1500);
+        });
+    }
+    about->showNormal();
+    about->raise();
+    about->activateWindow();
+}
+
 QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store)
 {
     auto *page = new QWidget;
@@ -348,6 +426,24 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     font.setWeight(QFont::DemiBold);
     title->setFont(font);
     header->addWidget(title);
+    const auto version = QStringLiteral(WWMM_VERSION_STRING);
+    const auto architecture = QSysInfo::buildCpuArchitecture();
+    const auto versionInfo = tr("当前版本：v%1 (%2)").arg(version, architecture);
+    auto *versionBadge = new QLabel(QStringLiteral("v%1").arg(version), this);
+    versionBadge->setObjectName("appVersionBadge");
+    versionBadge->setToolTip(tr("WWMM Remote v%1 (%2)").arg(version, architecture));
+    versionBadge->setAccessibleName(versionInfo);
+    auto badgeFont = versionBadge->font();
+    if (badgeFont.pointSizeF() > 8)
+        badgeFont.setPointSizeF(badgeFont.pointSizeF() - 1);
+    versionBadge->setFont(badgeFont);
+    versionBadge->setStyleSheet(QStringLiteral(R"(
+        QLabel#appVersionBadge {
+            color: palette(placeholder-text); background-color: palette(alternate-base);
+            border-radius: 5px; padding: 2px 6px;
+        }
+    )"));
+    header->addWidget(versionBadge, 0, Qt::AlignVCenter);
     header->addStretch();
     offer_ = new QPushButton(this);
     offer_->setObjectName("offerCode");
@@ -394,6 +490,14 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(permissions, &QAction::triggered, this, [this] { showPermissions(this); });
     auto *diagnostics = local->menu()->addAction(tr("连接检测…"));
     connect(diagnostics, &QAction::triggered, this, [this] { showDiagnostics(probe_, this); });
+    local->menu()->addSeparator();
+    auto *localVersion = local->menu()->addAction(versionInfo);
+    localVersion->setObjectName("localMenuVersion");
+    localVersion->setEnabled(false);
+    auto *about = local->menu()->addAction(tr("关于 WWMM Remote…"));
+    about->setObjectName("openAboutDialog");
+    about->setMenuRole(QAction::NoRole);
+    connect(about, &QAction::triggered, this, [this] { showAboutDialog(this); });
 
     pairCodeCard_ = new QFrame(this);
     pairCodeCard_->setObjectName("pairCodeCard");

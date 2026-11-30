@@ -5,6 +5,7 @@
 #include "desktop_tray.h"
 #include "input_window.h"
 #include "main_window.h"
+#include "release_version.h"
 #include "transfer_bar.h"
 #include "video_link.h"
 #include <QApplication>
@@ -13,6 +14,7 @@
 #include <QClipboard>
 #include <QCursor>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QScrollBar>
@@ -45,6 +47,7 @@
 #include <QSettings>
 #include <QSignalSpy>
 #include <QStyleHints>
+#include <QSysInfo>
 #include <QTabBar>
 #include <QTemporaryDir>
 #include <QTest>
@@ -946,6 +949,60 @@ class PairTest : public QObject
         QCOMPARE(refreshed.size(), 1);
         QVERIFY(dialog->isVisible());
         dialog->close();
+        QTRY_VERIFY(dialog.isNull());
+    }
+
+    void deviceVersionAndAbout()
+    {
+        Node node("版本测试");
+        QString error;
+        QVERIFY2(node.store.open(error), qPrintable(error));
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.show();
+
+        const auto version = QStringLiteral(WWMM_VERSION_STRING);
+        const auto architecture = QSysInfo::buildCpuArchitecture();
+        auto *badge = panel.findChild<QLabel *>("appVersionBadge");
+        QVERIFY(badge && badge->isVisible());
+        QCOMPARE(badge->text(), QStringLiteral("v1.7.3"));
+        QCOMPARE(badge->toolTip(), QStringLiteral("WWMM Remote v%1 (%2)").arg(version, architecture));
+        auto *localVersion = panel.findChild<QAction *>("localMenuVersion");
+        QVERIFY(localVersion && !localVersion->isEnabled());
+        QCOMPARE(localVersion->text(), QStringLiteral("当前版本：v%1 (%2)").arg(version, architecture));
+
+        auto *about = panel.findChild<QAction *>("openAboutDialog");
+        QVERIFY(about && about->isEnabled());
+        about->trigger();
+        QPointer<QDialog> dialog(panel.findChild<QDialog *>("aboutDialog"));
+        QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
+        about->trigger();
+        QCOMPARE(panel.findChildren<QDialog *>("aboutDialog").size(), 1);
+        QCOMPARE(panel.findChild<QDialog *>("aboutDialog"), dialog.data());
+
+        auto *info = dialog->findChild<QLabel *>("aboutVersionInfo");
+        QVERIFY(info && info->isVisible());
+        QVERIFY(info->text().contains(badge->text()));
+        QVERIFY(info->text().contains(architecture));
+        QVERIFY(info->text().contains(QSysInfo::prettyProductName()));
+        QVERIFY(info->text().contains(QStringLiteral("MIT License")));
+        if constexpr (WWMM_BUILD_NUMBER > 0)
+            QVERIFY(info->text().contains(QStringLiteral("构建 %1").arg(WWMM_BUILD_NUMBER)));
+
+        auto *copy = dialog->findChild<QPushButton *>("copyVersionInfo");
+        QVERIFY(copy && copy->isVisible());
+        const auto copyText = copy->text();
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("WWMM Remote\n") + info->text());
+        QCOMPARE(copy->text(), QStringLiteral("已复制"));
+        QTRY_COMPARE(copy->text(), copyText);
+
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        QVERIFY(buttons);
+        auto *close = buttons->button(QDialogButtonBox::Close);
+        QVERIFY(close && close->isVisible());
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QTest::mouseClick(close, Qt::LeftButton);
         QTRY_VERIFY(dialog.isNull());
     }
 
@@ -2516,6 +2573,24 @@ int main(int argc, char **argv)
         auto *icon = home.findChild<QSystemTrayIcon *>();
         if (!icon || icon->icon().isNull() || !icon->isVisible() || !icon->contextMenu())
             return 2;
+        const auto version = QStringLiteral(WWMM_VERSION_STRING);
+        auto *versionInfo = icon->contextMenu()->findChild<QAction *>("trayVersionInfo");
+        if (!versionInfo || versionInfo->isEnabled() || versionInfo->menuRole() != QAction::NoRole ||
+            versionInfo->text() != QStringLiteral("当前版本：v%1 (%2)").arg(version, QSysInfo::buildCpuArchitecture()) ||
+            icon->toolTip() != QStringLiteral("%1 v%2").arg(app.applicationName(), version))
+            return 5;
+#ifdef Q_OS_MACOS
+        auto *about = icon->contextMenu()->findChild<QAction *>("trayOpenAboutDialog");
+        if (!about || !about->isEnabled())
+            return 6;
+        home.hide();
+        about->trigger();
+        auto *dialog = home.findChild<QDialog *>("aboutDialog");
+        if (!dialog || !dialog->isVisible() || home.isVisible())
+            return 7;
+        dialog->close();
+        home.show();
+#endif
         auto actions = icon->contextMenu()->actions();
         bool reopened = false;
         QTimer::singleShot(0, &home, &QWidget::close);

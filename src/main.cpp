@@ -19,6 +19,8 @@
 #include <QStandardPaths>
 #include <QThread>
 #ifdef Q_OS_MACOS
+#include <QAction>
+#include <QMenu>
 #include <QMenuBar>
 #endif
 #include <memory>
@@ -29,6 +31,7 @@ int main(int argc, char **argv)
     app.setOrganizationName(QStringLiteral("WWMM"));
     app.setOrganizationDomain(QStringLiteral("wwmm.dev"));
     app.setApplicationName(QStringLiteral("WWMM Remote"));
+    app.setApplicationVersion(QStringLiteral(WWMM_VERSION_STRING));
     if (app.arguments().contains("--installation-info")) {
         QFile out;
         if (!out.open(stdout, QIODevice::WriteOnly) || QIcon(":/icons/wwmm.png").pixmap(32).isNull()) return 1;
@@ -70,13 +73,6 @@ int main(int argc, char **argv)
         QMessageBox::warning(nullptr, app.applicationName(), launcher.errorString());
         return 1;
     }
-#ifdef Q_OS_MACOS
-    // Qt supplies a native Command-Q item even in a menu-bar utility.
-    QMenuBar appMenu;
-    auto *quitRole = appMenu.addMenu(app.applicationName())->addAction(QObject::tr("退出"));
-    quitRole->setMenuRole(QAction::QuitRole);
-    quitRole->setEnabled(false);
-#endif
     QSettings settings;
     wwmm::LanProbe probe;
     probe.setReceiving(settings.value(QStringLiteral("diagnostics/receive"), true).toBool());
@@ -84,6 +80,20 @@ int main(int argc, char **argv)
     std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store));
     window->setWindowTitle(QStringLiteral("WWMM Remote"));
     window->resize(500, 340);
+#ifdef Q_OS_MACOS
+    QMenuBar appMenu;
+    auto *applicationMenu = new QMenu(app.applicationName(), &appMenu);
+    auto *aboutRole = applicationMenu->addAction(QObject::tr("关于 WWMM Remote"));
+    aboutRole->setMenuRole(QAction::AboutRole);
+    QObject::connect(aboutRole, &QAction::triggered, window.get(), [owner = window.get()] {
+        wwmm::showAboutDialog(owner);
+    });
+    // Qt 会为菜单栏常驻应用提供原生退出项，继续禁用其 Command-Q 快捷键。
+    auto *quitRole = applicationMenu->addAction(QObject::tr("退出"));
+    quitRole->setMenuRole(QAction::QuitRole);
+    quitRole->setEnabled(false);
+    appMenu.addMenu(applicationMenu);
+#endif
     QObject::connect(&launcher, &QLocalServer::newConnection, window.get(), [&] {
         while (auto *socket = launcher.nextPendingConnection())
             socket->deleteLater();

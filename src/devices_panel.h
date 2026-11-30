@@ -16,6 +16,7 @@ class QPushButton;
 namespace wwmm
 {
 QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store);
+void showAboutDialog(QWidget *parent);
 class DesktopSession;
 
 class DevicesPanel final : public QWidget
