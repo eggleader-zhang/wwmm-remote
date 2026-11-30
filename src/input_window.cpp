@@ -226,6 +226,12 @@ void InputWindow::updateKeyboardGrab()
             emit keyboardReleaseRequested();
         }
     }, Qt::QueuedConnection);
+    connect(grab_.get(), &WindowsKeyboardGrab::toggleFullScreenRequested, this, [this, generation] {
+        if (generation == grabGeneration_) {
+            resetInput();
+            emit toggleFullScreenRequested();
+        }
+    }, Qt::QueuedConnection);
     connect(grab_.get(), &WindowsKeyboardGrab::unavailable, this, [this, generation] {
         if (generation == grabGeneration_)
             emit keyboardGrabFailed();

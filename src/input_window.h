@@ -32,6 +32,7 @@ class InputWindow final : public QWindow {
     void allowFileDrops(bool allow) { fileDrops_ = allow; }
     void setInputFocus(InputFocus kind);
     void setMacKeyboard(bool enabled);
+    void releaseInput() { resetInput(); }
     bool keyboardGrabbed() const;
 
     QObject *focusObject() const override { return const_cast<InputWindow *>(this); }
@@ -41,6 +42,7 @@ class InputWindow final : public QWindow {
     void preeditChanged(const QString &text);
     void firstPictureShown();
     void keyboardReleaseRequested();
+    void toggleFullScreenRequested();
     void keyboardGrabFailed();
     void fileDropped(const QString &path);
     void filesDropped(const QStringList &paths);

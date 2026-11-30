@@ -93,6 +93,18 @@ bool WindowsKeyboardGrab::handle(const KBDLLHOOKSTRUCT &event, bool down)
         const bool plainText = acceptsText_.load() && !(modifiers_ & 0xdd) && !functionKey;
         route = plainText || (bit & 0x22) ? Route::Local : Route::Remote;
     }
+    // 本地切换全屏快捷键 Ctrl+Shift+G（HID 10），吞掉按下与抬起，避免透传给远端。
+    if (route == Route::Swallow) {
+        if (!down)
+            route = Route::Up;
+        return true;
+    }
+    if (down && usage == 10 && (modifiers_ & 0x11) && (modifiers_ & 0x22) && !(modifiers_ & 0x44) &&
+        !(modifiers_ & 0x88)) {
+        route = Route::Swallow;
+        emit toggleFullScreenRequested();
+        return true;
+    }
     const bool remote = route == Route::Remote;
     if (down && usage == 69 && (modifiers_ & 0x11) && (modifiers_ & 0x22) && (modifiers_ & 0x44) &&
         !(modifiers_ & 0x88)) {

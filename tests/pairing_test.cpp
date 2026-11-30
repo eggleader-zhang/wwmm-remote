@@ -1408,18 +1408,29 @@ class PairTest : public QObject
         for (auto *action : {&localCursor, &remoteCursor, &macKeys})
             action->setCheckable(true);
         DesktopViewer dialog(nullptr, true, true, {&localCursor, &remoteCursor}, &macKeys);
+        auto *quickButton = dialog.findChild<QPushButton *>("quickActionsButton");
+        auto *headerFull = dialog.findChild<QPushButton *>("headerFullScreenButton");
         auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
         auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
+        auto *quickPopup = dialog.findChild<QWidget *>("quickActionsPopup");
         auto *quality = dialog.findChild<QMenu *>("qualityMenu");
         auto *original = dialog.findChild<QAction *>("originalPixels");
         auto *sound = dialog.findChild<QAction *>("remoteSound");
         auto *stats = dialog.findChild<QAction *>("toggleStatsOverlay");
-        QVERIFY(center && popup && quality && original && sound && stats);
+        auto *ballAction = dialog.findChild<QAction *>("toggleFullscreenBall");
+        QVERIFY(quickButton && headerFull && center && popup && quickPopup && quality && original && sound && stats &&
+                ballAction);
         QVERIFY(!center->menu() && dialog.sessionMenu()->actions().contains(original));
         QVERIFY(dialog.sessionMenu()->actions().contains(&macKeys));
         QVERIFY(popup->windowType() == Qt::Popup && popup->testAttribute(Qt::WA_TranslucentBackground));
         QVERIFY(popup->windowFlags().testFlag(Qt::FramelessWindowHint));
         QVERIFY(popup->windowFlags().testFlag(Qt::NoDropShadowWindowHint));
+        QVERIFY(quickPopup->windowType() == Qt::Popup && quickPopup->testAttribute(Qt::WA_TranslucentBackground));
+        QVERIFY(quickPopup->windowFlags().testFlag(Qt::FramelessWindowHint));
+        QVERIFY(quickPopup->windowFlags().testFlag(Qt::NoDropShadowWindowHint));
+        // 快捷操作已移出控制中心，改为顶部独立下拉弹窗。
+        QVERIFY(!popup->findChild<QPushButton *>("sendFileButton"));
+        QVERIFY(!popup->findChild<QPushButton *>("quickShortcutSwitchApp"));
         auto *fullHd = popup->findChild<QPushButton *>("quality1080p");
         auto *quadHd = popup->findChild<QPushButton *>("quality1440p");
         auto *fourK = popup->findChild<QPushButton *>("quality4K");
@@ -1427,22 +1438,28 @@ class PairTest : public QObject
         auto *fitButton = popup->findChild<QPushButton *>("fitWindowButton");
         auto *originalButton = popup->findChild<QPushButton *>("originalPixelsButton");
         auto *soundSwitch = popup->findChild<QCheckBox *>("remoteSoundSwitch");
+        auto *ballSwitch = popup->findChild<QCheckBox *>("fullscreenBallSwitch");
         auto *statsSwitch = popup->findChild<QCheckBox *>("statsOverlaySwitch");
         auto *localSwitch = popup->findChild<QCheckBox *>("localCursorSwitch");
         auto *remoteSwitch = popup->findChild<QCheckBox *>("remoteCursorSwitch");
         auto *macSwitch = popup->findChild<QCheckBox *>("macKeysSwitch");
         auto *clipboard = popup->findChild<QCheckBox *>("sessionClipboardSyncSwitch");
         auto *automatic = popup->findChild<QCheckBox *>("autoClipboardSyncSwitch");
-        auto *send = popup->findChild<QPushButton *>("sendFileButton");
-        QVERIFY(fullHd && quadHd && fourK && adaptive && fitButton && originalButton && soundSwitch && statsSwitch);
-        QVERIFY(localSwitch && remoteSwitch && macSwitch && clipboard && automatic && send);
+        auto *send = quickPopup->findChild<QPushButton *>("sendFileButton");
+        auto *switchApp = quickPopup->findChild<QPushButton *>("quickShortcutSwitchApp");
+        auto *overview = quickPopup->findChild<QPushButton *>("quickShortcutOverview");
+        QVERIFY(fullHd && quadHd && fourK && adaptive && fitButton && originalButton && soundSwitch && ballSwitch &&
+                statsSwitch);
+        QVERIFY(localSwitch && remoteSwitch && macSwitch && clipboard && automatic && send && switchApp && overview);
+        QVERIFY(ballAction->isChecked() && ballSwitch->isChecked());
 
         const QRect screen = dialog.screen()->availableGeometry();
-        dialog.resize(qMin(640, screen.width() - 40), 440);
+        dialog.resize(qMin(720, screen.width() - 40), 440);
         dialog.move(screen.topLeft() + QPoint(12, 12));
         dialog.setDisplays({{10, "显示屏 1", {1920, 1080}, true, {}}}, 10);
         dialog.pictureShown();
         dialog.show();
+        QTRY_VERIFY(quickButton->x() < headerFull->x() && headerFull->x() < center->x());
         QTest::mouseClick(center, Qt::LeftButton);
         QTRY_VERIFY(popup->isVisible());
         const auto anchor = center->mapToGlobal(QPoint(center->width(), center->height()));
@@ -1476,6 +1493,12 @@ class PairTest : public QObject
         QTest::mouseClick(soundSwitch, Qt::LeftButton);
         QVERIFY(!sound->isChecked() && popup->isVisible());
         QCOMPARE(soundRequests.last().first().toBool(), false);
+        QTest::mouseClick(ballSwitch, Qt::LeftButton);
+        QVERIFY(!ballAction->isChecked() && !QSettings().value("viewer/fullscreenFloatingBall", true).toBool() &&
+                popup->isVisible());
+        QTest::mouseClick(ballSwitch, Qt::LeftButton);
+        QVERIFY(ballAction->isChecked() && QSettings().value("viewer/fullscreenFloatingBall", false).toBool() &&
+                popup->isVisible());
         stats->trigger();
         QVERIFY(statsSwitch->isChecked() && popup->isVisible());
         QTest::mouseClick(statsSwitch, Qt::LeftButton);
@@ -1487,6 +1510,17 @@ class PairTest : public QObject
         QTest::mouseClick(macSwitch, Qt::LeftButton);
         QVERIFY(!localCursor.isChecked() && macKeys.isChecked() && popup->isVisible());
 
+        // 验证独立快捷操作弹窗的双行展示（名称 + 快捷键）以及跨平台快捷键适配。
+        dialog.setPeerOS(DesktopOS::macOS);
+        QCOMPARE(switchApp->text(), QStringLiteral("切换应用"));
+        QCOMPARE(switchApp->property("shortcutText").toString(), QStringLiteral("⌘ Tab"));
+        QCOMPARE(overview->text(), QStringLiteral("调度中心"));
+        QCOMPARE(overview->property("shortcutText").toString(), QStringLiteral("⌃ ↑"));
+        dialog.setPeerOS(DesktopOS::windows);
+        QCOMPARE(switchApp->property("shortcutText").toString(), QStringLiteral("Alt + Tab"));
+        QCOMPARE(overview->text(), QStringLiteral("任务视图"));
+        QCOMPARE(overview->property("shortcutText").toString(), QStringLiteral("Win + Tab"));
+
         Node node("传输动作");
         SessionData data(node.store, nullptr);
         {
@@ -1495,8 +1529,8 @@ class PairTest : public QObject
             auto *autoAction = transfer.findChild<QAction *>("autoClipboardSync");
             auto *sendAction = transfer.findChild<QAction *>("sessionSendFile");
             QVERIFY(clipboardAction && autoAction && sendAction && dialog.sessionMenu()->actions().contains(sendAction));
-            QTRY_VERIFY(clipboard->isVisible() && automatic->isVisible() && send->isVisible());
-            QVERIFY(!clipboard->isEnabled() && !send->isEnabled());
+            QTRY_VERIFY(clipboard->isVisible() && automatic->isVisible());
+            QVERIFY(!clipboard->isEnabled());
             clipboardAction->setEnabled(true);
             clipboardAction->setChecked(true);
             QVERIFY(clipboard->isEnabled() && clipboard->isChecked());
@@ -1506,27 +1540,34 @@ class PairTest : public QObject
             QVERIFY(automatic->isChecked() && TransferBar::autoClipboardSync());
             QTest::mouseClick(automatic, Qt::LeftButton);
             QVERIFY(!autoAction->isChecked() && !TransferBar::autoClipboardSync() && popup->isVisible());
+            popup->hide();
 
+            // 点击顶栏快捷操作按钮弹出快捷命令面板，验证发送文件按钮。
+            QTest::mouseClick(quickButton, Qt::LeftButton);
+            QTRY_VERIFY(quickPopup->isVisible() && send->isVisible());
+            QVERIFY(!send->isEnabled());
             sendAction->setEnabled(true);
+            QCOMPARE(send->text(), QStringLiteral("发送文件"));
+            QCOMPARE(send->property("shortcutText").toString(), QStringLiteral("选择文件"));
             QSignalSpy sendRequests(sendAction, &QAction::triggered);
             QTest::mouseClick(send, Qt::LeftButton);
-            QVERIFY(!popup->isVisible());
+            QVERIFY(!quickPopup->isVisible());
             QCOMPARE(sendRequests.size(), 1);
             TransferBar::setAutoClipboardSync(true);
             QTest::mouseClick(center, Qt::LeftButton);
             QTRY_VERIFY(popup->isVisible());
             QVERIFY(automatic->isChecked() && autoAction->isChecked());
+            popup->hide();
         }
         QTRY_VERIFY(clipboard->isHidden() && automatic->isHidden() && send->isHidden());
 
-        QPushButton *switchApp = nullptr;
-        for (auto *button : popup->findChildren<QPushButton *>())
-            if (button->text() == QStringLiteral("切换应用"))
-                switchApp = button;
-        QVERIFY(switchApp);
+        QTest::mouseClick(quickButton, Qt::LeftButton);
+        QTRY_VERIFY(quickPopup->isVisible());
+        const auto quickAnchor = quickButton->mapToGlobal(QPoint(quickButton->width(), quickButton->height()));
+        QCOMPARE(quickPopup->y(), quickAnchor.y() + 4);
         QSignalSpy shortcuts(&dialog, &DesktopViewer::remoteShortcutRequested);
         QTest::mouseClick(switchApp, Qt::LeftButton);
-        QVERIFY(!popup->isVisible());
+        QVERIFY(!quickPopup->isVisible());
         QCOMPARE(shortcuts.last().first().value<RemoteShortcut>(), RemoteShortcut::SwitchApp);
         QTest::mouseClick(center, Qt::LeftButton);
         auto *end = popup->findChild<QPushButton *>("endSessionButton");
@@ -1690,57 +1731,63 @@ class PairTest : public QObject
         dialog.setPeerIdentity(firstKey);
         auto *header = dialog.findChild<QWidget *>("viewerHeader");
         auto *video = dialog.findChild<QWidget *>("videoContainer");
-        auto *handle = dialog.findChild<QWidget *>("fullscreenHandle");
-        auto *pin = dialog.findChild<QPushButton *>("pinHeaderButton");
+        auto *headerFull = dialog.findChild<QPushButton *>("headerFullScreenButton");
+        auto *ball = dialog.findChild<QWidget *>("fullscreenBall");
         auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
         auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
+        auto *ballSwitch = popup->findChild<QCheckBox *>("fullscreenBallSwitch");
         auto *full = dialog.findChild<QAction *>("toggleFullScreen");
         auto *original = dialog.findChild<QAction *>("originalPixels");
-        QVERIFY(header && video && handle && pin && center && popup && full && original);
-        QCOMPARE(handle->size(), QSize(76, 18));
-        QVERIFY(handle->isWindow() && handle->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
-        QVERIFY(pin->isCheckable() && pin->isHidden() && !original->isChecked());
+        QVERIFY(header && video && headerFull && ball && center && popup && ballSwitch && full && original);
+        QVERIFY(!dialog.findChild<QWidget *>("fullscreenHandle"));
+        QVERIFY(!dialog.findChild<QPushButton *>("pinHeaderButton"));
+        QCOMPARE(ball->size(), QSize(44, 44));
+        QVERIFY(ball->isWindow() && ball->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
+        QVERIFY(ball->testAttribute(Qt::WA_TranslucentBackground));
+        QVERIFY(ballSwitch->isChecked() && !original->isChecked());
+        QCOMPARE(headerFull->text(), QStringLiteral("全屏"));
 
         dialog.resize(600, 420);
         dialog.move(dialog.screen()->availableGeometry().topLeft() + QPoint(52, 48));
         dialog.show();
-        QTRY_VERIFY(header->isVisible());
+        QTRY_VERIFY(header->isVisible() && ball->isHidden());
         const QRect windowed = dialog.geometry();
         QEvent deactivate(QEvent::WindowDeactivate);
         QCoreApplication::sendEvent(&dialog, &deactivate);
         QSettings saved;
         saved.beginGroup(QStringLiteral("viewer/peers/") + QString::fromLatin1(firstKey.toHex()));
         QVERIFY(!saved.value("geometry").toByteArray().isEmpty());
-        full->trigger();
-        QTRY_VERIFY(dialog.isFullScreen() && header->isHidden());
+
+        // 点击顶部全屏按钮进入全屏：顶部栏隐藏，全屏悬浮球显示，且移至顶部边缘不再弹出顶部栏。
+        QTest::mouseClick(headerFull, Qt::LeftButton);
+        QTRY_VERIFY(dialog.isFullScreen() && header->isHidden() && ball->isVisible());
+        QCOMPARE(headerFull->text(), QStringLiteral("退出全屏"));
         QTRY_COMPARE(video->geometry().size(), dialog.size());
-        if (QGuiApplication::platformName() == "offscreen")
-            QVERIFY(handle->isHidden() && handle->isEnabled());
 
         const QPoint edge(12, 1);
         QMouseEvent move(QEvent::MouseMove, QPointF(edge), QPointF(video->mapToGlobal(edge)),
                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
         QCoreApplication::sendEvent(dialog.inputSurface(), &move);
-        QTRY_VERIFY(header->isVisible() && pin->isVisible());
-        pin->click();
-        QEvent leave(QEvent::Leave);
-        QCoreApplication::sendEvent(header, &leave);
-        QTest::qWait(1300);
-        QVERIFY(header->isVisible() && pin->isChecked());
-        pin->click();
-        QTRY_VERIFY_WITH_TIMEOUT(header->isHidden(), 2500);
+        QTest::qWait(50);
+        QVERIFY(header->isHidden());
 
-        QEvent enter(QEvent::Enter);
-        QCoreApplication::sendEvent(handle, &enter);
-        QTRY_VERIFY(header->isVisible());
-        QTest::mouseClick(center, Qt::LeftButton);
+        // 点击全屏悬浮球弹出完整控制中心，且可关闭/重新开启悬浮球。
+        QTest::mouseClick(ball, Qt::LeftButton);
         QTRY_VERIFY(popup->isVisible());
-        QTest::mouseMove(popup, popup->rect().center());
-        QCoreApplication::sendEvent(header, &leave);
-        QTest::qWait(1300);
-        QVERIFY(header->isVisible() && popup->isVisible());
+        QTest::mouseClick(ballSwitch, Qt::LeftButton);
+        QTRY_VERIFY(ball->isHidden() && popup->isVisible());
+        QTest::mouseClick(ballSwitch, Qt::LeftButton);
+        QTRY_VERIFY(ball->isVisible() && popup->isVisible());
         popup->hide();
-        QTRY_VERIFY_WITH_TIMEOUT(header->isHidden(), 2500);
+
+        // 快捷键 Cmd+Shift+G（Windows 为 Ctrl+Shift+G）可从视频表面直接切换全屏和非全屏。
+        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!dialog.isFullScreen() && header->isVisible() && ball->isHidden());
+        QCOMPARE(headerFull->text(), QStringLiteral("全屏"));
+        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(dialog.isFullScreen() && header->isHidden() && ball->isVisible());
+        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!dialog.isFullScreen() && header->isVisible() && ball->isHidden());
 
         original->trigger();
         QVERIFY(dialog.inputSurface()->viewport().originalPixels);
@@ -1766,10 +1813,10 @@ class PairTest : public QObject
         dialog.show();
         auto *tabs = dialog.findChild<QTabBar *>("displayTabs");
         auto *status = dialog.findChild<QLabel *>("viewerStatus");
-        auto *handle = dialog.findChild<QWidget *>("fullscreenHandle");
+        auto *ball = dialog.findChild<QWidget *>("fullscreenBall");
         auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
         auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
-        QVERIFY(tabs && status && handle && center && popup);
+        QVERIFY(tabs && status && ball && center && popup);
 
         QSignalSpy requested(&dialog, &DesktopViewer::displayRequested);
         QTest::keyClick(dialog.inputSurface(), Qt::Key_PageDown, Qt::ControlModifier);
@@ -1787,11 +1834,10 @@ class PairTest : public QObject
         QCOMPARE(tabs->tabIcon(1).pixmap(16).toImage(), monitorIcon);
 
         dialog.showFullScreen();
+        QTRY_VERIFY(ball->isVisible());
         QTest::keyClick(dialog.inputSurface(), Qt::Key_PageUp, Qt::ControlModifier);
         QCOMPARE(requested.size(), 1);
-        QEvent enter(QEvent::Enter);
-        QCoreApplication::sendEvent(handle, &enter);
-        QTest::mouseClick(center, Qt::LeftButton);
+        QTest::mouseClick(ball, Qt::LeftButton);
         QTRY_VERIFY(popup->isVisible());
         auto *fit = popup->findChild<QPushButton *>("fitWindowButton");
         QVERIFY(fit && fit->isVisible());

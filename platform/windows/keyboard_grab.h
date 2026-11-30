@@ -22,6 +22,7 @@ class WindowsKeyboardGrab final : public QThread {
   signals:
     void key(quint8 usage, bool down, quint8 modifiers);
     void releaseRequested();
+    void toggleFullScreenRequested();
     void unavailable();
 
   private:
@@ -32,7 +33,7 @@ class WindowsKeyboardGrab final : public QThread {
     static thread_local WindowsKeyboardGrab *current_;
     HWND surface_;
     std::atomic_bool acceptsText_, installed_{false};
-    enum class Route : quint8 { Up, Local, Remote };
+    enum class Route : quint8 { Up, Local, Remote, Swallow };
     std::array<Route, 256> routes_{};
     quint8 modifiers_ = 0, preexisting_ = 0;
     bool releasing_ = false;

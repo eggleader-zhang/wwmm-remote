@@ -903,6 +903,7 @@ void DesktopControls::openViewer()
     const auto title = (control ? tr("%1 · 控制桌面") : tr("%1 · 只读桌面")).arg(name);
     if (viewer_) {
         viewer_->setPeerIdentity(session_.peerKey());
+        viewer_->setPeerOS(session_.peerOS());
         viewer_->inputSurface()->setMacKeyboard(session_.usesMacKeyboard());
         viewer_->showDesktop(session_.richMedia(), session_.frameRateProtocol());
         viewer_->setPeerName(name);
@@ -916,6 +917,7 @@ void DesktopControls::openViewer()
     viewer_ = new DesktopViewer(this, control, session_.richMedia(), {localCursor_, remoteCursor_},
                                 mapsMacKeys ? macKeysAction_ : nullptr);
     viewer_->setPeerIdentity(session_.peerKey());
+    viewer_->setPeerOS(session_.peerOS());
     viewer_->setLocalCursorVisible(localCursor_->isChecked());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {

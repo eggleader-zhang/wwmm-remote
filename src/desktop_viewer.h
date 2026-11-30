@@ -1,5 +1,6 @@
 #pragma once
 #include "desktop_display.h"
+#include "probe_message.h"
 #include "video_packets.h"
 #include <QByteArray>
 #include <QDialog>
@@ -22,8 +23,9 @@ enum class StatsCorner { TopLeft, TopRight, BottomLeft, BottomRight };
 struct ConnectionStats;
 class ControlCenterPopup;
 class ElidedLabel;
-class FullscreenHandle;
+class FullscreenBall;
 class InputWindow;
+class QuickActionsPopup;
 class StatsOverlay;
 
 class DesktopViewer final : public QDialog {
@@ -39,6 +41,7 @@ class DesktopViewer final : public QDialog {
     void focusVideo();
     void setPeerName(const QString &name);
     void setPeerIdentity(const QByteArray &key);
+    void setPeerOS(DesktopOS os);
     void setLocalCursorVisible(bool visible);
     void setStatus(const QString &text, int durationMs = 6000, bool showInFullscreen = false);
     void waitForPicture(const QString &message);
@@ -86,9 +89,9 @@ class DesktopViewer final : public QDialog {
     void captureWindowedGeometry();
     void saveViewState();
     void toggleFullScreen();
-    void revealHeader();
-    void scheduleHeaderHide();
-    void updateFullscreenHandle();
+    void updateFullscreenButton();
+    bool viewerIsActive() const;
+    void updateFullscreenBall();
     void requestDisplay(quint64 id);
     void cycleDisplay(int step);
     void updateTheme();
@@ -107,26 +110,27 @@ class DesktopViewer final : public QDialog {
     QLabel *interrupted_;
     QPushButton *retry_;
     QWidget *header_ = nullptr;
-    QPushButton *controlCenter_, *pinHeader_;
-    FullscreenHandle *fullscreenHandle_;
+    QPushButton *quickActions_ = nullptr, *headerFullScreen_ = nullptr, *controlCenter_ = nullptr;
+    FullscreenBall *fullscreenBall_ = nullptr;
+    QuickActionsPopup *quickActionsPopup_ = nullptr;
     ControlCenterPopup *popup_ = nullptr;
     ElidedLabel *peerLabel_, *status_;
     QTabBar *displayTabs_;
     QLabel *shield_, *networkSignal_, *sessionTime_;
     StatsOverlay *statsOverlay_;
     QMenu *menu_, *displays_, *quality_, *frameRate_;
-    QAction *fit_, *original_, *fullScreen_, *sound_, *collaboration_, *monitoring_, *stats_;
+    QAction *fit_, *original_, *fullScreen_, *fullscreenBallAction_, *sound_, *collaboration_, *monitoring_, *stats_;
     QMenu *shortcuts_ = nullptr;
     QList<DesktopDisplay> displayList_;
     int selectedTab_ = 0, signalBars_ = -1;
+    DesktopOS peerOS_ = localOS();
     StatsCorner statsCorner_ = StatsCorner::TopLeft;
     std::optional<bool> darkTheme_;
     std::optional<double> lastJitterMs_, lastLossPercent_;
     QByteArray peerKey_, windowedGeometry_;
     QString peerName_, waitingMessage_, notice_, preedit_;
     QElapsedTimer sessionClock_;
-    QTimer sessionTimer_, noticeTimer_, headerTimer_;
-    bool headerHovered_ = false, fullscreenNotice_ = false;
+    QTimer sessionTimer_, noticeTimer_;
     QVBoxLayout *column_;
 };
 } // namespace wwmm
