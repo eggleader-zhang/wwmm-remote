@@ -5,9 +5,12 @@
 #include "native_input.h"
 #include <QBuffer>
 #include <QImage>
+#include <QProcess>
 #include <QScopeGuard>
+#include <QStringList>
 #include <algorithm>
 #include <cmath>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 
 namespace wwmm {
@@ -57,6 +60,52 @@ CGEventFlags flagsFor(quint8 mods)
     return f;
 }
 
+constexpr quint8 upArrowUsage = 82, f11Usage = 68;
+
+constexpr CGEventFlags hardwareFlagsFor(quint8 usage)
+{
+    // 方向键的硬件事件同时带有数字键盘和 Fn 标志。
+    if (usage >= 79 && usage <= upArrowUsage)
+        return kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
+    // F1–F12 和 F13–F24 分属两个 HID 键码区间。
+    if ((usage >= 58 && usage <= 69) || (usage >= 104 && usage <= 115))
+        return kCGEventFlagMaskSecondaryFn;
+    return 0;
+}
+
+enum class DockAction { None, MissionControl, ShowDesktop };
+
+constexpr DockAction dockActionFor(quint8 usage, quint8 mods)
+{
+    // 左右 Control 均可触发调度中心，F11 仅在无修饰键时显示桌面。
+    if (usage == upArrowUsage && (mods & 0x11) && !(mods & ~0x11))
+        return DockAction::MissionControl;
+    if (usage == f11Usage && mods == 0)
+        return DockAction::ShowDesktop;
+    return DockAction::None;
+}
+
+void triggerMacDockNotification(CFStringRef notification, const char *fallbackArg)
+{
+    using SendNotification = void (*)(CFStringRef, int);
+    static const auto fn = reinterpret_cast<SendNotification>(dlsym(RTLD_DEFAULT, "CoreDockSendNotification"));
+    // 等同批次的修饰键抬起处理完，再从主队列触发 Dock 动作。
+    if (fn) {
+        CFRetain(notification);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            fn(notification, 0);
+            CFRelease(notification);
+        });
+        return;
+    }
+    const QStringList args = fallbackArg && *fallbackArg ? QStringList{QString::fromLatin1(fallbackArg)}
+                                                        : QStringList{};
+    dispatch_async(dispatch_get_main_queue(), ^{
+        QProcess::startDetached(
+            QStringLiteral("/System/Applications/Mission Control.app/Contents/MacOS/Mission Control"), args);
+    });
+}
+
 CGPoint location(ScreenPoint p, CGDirectDisplayID display)
 {
     const auto bounds = CGDisplayBounds(display);
@@ -68,6 +117,9 @@ class MacInput final : public InputSink {
     CGEventSourceRef source_ = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGDirectDisplayID display_;
     quint8 mods_ = 0, buttons_ = 0;
+    quint8 swallowedDockKey_ = 0;
+    quint8 otherSwallowedDockKey_ = 0;
+    bool upArrowPosted_ = false, f11Posted_ = false;
 
     struct Click {
         CGPoint point{};
@@ -87,6 +139,36 @@ class MacInput final : public InputSink {
         return true;
     }
 
+    bool swallowDockKey(quint8 usage, bool down, bool repeat)
+    {
+        auto &swallowed = usage == swallowedDockKey_ ? swallowedDockKey_ : otherSwallowedDockKey_;
+        const bool wasSwallowed = swallowed == usage;
+        if (!down) {
+            if (wasSwallowed)
+                swallowed = 0;
+            return wasSwallowed;
+        }
+        if (repeat && wasSwallowed)
+            return true;
+
+        const auto action = dockActionFor(usage, mods_);
+        if (action == DockAction::None)
+            return wasSwallowed;
+        if (!repeat) {
+            if (action == DockAction::MissionControl)
+                triggerMacDockNotification(CFSTR("com.apple.expose.awake"), nullptr);
+            else
+                triggerMacDockNotification(CFSTR("com.apple.showdesktop.awake"), "1");
+        }
+        if (!wasSwallowed) {
+            // 两个快捷键可同时处于按下状态，分别记录各自待吞掉的抬起事件。
+            if (swallowedDockKey_)
+                otherSwallowedDockKey_ = swallowedDockKey_;
+            swallowedDockKey_ = usage;
+        }
+        return true;
+    }
+
   public:
     explicit MacInput(CGDirectDisplayID display) : display_(display)
     {
@@ -102,6 +184,15 @@ class MacInput final : public InputSink {
 
     bool key(quint8 usage, bool down, bool repeat) override
     {
+        bool *postedDockKey = nullptr;
+        if (usage == upArrowUsage)
+            postedDockKey = &upArrowPosted_;
+        else if (usage == f11Usage)
+            postedDockKey = &f11Posted_;
+        // 已注入的按键保持正常重复与释放，即使按住期间修饰键发生变化。
+        if (postedDockKey && !*postedDockKey && swallowDockKey(usage, down, repeat))
+            return true;
+
         int code = nativeKeyCode(DesktopOS::macOS, usage);
         if (code < 0)
             return true;
@@ -116,7 +207,9 @@ class MacInput final : public InputSink {
             CGEventSetType(event, kCGEventFlagsChanged);
         }
         CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, repeat);
-        return post(event, flagsFor(mods_));
+        if (postedDockKey)
+            *postedDockKey = down;
+        return post(event, flagsFor(mods_) | hardwareFlagsFor(usage));
     }
 
     quint8 letterKey(quint8 ascii) override

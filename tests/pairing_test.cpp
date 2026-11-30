@@ -965,7 +965,7 @@ class PairTest : public QObject
         const auto architecture = QSysInfo::buildCpuArchitecture();
         auto *badge = panel.findChild<QLabel *>("appVersionBadge");
         QVERIFY(badge && badge->isVisible());
-        QCOMPARE(badge->text(), QStringLiteral("v1.7.3"));
+        QCOMPARE(badge->text(), QStringLiteral("v%1").arg(version));
         QCOMPARE(badge->toolTip(), QStringLiteral("WWMM Remote v%1 (%2)").arg(version, architecture));
         auto *localVersion = panel.findChild<QAction *>("localMenuVersion");
         QVERIFY(localVersion && !localVersion->isEnabled());
