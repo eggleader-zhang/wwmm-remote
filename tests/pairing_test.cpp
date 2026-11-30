@@ -1,6 +1,7 @@
 #include "devices_panel.h"
 #include "desktop_controls.h"
 #include "desktop_session.h"
+#include "desktop_update.h"
 #include "desktop_viewer.h"
 #include "desktop_tray.h"
 #include "input_window.h"
@@ -12,6 +13,7 @@
 #include <QAction>
 #include <QBuffer>
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -23,8 +25,10 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFocusEvent>
+#include <QHash>
 #include <QImage>
 #include <QInputMethodEvent>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -32,13 +36,16 @@
 #include <QListWidget>
 #include <QLocale>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QNetworkInterface>
+#include <QNetworkProxy>
 #include <QPalette>
 #include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -49,11 +56,14 @@
 #include <QStyleHints>
 #include <QSysInfo>
 #include <QTabBar>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
 #include <QUuid>
 #include <QUrl>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -194,6 +204,95 @@ class IsolatedViewerSettings {
                                              "wwmm-settings-path").fileName()).absolutePath();
     const QString organization_ = QCoreApplication::organizationName();
 };
+
+constexpr auto releaseApiPath = "/repos/eggleader-zhang/wwmm-remote/releases/latest";
+#ifdef Q_OS_MACOS
+constexpr auto releaseInstaller = "WWMM-Remote.dmg";
+#else
+constexpr auto releaseInstaller = "WWMM-Remote-Setup.exe";
+#endif
+
+QJsonObject releaseJson(const QUrl &releases, const QString &tag, const QString &assetName,
+                        qint64 size, const QByteArray &digest)
+{
+    const auto uploads = QStringLiteral("download/") + tag + '/';
+    QJsonObject asset{{"name", assetName}, {"size", size},
+                      {"browser_download_url", releases.resolved(QUrl(uploads + assetName)).toString()}};
+    if (!digest.isEmpty()) asset["digest"] = QString::fromLatin1(digest);
+    QJsonObject sums{{"name", "SHA256SUMS.txt"},
+                     {"browser_download_url", releases.resolved(QUrl(uploads + "SHA256SUMS.txt")).toString()}};
+    return {{"tag_name", tag}, {"html_url", releases.resolved(QUrl(QStringLiteral("tag/") + tag)).toString()},
+            {"body", "**修复连接问题。**"}, {"assets", QJsonArray{asset, sums}}};
+}
+
+class ReleaseHttpServer {
+public:
+    struct Response {
+        QByteArray body;
+        QByteArray status = "200 OK";
+        QByteArray headers{};
+        bool streamed = false;
+    };
+
+    ReleaseHttpServer()
+    {
+        server_.setProxy(QNetworkProxy::NoProxy);
+        QObject::connect(&server_, &QTcpServer::newConnection, &server_, [this] {
+            while (auto *socket = server_.nextPendingConnection()) {
+                QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                QObject::connect(socket, &QTcpSocket::readyRead, socket,
+                                 [this, socket, request = QByteArray{}]() mutable {
+                    request += socket->readAll();
+                    if (!request.contains("\r\n\r\n")) return;
+                    const auto path = request.split(' ').value(1);
+                    paths.append(path);
+                    requests.append(request);
+                    const auto response = responses.value(path, {{}, "404 Not Found"});
+                    socket->write("HTTP/1.1 " + response.status + "\r\nConnection: close\r\n" +
+                                  response.headers + "Content-Length: " + QByteArray::number(response.body.size()) +
+                                  "\r\n\r\n");
+                    if (response.streamed) {
+                        // 保留后一半，直到测试观察到中途进度。
+                        const auto middle = response.body.size() / 2;
+                        stream_ = socket;
+                        remaining_ = response.body.sliced(middle);
+                        socket->write(response.body.first(middle));
+                    } else {
+                        socket->write(response.body);
+                        socket->disconnectFromHost();
+                    }
+                });
+            }
+        });
+    }
+
+    bool listen() { return server_.listen(QHostAddress::LocalHost); }
+    QString errorString() const { return server_.errorString(); }
+    QUrl origin() const { return QUrl(QStringLiteral("http://127.0.0.1:%1").arg(server_.serverPort())); }
+    void finishStream()
+    {
+        if (!stream_) return;
+        stream_->write(remaining_);
+        stream_->disconnectFromHost();
+    }
+
+    QHash<QByteArray, Response> responses;
+    QList<QByteArray> paths;
+    QList<QByteArray> requests;
+
+private:
+    QTcpServer server_;
+    QPointer<QTcpSocket> stream_;
+    QByteArray remaining_;
+};
+
+QMessageBox *visibleUpdateMessage(QWidget &window, const char *name)
+{
+    const auto boxes = window.findChildren<QMessageBox *>(QString::fromLatin1(name));
+    for (auto *box : boxes)
+        if (box->isVisible()) return box;
+    return nullptr;
+}
 
 CursorShape testViewerCursor()
 {
@@ -952,14 +1051,289 @@ class PairTest : public QObject
         QTRY_VERIFY(dialog.isNull());
     }
 
+    void releaseTagsAndTrustedUrls()
+    {
+        const ReleaseVersion base{1, 7, 5};
+        const ReleaseVersion revised{1, 7, 5, 2};
+        QCOMPARE(parseReleaseTag("v1.7.5"), std::optional(base));
+        QCOMPARE(parseReleaseTag("1.7.5"), std::optional(base));
+        QCOMPARE(parseReleaseTag("v1.7.5-r2"), std::optional(revised));
+        for (const auto *tag : {"v1.7", "v1.7.5-r", "v1.7.5-beta", "v1.7.5\n", "v-1.7.5",
+                                "v2147483648.7.5", "v1.7.5-r2147483648"})
+            QVERIFY2(!parseReleaseTag(QString::fromLatin1(tag)), tag);
+        QVERIFY(isNewerRelease("v1.7.5-r2", "1.7.5"));
+        QVERIFY(isNewerRelease("v1.7.10", "1.7.5-r2"));
+        QVERIFY(!isNewerRelease("v1.7.5", "1.7.5"));
+        QVERIFY(!isNewerRelease("v1.7.5-r1", "1.7.5-r2"));
+        QVERIFY(!isNewerRelease("v1.7.4", "1.7.5"));
+        QVERIFY(!isNewerRelease("latest", "1.7.5"));
+        QVERIFY(!isNewerRelease("v1.7.5", "latest"));
+
+        for (const auto *url : {"https://github.com/eggleader-zhang/wwmm-remote", "https://api.github.com/repos",
+                                "https://objects.githubusercontent.com/download"})
+            QVERIFY2(isTrustedReleaseUrl(QUrl(QString::fromLatin1(url))), url);
+        for (const auto *url : {"http://github.com/releases", "https://github.com.example.org",
+                                "https://evilgithub.com", "https://githubusercontent.com",
+                                "https://github.com@evil.example", "https://user@github.com",
+                                "https://third-party.example", "http://127.0.0.1:12345/releases/latest"})
+            QVERIFY2(!isTrustedReleaseUrl(QUrl(QString::fromLatin1(url))), url);
+
+        const auto expected = std::optional(QStringLiteral("v1.7.5-r2"));
+        QCOMPARE(parseReleaseRedirectTag(QUrl("https://github.com/eggleader-zhang/wwmm-remote/releases/tag/v1.7.5-r2")),
+                 expected);
+        QCOMPARE(parseReleaseRedirectTag(QUrl("http://127.0.0.1:12345/releases/tag/v1.7.5-r2")), expected);
+        QVERIFY(!parseReleaseRedirectTag(QUrl("https://github.com/other/project/releases/tag/v1.7.5")));
+        QVERIFY(!parseReleaseRedirectTag(QUrl("http://github.com/eggleader-zhang/wwmm-remote/releases/tag/v1.7.5")));
+        QVERIFY(!parseReleaseRedirectTag(QUrl("http://127.0.0.1:12345/releases/tag/v1.7.5/extra")));
+        QVERIFY(!parseReleaseRedirectTag(QUrl("http://127.0.0.1:12345/releases/tag/v1.7.5-beta")));
+    }
+
+    void releaseJsonAndChecksums()
+    {
+        const QUrl root("https://github.com/eggleader-zhang/wwmm-remote/releases/");
+        const auto name = QString::fromLatin1(releaseInstaller);
+        const QByteArray upper(64, 'A');
+        const auto lower = QString::fromLatin1(upper.toLower());
+        const auto json = [&](const QByteArray &digest) {
+            return releaseJson(root, QStringLiteral("v1.7.5-r2"), name, 3000000000LL, digest);
+        };
+        const auto parse = [&](const QJsonObject &object) {
+            return parseGitHubReleaseJson(QJsonDocument(object).toJson(), name);
+        };
+        const auto release = parse(json("sha256:" + upper));
+        QVERIFY(release);
+        QCOMPARE(release->tag, QStringLiteral("v1.7.5-r2"));
+        QCOMPARE(release->version, QStringLiteral("1.7.5-r2"));
+        QCOMPARE(release->notes, QStringLiteral("**修复连接问题。**"));
+        QCOMPARE(release->pageUrl, root.resolved(QUrl("tag/v1.7.5-r2")));
+        QCOMPARE(release->assetUrl, root.resolved(QUrl(QStringLiteral("download/v1.7.5-r2/") + name)));
+        QCOMPARE(release->assetSize, 3000000000LL);
+        QCOMPARE(release->sha256, lower);
+        QCOMPARE(release->sumsUrl, root.resolved(QUrl("download/v1.7.5-r2/SHA256SUMS.txt")));
+
+        auto object = json("sha256:" + upper);
+        const auto assets = object["assets"].toArray();
+        object["assets"] = QJsonArray{assets.at(1)};
+        QVERIFY(!parse(object));
+        object["assets"] = QJsonArray{assets.at(0)};
+        QVERIFY(parse(object));
+        auto invalidAsset = assets.at(0).toObject();
+        invalidAsset["browser_download_url"] = "http://github.com/not-https";
+        object["assets"] = QJsonArray{invalidAsset, assets.at(1)};
+        QVERIFY(!parse(object));
+        QVERIFY(!parseGitHubReleaseJson("{", name));
+
+        const auto invalidDigest = parse(json("sha256:abc"));
+        QVERIFY(invalidDigest && invalidDigest->sha256.isEmpty() && !invalidDigest->sumsUrl.isEmpty());
+        object = json("sha256:abc");
+        object["assets"] = QJsonArray{object["assets"].toArray().at(0)};
+        QVERIFY(!parse(object));
+
+        const auto file = name.toUtf8();
+        const auto expected = std::optional(lower);
+        QCOMPARE(parseSha256Sums(upper + "  other-file\r\n" + upper + " \t *" + file + "\r\n", name), expected);
+        QCOMPARE(parseSha256Sums(upper + " " + file, name), expected);
+        QCOMPARE(parseSha256Sums(upper + "  " + file + "\n", name), expected);
+        QVERIFY(!parseSha256Sums(upper + "  " + file + ".bak\n", name));
+        QVERIFY(!parseSha256Sums(upper + "  " + file.toLower() + "\n", name));
+        QVERIFY(!parseSha256Sums(upper.first(63) + "  " + file, name));
+        QVERIFY(!parseSha256Sums(upper + "a  " + file, name));
+        QVERIFY(!parseSha256Sums(QByteArray(64, 'g') + "  " + file, name));
+        QVERIFY(!parseSha256Sums(upper + "  " + file + '\n' + QByteArray(64, 'b') + " *" + file, name));
+    }
+
+    void onlineReleaseDownload_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const auto *mode : {"api", "api-without-digest", "rate-limited", "invalid-json", "tampered",
+                                 "invalid-checksums", "untrusted-redirect", "cancel"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void onlineReleaseDownload()
+    {
+        QFETCH(QString, mode);
+        ReleaseHttpServer server;
+        QVERIFY2(server.listen(), qPrintable(server.errorString()));
+        ReleaseHttpServer otherServer;
+        const bool untrustedRedirect = mode == "untrusted-redirect";
+        if (untrustedRedirect) QVERIFY2(otherServer.listen(), qPrintable(otherServer.errorString()));
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+
+        const auto tag = QStringLiteral("v" WWMM_VERSION_STRING "-r2");
+        const QByteArray base = "/releases/download/" + tag.toLatin1() + '/';
+        const auto sumsPath = base + "SHA256SUMS.txt";
+        const auto packagePath = base + releaseInstaller;
+        const QByteArray finalPath = "/objects/installer";
+        const QByteArray package(768 * 1024, 'w');
+        const auto checksum = QCryptographicHash::hash(package, QCryptographicHash::Sha256).toHex();
+        const bool fallback = mode == "rate-limited" || mode == "invalid-json";
+        const bool badSums = mode == "invalid-checksums";
+        const bool needsSums = fallback || badSums || mode == "api-without-digest";
+        if (fallback) {
+            server.responses[releaseApiPath] = mode == "rate-limited"
+                ? ReleaseHttpServer::Response{"rate limited", "403 Forbidden"}
+                : ReleaseHttpServer::Response{"{"};
+            server.responses["/releases/latest"] = {{}, "302 Found", "Location: /releases/tag/" + tag.toLatin1() + "\r\n"};
+        } else {
+            const auto root = server.origin().resolved(QUrl("/releases/"));
+            const auto json = releaseJson(root, tag, QString::fromLatin1(releaseInstaller), package.size(),
+                                          needsSums ? QByteArray{} : "sha256:" + checksum);
+            server.responses[releaseApiPath] = {QJsonDocument(json).toJson()};
+        }
+        if (needsSums)
+            server.responses[sumsPath] = {(badSums ? QByteArray("invalid") : checksum) + "  " + releaseInstaller + "\n"};
+        const auto redirect = untrustedRedirect ? otherServer.origin().resolved(QUrl(finalPath)).toEncoded() : finalPath;
+        server.responses[packagePath] = {"redirect", "302 Found", "Location: " + redirect + "\r\n"};
+        auto payload = package;
+        if (mode == "tampered") payload[payload.size() - 1] = 'x';
+        server.responses[finalPath] = {payload, "200 OK", {}, true};
+        const auto downloads = QDir(files.filePath("Downloads"));
+        const QFileInfo installer{QString::fromLatin1(releaseInstaller)};
+        const auto baseName = installer.completeBaseName() + '-' + tag;
+        const auto suffix = u'.' + installer.suffix();
+        const auto firstName = baseName + suffix;
+        if (mode == "api") {
+            QVERIFY(QDir().mkpath(downloads.path()));
+            QFile existing(downloads.filePath(firstName));
+            QVERIFY(existing.open(QIODevice::WriteOnly));
+            QCOMPARE(existing.write("existing"), 8);
+        }
+
+        QWidget window;
+        QMenu menu;
+        DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path()});
+        auto *action = menu.findChild<QAction *>("checkForUpdates");
+        QVERIFY(action);
+        QCOMPARE(action->text(), QStringLiteral("检查更新…"));
+        action->trigger();
+        updater.checkForUpdates();
+        const auto confirmation = [&] { return visibleUpdateMessage(window, "updateReleaseDialog"); };
+        QTRY_VERIFY_WITH_TIMEOUT(confirmation(), 3000);
+        auto *download = confirmation()->findChild<QPushButton *>("downloadUpdate");
+        QVERIFY(download);
+        QCOMPARE(download, confirmation()->defaultButton());
+        QCOMPARE(download->text(), QStringLiteral("下载并更新"));
+        QCOMPARE(confirmation()->escapeButton()->text(), QStringLiteral("取消"));
+        QVERIFY(confirmation()->text().contains(tag));
+        QVERIFY(confirmation()->text().contains(QStringLiteral("当前版本：v" WWMM_VERSION_STRING)));
+        if (!fallback) {
+            QVERIFY(confirmation()->text().contains(QStringLiteral("安装包大小")));
+            QVERIFY(confirmation()->text().contains(QStringLiteral("修复连接问题。")));
+            QVERIFY(!confirmation()->text().contains("**"));
+        }
+        QCOMPARE(confirmation()->buttons().size(), 3);
+        const auto buttons = confirmation()->buttons();
+        QVERIFY(std::any_of(buttons.cbegin(), buttons.cend(), [](const auto *button) {
+            return button->text() == QStringLiteral("打开发布页");
+        }));
+        const auto headers = server.requests.first().toLower();
+        QVERIFY(headers.contains("\r\nuser-agent: wwmm-remote/" WWMM_VERSION_STRING "\r\n"));
+        QVERIFY(headers.contains("\r\naccept: application/vnd.github+json\r\n"));
+        download->click();
+
+        QList<QByteArray> expectedPaths{releaseApiPath};
+        if (fallback) expectedPaths.append("/releases/latest");
+        if (needsSums) expectedPaths.append(sumsPath);
+        if (!badSums) expectedPaths.append(packagePath);
+        if (!untrustedRedirect && !badSums) {
+            expectedPaths.append(finalPath);
+            QPointer<QProgressDialog> progress(window.findChild<QProgressDialog *>("updateProgressDialog"));
+            QVERIFY(progress && progress->isVisible());
+            QTRY_VERIFY_WITH_TIMEOUT(progress && progress->value() == 50, 3000);
+            QVERIFY(progress->labelText().contains(QStringLiteral("50%")));
+            QVERIFY(progress->labelText().contains(QStringLiteral("MB / ")));
+            QCOMPARE(downloads.entryList(QDir::Files), mode == "api" ? QStringList{firstName} : QStringList{});
+            if (mode == "cancel") {
+                auto *cancel = progress->findChild<QPushButton *>();
+                QVERIFY(cancel && cancel->text() == QStringLiteral("取消"));
+                cancel->click();
+                QTRY_VERIFY(!progress);
+            } else {
+                server.finishStream();
+            }
+        }
+
+        const auto error = [&] { return visibleUpdateMessage(window, "updateErrorDialog"); };
+        const auto saved = [&] { return visibleUpdateMessage(window, "updateSavedDialog"); };
+        if (mode == "tampered" || untrustedRedirect || badSums) {
+            QTRY_VERIFY_WITH_TIMEOUT(error(), 3000);
+            const auto detail = mode == "tampered" ? QStringLiteral("SHA-256 校验失败")
+                : untrustedRedirect ? QStringLiteral("重定向地址不受信任") : QStringLiteral("缺少有效的安装包摘要");
+            QVERIFY(error()->text().contains(detail));
+            error()->button(QMessageBox::Ok)->click();
+            QVERIFY(downloads.entryList(QDir::Files).isEmpty());
+        } else if (mode == "cancel") {
+            QVERIFY(!error() && !saved());
+            QVERIFY(downloads.entryList(QDir::Files).isEmpty());
+        } else {
+            QTRY_VERIFY_WITH_TIMEOUT(saved(), 3000);
+            const auto name = mode == "api" ? baseName + " (1)" + suffix : firstName;
+            QFile output(downloads.filePath(name));
+            QVERIFY(output.open(QIODevice::ReadOnly));
+            QCOMPARE(output.readAll(), package);
+            if (mode == "api") {
+                QFile existing(downloads.filePath(firstName));
+                QVERIFY(existing.open(QIODevice::ReadOnly));
+                QCOMPARE(existing.readAll(), QByteArray("existing"));
+            }
+            QVERIFY(saved()->text().contains(QStringLiteral("已通过 SHA-256 校验")));
+            const auto buttons = saved()->buttons();
+            QVERIFY(std::any_of(buttons.cbegin(), buttons.cend(), [](const auto *button) {
+                return button->text() == QStringLiteral("立即打开安装包");
+            }));
+            saved()->escapeButton()->click();
+        }
+        QCOMPARE(server.paths, expectedPaths);
+        QVERIFY(otherServer.paths.isEmpty());
+        QVERIFY(QDir(files.filePath("updates")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
+        QVERIFY(action->isEnabled());
+        QCOMPARE(action->text(), QStringLiteral("检查更新…"));
+    }
+
+    void alreadyCurrentRelease()
+    {
+        ReleaseHttpServer server;
+        QVERIFY2(server.listen(), qPrintable(server.errorString()));
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        const auto releases = server.origin().resolved(QUrl("/releases/"));
+        const auto json = releaseJson(releases, QStringLiteral("v" WWMM_VERSION_STRING),
+                                      QString::fromLatin1(releaseInstaller), 1, {});
+        server.responses[releaseApiPath] = {QJsonDocument(json).toJson()};
+        QWidget window;
+        QMenu menu;
+        DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path()});
+        QString notice;
+        QTimer dismissNotice;
+        connect(&dismissNotice, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (box && box->button(QMessageBox::Ok)) {
+                notice = box->text();
+                box->button(QMessageBox::Ok)->click();
+                dismissNotice.stop();
+            }
+        });
+        dismissNotice.start(10);
+        updater.checkForUpdates();
+        QTRY_VERIFY_WITH_TIMEOUT(!notice.isEmpty(), 3000);
+        QCOMPARE(notice, QStringLiteral("当前已是最新版本（WWMM Remote v" WWMM_VERSION_STRING "）。"));
+        QCOMPARE(server.paths, QList<QByteArray>{releaseApiPath});
+        QVERIFY(menu.findChild<QAction *>("checkForUpdates")->isEnabled());
+    }
+
     void deviceVersionAndAbout()
     {
         Node node("版本测试");
         QString error;
         QVERIFY2(node.store.open(error), qPrintable(error));
         Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
-        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
-        panel.show();
+        QWidget window;
+        QVBoxLayout layout(&window);
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store, &window);
+        layout.addWidget(&panel);
+        window.show();
 
         const auto version = QStringLiteral(WWMM_VERSION_STRING);
         const auto architecture = QSysInfo::buildCpuArchitecture();
@@ -973,6 +1347,17 @@ class PairTest : public QObject
 
         auto *about = panel.findChild<QAction *>("openAboutDialog");
         QVERIFY(about && about->isEnabled());
+        auto *localCheck = panel.findChild<QAction *>("localMenuCheckUpdate");
+        QVERIFY(localCheck);
+        QCOMPARE(localCheck->text(), QStringLiteral("检查更新…"));
+        auto *localMenu = qobject_cast<QMenu *>(localVersion->parent());
+        QVERIFY(localMenu);
+        const auto actions = localMenu->actions();
+        QCOMPARE(actions.indexOf(localCheck), actions.indexOf(localVersion) + 1);
+        QCOMPARE(actions.indexOf(about), actions.indexOf(localCheck) + 1);
+        localCheck->trigger();
+        QVERIFY(!triggerCheckForUpdates(&panel));
+
         about->trigger();
         QPointer<QDialog> dialog(panel.findChild<QDialog *>("aboutDialog"));
         QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
@@ -988,6 +1373,25 @@ class PairTest : public QObject
         QVERIFY(info->text().contains(QStringLiteral("MIT License")));
         if constexpr (WWMM_BUILD_NUMBER > 0)
             QVERIFY(info->text().contains(QStringLiteral("构建 %1").arg(WWMM_BUILD_NUMBER)));
+
+        auto *aboutCheck = dialog->findChild<QPushButton *>("aboutCheckUpdates");
+        QVERIFY(aboutCheck && aboutCheck->isVisible());
+        QCOMPARE(aboutCheck->text(), QStringLiteral("检查更新"));
+        aboutCheck->click();
+        QVERIFY(!triggerCheckForUpdates(dialog));
+
+        QMenu trayMenu;
+        // 用拒绝的测试地址验证界面联动，点按时无需建立网络连接。
+        DesktopUpdate updater(trayMenu, window, &window, DesktopUpdate::TestConfig{QUrl(), {}});
+        const auto updateError = [&] { return visibleUpdateMessage(window, "updateErrorDialog"); };
+        localCheck->trigger();
+        QTRY_VERIFY(updateError());
+        QCOMPARE(updateError()->text(), QStringLiteral("更新地址不受信任。"));
+        updateError()->button(QMessageBox::Ok)->click();
+        aboutCheck->click();
+        QTRY_VERIFY(updateError());
+        QCOMPARE(updateError()->text(), QStringLiteral("更新地址不受信任。"));
+        updateError()->button(QMessageBox::Ok)->click();
 
         auto *copy = dialog->findChild<QPushButton *>("copyVersionInfo");
         QVERIFY(copy && copy->isVisible());
@@ -2579,6 +2983,10 @@ int main(int argc, char **argv)
             versionInfo->text() != QStringLiteral("当前版本：v%1 (%2)").arg(version, QSysInfo::buildCpuArchitecture()) ||
             icon->toolTip() != QStringLiteral("%1 v%2").arg(app.applicationName(), version))
             return 5;
+        auto *update = icon->contextMenu()->findChild<QAction *>("checkForUpdates");
+        if (!update || !update->isEnabled() || update->text() != QStringLiteral("检查更新…") ||
+            !home.findChild<DesktopUpdate *>())
+            return 8;
 #ifdef Q_OS_MACOS
         auto *about = icon->contextMenu()->findChild<QAction *>("trayOpenAboutDialog");
         if (!about || !about->isEnabled())

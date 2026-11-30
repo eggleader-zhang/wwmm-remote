@@ -53,6 +53,7 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
     version->setObjectName("trayVersionInfo");
     version->setEnabled(false);
     version->setMenuRole(QAction::NoRole);
+    update_ = new DesktopUpdate(menu_, window, this);
 #ifdef Q_OS_MACOS
     // 菜单栏常驻模式可从状态图标打开同一个关于窗口。
     auto *about = menu_.addAction(tr("关于 WWMM Remote…"));
@@ -60,7 +61,6 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
     about->setMenuRole(QAction::NoRole);
     connect(about, &QAction::triggered, this, [this] { showAboutDialog(&window_); });
 #endif
-    update_ = new DesktopUpdate(menu_, window, this);
     auto *quit = menu_.addAction(tr("退出 WWMM Remote"));
     quit->setMenuRole(QAction::NoRole);
     connect(quit, &QAction::triggered, qApp, &QCoreApplication::quit);

@@ -1,6 +1,7 @@
 #include "devices_panel.h"
 #include "desktop_controls.h"
 #include "desktop_tray.h"
+#include "desktop_update.h"
 #include "main_window.h"
 #include "native_input.h"
 #include "release_version.h"
@@ -323,6 +324,10 @@ void showAboutDialog(QWidget *parent)
         layout->addWidget(info);
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+        auto *check = buttons->addButton(QObject::tr("检查更新"), QDialogButtonBox::ActionRole);
+        check->setObjectName("aboutCheckUpdates");
+        check->setAutoDefault(false);
+        QObject::connect(check, &QPushButton::clicked, dialog, [dialog] { triggerCheckForUpdates(dialog); });
         auto *copy = buttons->addButton(QObject::tr("复制版本信息"), QDialogButtonBox::ActionRole);
         copy->setObjectName("copyVersionInfo");
         copy->setAutoDefault(false);
@@ -494,6 +499,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *localVersion = local->menu()->addAction(versionInfo);
     localVersion->setObjectName("localMenuVersion");
     localVersion->setEnabled(false);
+    auto *check = local->menu()->addAction(tr("检查更新…"));
+    check->setObjectName("localMenuCheckUpdate");
+    check->setMenuRole(QAction::NoRole);
+    connect(check, &QAction::triggered, this, [this] { triggerCheckForUpdates(this); });
     auto *about = local->menu()->addAction(tr("关于 WWMM Remote…"));
     about->setObjectName("openAboutDialog");
     about->setMenuRole(QAction::NoRole);
