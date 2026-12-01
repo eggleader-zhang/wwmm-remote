@@ -19,6 +19,8 @@ class QTabBar;
 class QAction;
 
 namespace wwmm {
+QString toggleFullScreenShortcutText(DesktopOS os = localOS());
+
 enum class RemoteShortcut { SwitchApp, LockScreen, Search, Overview, ShowDesktop };
 enum class StatsCorner { TopLeft, TopRight, BottomLeft, BottomRight };
 struct ConnectionStats;
@@ -26,6 +28,7 @@ struct CursorShape;
 class ControlCenterPopup;
 class ElidedLabel;
 class FullscreenBall;
+class HeaderFullScreenButton;
 class InputWindow;
 class QuickActionsPopup;
 class StatsOverlay;
@@ -121,7 +124,8 @@ class DesktopViewer final : public QDialog {
     QLabel *interrupted_;
     QPushButton *retry_;
     QWidget *header_ = nullptr;
-    QPushButton *quickActions_ = nullptr, *headerFullScreen_ = nullptr, *controlCenter_ = nullptr;
+    QPushButton *quickActions_ = nullptr, *controlCenter_ = nullptr;
+    HeaderFullScreenButton *headerFullScreen_ = nullptr;
     FullscreenBall *fullscreenBall_ = nullptr;
     QuickActionsPopup *quickActionsPopup_ = nullptr;
     ControlCenterPopup *popup_ = nullptr;

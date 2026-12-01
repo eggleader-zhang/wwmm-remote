@@ -41,6 +41,7 @@
 #include <QStackedWidget>
 #include <QStringList>
 #include <QStyleHints>
+#include <QStyleOptionButton>
 #include <QTabBar>
 #include <QTextLayout>
 #include <QVBoxLayout>
@@ -60,24 +61,19 @@ constexpr auto fullscreenBallPosYSetting = "viewer/fullscreenBallPosY";
 constexpr QSize defaultViewerSize(960, 600);
 constexpr QKeyCombination previousDisplayKey(Qt::ControlModifier, Qt::Key_PageUp);
 constexpr QKeyCombination nextDisplayKey(Qt::ControlModifier, Qt::Key_PageDown);
-constexpr QKeyCombination toggleFullScreenKey(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_G);
+constexpr QKeyCombination toggleFullScreenKey(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_F);
 
 int displayKeyStep(const QKeyEvent &event)
 {
     return event.keyCombination() == previousDisplayKey ? -1 : event.keyCombination() == nextDisplayKey ? 1 : 0;
 }
 
-// 匹配本地全屏切换快捷键：macOS 为 Cmd+Shift+G，Windows 为 Ctrl+Shift+G。
+// 匹配本地全屏切换快捷键：macOS 为 Cmd+Shift+F，Windows 为 Ctrl+Shift+F。
 bool isToggleFullScreenKey(const QKeyEvent &event)
 {
     const auto mods =
         event.modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
-    return event.key() == Qt::Key_G && mods == (Qt::ControlModifier | Qt::ShiftModifier);
-}
-
-QString toggleFullScreenShortcutText()
-{
-    return QKeySequence(toggleFullScreenKey).toString(QKeySequence::NativeText);
+    return event.key() == toggleFullScreenKey.key() && mods == toggleFullScreenKey.keyboardModifiers();
 }
 
 struct RemoteShortcutInfo {
@@ -320,6 +316,11 @@ QString networkMetrics(const ConnectionStats &stats)
              formatMetric(stats.lossPercent, QStringLiteral("%"), 2));
 }
 } // 匿名命名空间
+
+QString toggleFullScreenShortcutText(DesktopOS os)
+{
+    return os == DesktopOS::macOS ? QStringLiteral("⌘⇧F") : QStringLiteral("Ctrl+Shift+F");
+}
 
 class ElidedLabel final : public QLabel {
   public:
@@ -620,6 +621,97 @@ class QuickActionButton final : public QPushButton {
     }
 
     QString title_, shortcut_;
+    bool dark_ = false;
+};
+
+class HeaderFullScreenButton final : public QPushButton {
+  public:
+    explicit HeaderFullScreenButton(QWidget *parent) : QPushButton(parent)
+    {
+        setObjectName("headerFullScreenButton");
+        setAutoDefault(false);
+        setIconSize({16, 16});
+        setCursor(Qt::PointingHandCursor);
+        setProperty("shortcutText", shortcut_);
+    }
+
+    void setDark(bool dark)
+    {
+        dark_ = dark;
+        update();
+    }
+
+    QSize sizeHint() const override
+    {
+        ensurePolished();
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        const auto label = labelSize();
+        const auto keycap = keycapSize(shortcutFont());
+        const QSize contents(label.width() + shortcutGap + keycap.width(), qMax(label.height(), keycap.height()));
+        return style()->sizeFromContents(QStyle::CT_PushButton, &option, contents, this);
+    }
+
+    QSize minimumSizeHint() const override { return sizeHint(); }
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        const auto area = style()->subElementRect(QStyle::SE_PushButtonContents, &option, this);
+        QPainter painter(this);
+
+        // 沿用顶栏按钮的边框和交互状态，分别绘制图标文案与快捷键。
+        auto frame = option;
+        frame.text.clear();
+        frame.icon = {};
+        style()->drawControl(QStyle::CE_PushButton, &frame, &painter, this);
+
+        const auto label = labelSize();
+        const auto keyFont = shortcutFont();
+        const auto keycap = keycapSize(keyFont);
+        const int contentsWidth = label.width() + shortcutGap + keycap.width();
+        const int left = area.x() + (area.width() - contentsWidth) / 2;
+        option.rect = {left, area.y(), label.width(), area.height()};
+        style()->drawControl(QStyle::CE_PushButtonLabel, &option, &painter, this);
+
+        const QRect keyRect(left + label.width() + shortcutGap, area.y() + (area.height() - keycap.height()) / 2,
+                            keycap.width(), keycap.height());
+        const auto &theme = viewerTheme(dark_);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QColor(theme.border));
+        painter.setBrush(QColor(theme.header));
+        painter.drawRoundedRect(QRectF(keyRect).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5);
+        painter.setFont(keyFont);
+        painter.setPen(QColor(isEnabled() ? theme.secondary : theme.disabled));
+        painter.drawText(keyRect, Qt::AlignCenter | Qt::TextSingleLine, shortcut_);
+    }
+
+  private:
+    QSize labelSize() const
+    {
+        const auto size = fontMetrics().size(Qt::TextShowMnemonic, text());
+        return {size.width() + iconSize().width() + 4, qMax(size.height(), iconSize().height())};
+    }
+
+    QFont shortcutFont() const
+    {
+        auto f = font();
+        if (f.pixelSize() > 0)
+            f.setPixelSize(qMax(1, f.pixelSize() - 2));
+        else
+            f.setPointSizeF(qMax(1.0, f.pointSizeF() - 1.5));
+        return f;
+    }
+
+    QSize keycapSize(const QFont &font) const
+    {
+        return QFontMetrics(font, this).size(Qt::TextSingleLine, shortcut_) + QSize(12, 2);
+    }
+
+    static constexpr int shortcutGap = 6;
+    const QString shortcut_ = toggleFullScreenShortcutText();
     bool dark_ = false;
 };
 
@@ -1752,11 +1844,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         quickActions_->setCursor(Qt::PointingHandCursor);
         row->addWidget(quickActions_);
     }
-    headerFullScreen_ = new QPushButton(tr("全屏"), header);
-    headerFullScreen_->setObjectName("headerFullScreenButton");
-    headerFullScreen_->setAutoDefault(false);
-    headerFullScreen_->setIconSize({16, 16});
-    headerFullScreen_->setCursor(Qt::PointingHandCursor);
+    headerFullScreen_ = new HeaderFullScreenButton(header);
     row->addWidget(headerFullScreen_);
 
     controlCenter_ = new QPushButton(tr("控制中心"), header);
@@ -2035,11 +2123,12 @@ void DesktopViewer::updateFullscreenButton()
     const bool fullscreen = isFullScreen();
     const auto text = fullscreen ? tr("退出全屏") : tr("全屏");
     const auto shortcut = toggleFullScreenShortcutText();
+    const auto tooltip = QStringLiteral("%1 (%2)").arg(text, shortcut);
     fullScreen_->setText(text);
-    fullScreen_->setToolTip(QStringLiteral("%1 (%2)").arg(text, shortcut));
+    fullScreen_->setToolTip(tooltip);
     headerFullScreen_->setText(text);
-    headerFullScreen_->setToolTip(QStringLiteral("%1 (%2)").arg(text, shortcut));
-    headerFullScreen_->setAccessibleName(headerFullScreen_->toolTip());
+    headerFullScreen_->setToolTip(tooltip);
+    headerFullScreen_->setAccessibleName(tooltip);
     headerFullScreen_->setIcon(headerIcon(fullscreen ? HeaderIcon::ExitFullScreen : HeaderIcon::EnterFullScreen,
                                           viewerTheme(darkTheme_.value_or(false))));
 }
@@ -2132,7 +2221,7 @@ bool DesktopViewer::eventFilter(QObject *object, QEvent *event)
             popup_->placeBelowButton();
     }
 
-    // 任意焦点状态下拦截 Cmd+Shift+G（Windows 为 Ctrl+Shift+G）切换全屏/窗口模式，不透传给远端。
+    // 任意焦点状态下拦截 Cmd+Shift+F（Windows 为 Ctrl+Shift+F）切换全屏/窗口模式，不透传给远端。
     if (type == QEvent::ShortcutOverride || type == QEvent::KeyPress || type == QEvent::KeyRelease) {
         const auto *key = static_cast<QKeyEvent *>(event);
         if (isToggleFullScreenKey(*key)) {
@@ -2659,6 +2748,7 @@ void DesktopViewer::updateTheme()
     )").arg(theme.button, theme.text, theme.border, theme.selected, theme.pressed, theme.accent));
     if (quickActions_)
         quickActions_->setIcon(headerIcon(HeaderIcon::QuickActions, theme));
+    headerFullScreen_->setDark(dark);
     updateFullscreenButton();
     controlCenter_->setIcon(headerIcon(HeaderIcon::Sliders, theme));
     shield_->setPixmap(headerPixmap(HeaderIcon::Shield, QColor(theme.shield), QColor(theme.shieldFill), 3));

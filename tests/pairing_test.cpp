@@ -2890,30 +2890,90 @@ class PairTest : public QObject
         const IsolatedViewerSettings settings;
         QVERIFY(settings.isValid());
         const QByteArray firstKey(32, 'a'), secondKey(32, 'b');
-        DesktopViewer dialog;
+        const auto macShortcut = QStringLiteral("⌘⇧F");
+        const auto windowsShortcut = QStringLiteral("Ctrl+Shift+F");
+        QCOMPARE(toggleFullScreenShortcutText(DesktopOS::macOS), macShortcut);
+        QCOMPARE(toggleFullScreenShortcutText(DesktopOS::windows), windowsShortcut);
+        const bool localMac = localOS() == DesktopOS::macOS;
+        const auto shortcut = localMac ? macShortcut : windowsShortcut;
+        QCOMPARE(toggleFullScreenShortcutText(), shortcut);
+
+        auto *hints = QGuiApplication::styleHints();
+        const bool useColorScheme = hints->colorScheme() != Qt::ColorScheme::Unknown;
+        const auto restoreScheme = qScopeGuard([&] {
+            if (useColorScheme)
+                hints->unsetColorScheme();
+        });
+        QList<quint8> sentKeys;
+        DesktopViewer dialog(nullptr, true);
         dialog.setPeerIdentity(firstKey);
+        dialog.setPeerOS(localMac ? DesktopOS::windows : DesktopOS::macOS);
+        auto *surface = dialog.inputSurface();
+        connect(surface, &InputWindow::input, &dialog, [&](const InputEvent &event) {
+            if (event.kind == InputKind::KeyDown || event.kind == InputKind::KeyUp)
+                sentKeys.append(event.key);
+        });
         auto *header = dialog.findChild<QWidget *>("viewerHeader");
         auto *video = dialog.findChild<QWidget *>("videoContainer");
         auto *headerFull = dialog.findChild<QPushButton *>("headerFullScreenButton");
         auto *ball = dialog.findChild<QWidget *>("fullscreenBall");
         auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
         auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
-        auto *ballSwitch = popup->findChild<QCheckBox *>("fullscreenBallSwitch");
+        auto *quick = dialog.findChild<QPushButton *>("quickActionsButton");
+        auto *quickPopup = dialog.findChild<QWidget *>("quickActionsPopup");
         auto *full = dialog.findChild<QAction *>("toggleFullScreen");
         auto *original = dialog.findChild<QAction *>("originalPixels");
-        QVERIFY(header && video && headerFull && ball && center && popup && ballSwitch && full && original);
+        QVERIFY(header && video && headerFull && ball && center && popup && quick && quickPopup && full && original);
+        auto *ballSwitch = popup->findChild<QCheckBox *>("fullscreenBallSwitch");
+        auto *popupFull = popup->findChild<QPushButton *>("fullScreenButton");
+        auto *switchApp = quickPopup->findChild<QPushButton *>("quickShortcutSwitchApp");
+        QVERIFY(ballSwitch && popupFull && switchApp);
         QVERIFY(!dialog.findChild<QWidget *>("fullscreenHandle"));
         QVERIFY(!dialog.findChild<QPushButton *>("pinHeaderButton"));
         QCOMPARE(ball->size(), QSize(44, 44));
         QVERIFY(ball->isWindow() && ball->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
         QVERIFY(ball->testAttribute(Qt::WA_TranslucentBackground));
         QVERIFY(ballSwitch->isChecked() && !original->isChecked());
-        QCOMPARE(headerFull->text(), QStringLiteral("全屏"));
+        QVERIFY(ball->toolTip().contains(shortcut));
 
+        const auto verifyButton = [&](const QString &text) {
+            const auto tooltip = QStringLiteral("%1 (%2)").arg(text, shortcut);
+            QCOMPARE(headerFull->text(), text);
+            QCOMPARE(headerFull->property("shortcutText").toString(), shortcut);
+            QCOMPARE(headerFull->toolTip(), tooltip);
+            QCOMPARE(headerFull->accessibleName(), tooltip);
+            QCOMPARE(full->toolTip(), tooltip);
+            QCOMPARE(popupFull->toolTip(), tooltip);
+            QCOMPARE(headerFull->iconSize(), QSize(16, 16));
+            QVERIFY(!headerFull->icon().isNull());
+            const auto hint = headerFull->sizeHint();
+            const auto metrics = headerFull->fontMetrics();
+            QVERIFY(hint.width() >= 16 + metrics.horizontalAdvance(text) + metrics.horizontalAdvance(shortcut) + 20);
+            QCOMPARE(headerFull->minimumSizeHint(), hint);
+            if (headerFull->isVisible()) {
+                QTRY_VERIFY(headerFull->width() >= hint.width());
+                QCOMPARE(headerFull->height(), quick->height());
+                QCOMPARE(headerFull->height(), center->height());
+            }
+        };
+        const auto setTheme = [&](bool dark) {
+            if (useColorScheme) {
+                hints->setColorScheme(dark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+            } else {
+                auto palette = dialog.palette();
+                palette.setColor(QPalette::Window, QColor(dark ? "#16181B" : "#F5F6F7"));
+                dialog.setPalette(palette);
+            }
+            QTRY_VERIFY(header->styleSheet().contains(dark ? "#1E222A" : "#ECEEF2"));
+        };
+
+        setTheme(false);
         dialog.resize(600, 420);
         dialog.move(dialog.screen()->availableGeometry().topLeft() + QPoint(52, 48));
         dialog.show();
         QTRY_VERIFY(header->isVisible() && ball->isHidden());
+        surface->presented();
+        verifyButton(QStringLiteral("全屏"));
         const QRect windowed = dialog.geometry();
         QEvent deactivate(QEvent::WindowDeactivate);
         QCoreApplication::sendEvent(&dialog, &deactivate);
@@ -2924,8 +2984,10 @@ class PairTest : public QObject
         // 点击顶部全屏按钮进入全屏：顶部栏隐藏，全屏悬浮球显示，且移至顶部边缘不再弹出顶部栏。
         QTest::mouseClick(headerFull, Qt::LeftButton);
         QTRY_VERIFY(dialog.isFullScreen() && header->isHidden() && ball->isVisible());
-        QCOMPARE(headerFull->text(), QStringLiteral("退出全屏"));
+        verifyButton(QStringLiteral("退出全屏"));
         QTRY_COMPARE(video->geometry().size(), dialog.size());
+        setTheme(true);
+        verifyButton(QStringLiteral("退出全屏"));
 
         const QPoint edge(12, 1);
         QMouseEvent move(QEvent::MouseMove, QPointF(edge), QPointF(video->mapToGlobal(edge)),
@@ -2941,16 +3003,54 @@ class PairTest : public QObject
         QTRY_VERIFY(ball->isHidden() && popup->isVisible());
         QTest::mouseClick(ballSwitch, Qt::LeftButton);
         QTRY_VERIFY(ball->isVisible() && popup->isVisible());
-        popup->hide();
 
-        // 快捷键 Cmd+Shift+G（Windows 为 Ctrl+Shift+G）可从视频表面直接切换全屏和非全屏。
-        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_VERIFY(!dialog.isFullScreen() && header->isVisible() && ball->isHidden());
-        QCOMPARE(headerFull->text(), QStringLiteral("全屏"));
-        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        constexpr auto modifiers = Qt::ControlModifier | Qt::ShiftModifier;
+        ballSwitch->setFocus();
+        QTest::keyClick(ballSwitch, Qt::Key_F, modifiers);
+        QTRY_VERIFY(!dialog.isFullScreen() && popup->isHidden() && header->isVisible() && ball->isHidden());
+        QTRY_COMPARE(dialog.geometry(), windowed);
+        verifyButton(QStringLiteral("全屏"));
+
+        // 验证交互视频表面只在本地处理全屏快捷键，旧快捷键仍交给远端。
+        if (QGuiApplication::platformName() == "offscreen") {
+            QFocusEvent focus(QEvent::FocusIn);
+            QCoreApplication::sendEvent(surface, &focus);
+        } else {
+            dialog.focusVideo();
+            QTRY_COMPARE(QGuiApplication::focusObject(), surface);
+        }
+        const auto sendVideoKey = [&](Qt::Key key) {
+            for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+                QKeyEvent event(type, key, modifiers);
+                QCoreApplication::sendEvent(surface, &event);
+            }
+        };
+        sentKeys.clear();
+        sendVideoKey(Qt::Key_G);
+        QVERIFY(!dialog.isFullScreen());
+        QCOMPARE(sentKeys, (QList<quint8>{10, 10}));
+        sentKeys.clear();
+        sendVideoKey(Qt::Key_F);
         QTRY_VERIFY(dialog.isFullScreen() && header->isHidden() && ball->isVisible());
-        QTest::keyClick(dialog.inputSurface(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(sentKeys.isEmpty());
+        verifyButton(QStringLiteral("退出全屏"));
+        sendVideoKey(Qt::Key_G);
+        QVERIFY(dialog.isFullScreen());
+        sentKeys.clear();
+        sendVideoKey(Qt::Key_F);
         QTRY_VERIFY(!dialog.isFullScreen() && header->isVisible() && ball->isHidden());
+        QTRY_COMPARE(dialog.geometry(), windowed);
+        QVERIFY(sentKeys.isEmpty());
+        verifyButton(QStringLiteral("全屏"));
+
+        QTest::mouseClick(quick, Qt::LeftButton);
+        QTRY_VERIFY(switchApp->isVisible() && switchApp->isEnabled());
+        switchApp->setFocus();
+        QTest::keyClick(switchApp, Qt::Key_F, modifiers);
+        QTRY_VERIFY(dialog.isFullScreen() && quickPopup->isHidden() && ball->isVisible());
+        sendVideoKey(Qt::Key_F);
+        QTRY_VERIFY(!dialog.isFullScreen() && header->isVisible() && ball->isHidden());
+        QTRY_COMPARE(dialog.geometry(), windowed);
 
         original->trigger();
         QVERIFY(dialog.inputSurface()->viewport().originalPixels);
