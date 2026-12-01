@@ -15,7 +15,9 @@ class QVBoxLayout;
 namespace wwmm {
 class DesktopViewer;
 class HostPrivacyBar;
+class ShareSleepGuard;
 class TransferBar;
+class VirtualDisplayController;
 enum class RemoteShortcut;
 
 QList<InputEvent> remoteShortcutEvents(RemoteShortcut shortcut, DesktopOS target);
@@ -28,6 +30,7 @@ class DesktopControls final : public QWidget {
     ~DesktopControls() override;
 
   private:
+    friend struct DesktopTransportTest;
     struct Callbacks;
     void updateState();
     void updateCursorAction();
@@ -35,6 +38,7 @@ class DesktopControls final : public QWidget {
     void updateCursorPolling(bool reset = false);
     void refreshCursorShape();
     void updateConnectionStats();
+    bool startVirtualDisplay();
     void updateHostDisplays();
     void startCapture();
     void openViewer();
@@ -63,13 +67,20 @@ class DesktopControls final : public QWidget {
     DesktopViewer *viewer_ = nullptr;
     QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *macKeysAction_;
     std::unique_ptr<HostPrivacyBar> privacyBar_;
+    std::unique_ptr<VirtualDisplayController> virtualDisplay_;
+    std::unique_ptr<ShareSleepGuard> sleepGuard_;
     std::shared_ptr<Callbacks> callbacks_;
     std::unique_ptr<DesktopCapture> capture_;
     std::unique_ptr<DesktopPlayer> player_;
     std::unique_ptr<InputSink> inputSink_;
     std::unique_ptr<HostInput> input_;
     QTimer *focusTimer_;
-    QTimer settleMotion_, topology_, frameTimer_, cursorTimer_;
+    QTimer settleMotion_, topology_, frameTimer_, cursorTimer_, virtualDisplayWait_;
+    int virtualDisplayWaitAttempts_ = 0;
+    bool virtualDisplayAttempted_ = false;
+    QString virtualDisplayError_;
+    std::optional<QString> captureError_;
+    int captureFailures_ = 0;
     QElapsedTimer lastPolish_, frameClock_, lastCursorPoll_;
     quint64 cursorToken_ = 0;
     std::optional<CursorShape> lastCursorShape_, viewerCursorShape_;

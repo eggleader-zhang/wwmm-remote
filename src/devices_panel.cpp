@@ -7,7 +7,9 @@
 #include "native_input.h"
 #include "release_version.h"
 #include "transfer_bar.h"
+#include "virtual_display.h"
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -15,6 +17,7 @@
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QFrame>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QHideEvent>
 #include <QHBoxLayout>
@@ -39,6 +42,7 @@
 #include <QSysInfo>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
 #include <algorithm>
 
 namespace wwmm
@@ -52,6 +56,114 @@ constexpr int accessBadgeRole = Qt::UserRole + 4;
 constexpr int pairCodeLength = 8;
 constexpr int pairCodeLifetime = 120;
 constexpr auto directPairingSetting = "pairing/allowDirectAccess";
+
+void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
+{
+    auto *menu = settings->addMenu(QObject::tr("虚拟显示器"));
+    auto *modes = new QActionGroup(menu);
+    const auto addMode = [menu, modes](const QString &text, VirtualDisplayMode mode) {
+        auto *action = menu->addAction(text);
+        action->setCheckable(true);
+        action->setData(int(mode));
+        modes->addAction(action);
+    };
+    addMode(QObject::tr("无显示器时自动启用（推荐）"), VirtualDisplayMode::AutoWhenEmpty);
+    addMode(QObject::tr("远程共享时始终启用"), VirtualDisplayMode::AlwaysOnShare);
+    addMode(QObject::tr("关闭"), VirtualDisplayMode::Disabled);
+    QObject::connect(modes, &QActionGroup::triggered, menu,
+                     [](const QAction *action) { setVirtualDisplayMode(VirtualDisplayMode(action->data().toInt())); });
+
+    auto *resolution = menu->addMenu(QObject::tr("虚拟屏分辨率"));
+    auto *sizes = new QActionGroup(resolution);
+    for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900)}) {
+        auto *action = resolution->addAction(QStringLiteral("%1 × %2").arg(size.width()).arg(size.height()));
+        action->setCheckable(true);
+        action->setData(size);
+        sizes->addAction(action);
+    }
+    QObject::connect(sizes, &QActionGroup::triggered, resolution,
+                     [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
+
+    menu->addSeparator();
+    auto *status = menu->addAction(QString{});
+    status->setEnabled(false);
+    const auto refreshStatus = [status] {
+        status->setText(QObject::tr("状态：%1").arg(virtualDisplayDriverStatus().detail));
+    };
+    const auto refreshPreferences = [modes, sizes, refreshStatus] {
+        const int mode = int(virtualDisplayMode());
+        for (auto *action : modes->actions())
+            action->setChecked(action->data().toInt() == mode);
+        const auto size = virtualDisplayPreferredSize();
+        for (auto *action : sizes->actions())
+            action->setChecked(action->data().toSize() == size);
+        refreshStatus();
+    };
+    refreshPreferences();
+    QObject::connect(menu, &QMenu::aboutToShow, menu, refreshPreferences);
+
+#ifdef Q_OS_WIN
+    const auto addDriverAction = [menu, owner, refreshStatus](const QString &text, const QString &success,
+                                                              bool (*run)(QString *)) {
+        auto *action = menu->addAction(text);
+        QObject::connect(action, &QAction::triggered, menu, [owner, text, success, run, refreshStatus] {
+            QString error;
+            const bool done = run(&error);
+            refreshStatus();
+            if (done)
+                QMessageBox::information(owner, text, success);
+            else
+                QMessageBox::warning(owner, text, error);
+        });
+    };
+    addDriverAction(QObject::tr("安装虚拟显示器驱动…"), QObject::tr("虚拟显示器驱动已安装。"),
+                    installVirtualDisplayDriver);
+    addDriverAction(QObject::tr("卸载虚拟显示器驱动…"), QObject::tr("虚拟显示器驱动已卸载。"),
+                    uninstallVirtualDisplayDriver);
+#endif
+
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    if (!hasLaptopBattery())
+        return;
+#ifdef Q_OS_MACOS
+    auto *clamshell = menu->addAction(QObject::tr("允许合盖时保持运行（MacBook）"));
+#else
+    auto *clamshell = menu->addAction(QObject::tr("接通电源时合盖保持运行"));
+#endif
+    clamshell->setCheckable(true);
+    QObject::connect(menu, &QMenu::aboutToShow, clamshell,
+                     [clamshell] { clamshell->setChecked(isClamshellKeepAwakeEnabled()); });
+    QObject::connect(clamshell, &QAction::triggered, menu, [owner, clamshell](bool enabled) {
+        clamshell->setChecked(!enabled);
+#ifdef Q_OS_MACOS
+        if (enabled && QMessageBox::question(owner, clamshell->text(),
+                                             QObject::tr("开启后合盖不会休眠，请尽量接通电源并注意散热。"
+                                                         "不使用时可随时在此关闭。"),
+                                             QMessageBox::Yes | QMessageBox::Cancel,
+                                             QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+#endif
+        // 等待系统授权期间保持界面和远程会话正常处理事件。
+        clamshell->setEnabled(false);
+        auto *watcher = new QFutureWatcher<QString>(clamshell);
+        QObject::connect(watcher, &QFutureWatcherBase::finished, clamshell, [owner, clamshell, watcher, enabled] {
+            const auto error = watcher->result();
+            watcher->deleteLater();
+            clamshell->setEnabled(true);
+            if (error.isEmpty())
+                clamshell->setChecked(enabled);
+            else
+                QMessageBox::warning(owner, clamshell->text(), error);
+        });
+        watcher->setFuture(QtConcurrent::run([enabled] {
+            QString error;
+            if (setClamshellKeepAwakeEnabled(enabled, &error))
+                return QString{};
+            return error.isEmpty() ? QObject::tr("无法更改合盖电源设置。") : error;
+        }));
+    });
+#endif
+}
 
 bool isPairCodeDigit(QChar ch)
 {
@@ -500,6 +612,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         autoClipboard->setChecked(TransferBar::autoClipboardSync());
     });
     connect(autoClipboard, &QAction::toggled, this, &TransferBar::setAutoClipboardSync);
+    addVirtualDisplayMenu(settings, this);
 #ifdef Q_OS_WIN
     auto *macKeys = settings->addAction(tr("自动映射 Mac 按键关系"));
     macKeys->setObjectName("autoMapMacKeys");

@@ -8,6 +8,7 @@ on:
       - 'docs/releases/*.md'
       - '.github/workflows/release.yml'
       - 'scripts/release_*.py'
+      - 'scripts/build_windows_vdd.py'
       - 'CMakeLists.txt'
       - 'cmake/*.cmake'
       - 'src/**'
@@ -67,14 +68,8 @@ jobs:
         include:
           - target: macos-arm64
             runner: macos-26
-          - target: macos-x86_64
-            runner: macos-26-intel
           - target: windows-x64
             runner: windows-2022
-            msvc: x64
-          - target: windows-arm64
-            runner: windows-11-arm
-            msvc: arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -89,7 +84,7 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "vs=%%v"
-          call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=${{ matrix.msvc }} -host_arch=${{ matrix.msvc }}
+          call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           python scripts\release_package.py "${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -102,7 +97,7 @@ jobs:
 
   installers:
     needs: [version, build]
-    name: Assemble ${{ matrix.os }} installer
+    name: Assemble ${{ matrix.target }} installer
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -112,18 +107,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: darwin, prefix: macos, runner: macos-26 }
-          - { os: windows, prefix: windows, runner: windows-2022 }
+          - { os: darwin, target: macos-arm64, runner: macos-26 }
+          - { os: windows, target: windows-x64, runner: windows-2022 }
     env:
       VERSION: ${{ needs.version.outputs.number }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: native-${{ matrix.prefix }}-*
+          name: native-${{ matrix.target }}
           path: packages
-          merge-multiple: true
-      - name: Assemble universal Mac app
+      - name: Assemble Apple Silicon Mac app
         if: runner.os == 'macOS'
         env: &apple_signing
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -132,28 +126,32 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: python3 scripts/release_installers.py prepare darwin "$VERSION"
-      - name: Assemble native Windows payloads
+      - name: Assemble Windows x64 payload
         if: runner.os == 'Windows'
-        env: &windows_signing
+        env:
           WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_VDD_PFX: ${{ secrets.WINDOWS_VDD_PFX }}
+          WINDOWS_VDD_PASSWORD: ${{ secrets.WINDOWS_VDD_PASSWORD }}
         run: python scripts/release_installers.py prepare windows $env:VERSION
       - name: Sign offline update manifest with this workflow identity
         id: provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: build-installer/release.json
-      - name: Create Mac disk image
+      - name: Create Apple Silicon Mac disk image
         if: runner.os == 'macOS'
         env: *apple_signing
         run: python3 scripts/release_installers.py finish darwin "$VERSION" --bundle "${{ steps.provenance.outputs.bundle-path }}"
-      - name: Create Windows setup EXE
+      - name: Create Windows x64 setup EXE
         if: runner.os == 'Windows'
         shell: cmd
-        env: *windows_signing
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "vs=%%v"
-          call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x86 -host_arch=x64
+          call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           python scripts\release_installers.py finish windows "%VERSION%" --bundle "${{ steps.provenance.outputs.bundle-path }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

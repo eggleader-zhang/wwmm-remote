@@ -1,0 +1,63 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Manufacturer%
+CatalogFile=wwmmvdd.cat
+DriverVer=01/01/2025,2.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Manufacturer%=Models,NTamd64.10.0...18362
+
+[Models.NTamd64.10.0...18362]
+%DeviceName%=WWMMInstall,ROOT\WWMMVirtualDisplay
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+WWMMVirtualDisplay.dll=1
+
+[DestinationDirs]
+DefaultDestDir=12,UMDF
+
+[WWMMInstall.NT]
+CopyFiles=DriverCopy
+
+[DriverCopy]
+WWMMVirtualDisplay.dll
+
+[WWMMInstall.NT.HW]
+AddReg=HardwareSettings
+
+[HardwareSettings]
+HKR,,UpperFilters,0x00010000,"IndirectKmd"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+HKR,WUDF,DeviceGroupId,0x00000000,"WWMMVirtualDisplay"
+
+[WWMMInstall.NT.Services]
+AddService=WUDFRd,0x000001fa,ReflectorService
+
+[ReflectorService]
+DisplayName=%ReflectorName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[WWMMInstall.NT.Wdf]
+UmdfService=WWMMVirtualDisplay,WWMMVirtualDisplay_Install
+UmdfServiceOrder=WWMMVirtualDisplay
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+
+[WWMMVirtualDisplay_Install]
+UmdfLibraryVersion=2.15.0
+ServiceBinary=%12%\UMDF\WWMMVirtualDisplay.dll
+UmdfExtensions=IddCx0102
+
+[Strings]
+Manufacturer="WWMM Remote"
+DeviceName="WWMM Virtual Display"
+DiskName="WWMM Virtual Display Driver"
+ReflectorName="Windows Driver Foundation - User-mode Driver Framework Reflector"

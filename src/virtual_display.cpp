@@ -1,0 +1,42 @@
+#include "virtual_display.h"
+#include <QSettings>
+
+namespace wwmm {
+namespace {
+constexpr auto modeSetting = "desktop/virtualDisplayMode";
+constexpr auto sizeSetting = "desktop/virtualDisplayPreferredSize";
+constexpr VirtualDisplayConfig defaults;
+constexpr QSize defaultSize(defaults.width, defaults.height);
+
+QSize preferredSizeOrDefault(QSize size)
+{
+    if (size.width() < 1280 || size.width() > 3840 || size.height() < 720 || size.height() > 2160)
+        return defaultSize;
+    return size;
+}
+} // 匿名命名空间
+
+VirtualDisplayMode virtualDisplayMode()
+{
+    bool ok = false;
+    const auto value = QSettings().value(modeSetting).toInt(&ok);
+    if (ok && value >= int(VirtualDisplayMode::Disabled) && value <= int(VirtualDisplayMode::AlwaysOnShare))
+        return VirtualDisplayMode(value);
+    return VirtualDisplayMode::AutoWhenEmpty;
+}
+
+void setVirtualDisplayMode(VirtualDisplayMode mode)
+{
+    QSettings().setValue(modeSetting, int(mode));
+}
+
+QSize virtualDisplayPreferredSize()
+{
+    return preferredSizeOrDefault(QSettings().value(sizeSetting).toSize());
+}
+
+void setVirtualDisplayPreferredSize(QSize size)
+{
+    QSettings().setValue(sizeSetting, preferredSizeOrDefault(size));
+}
+} // 命名空间 wwmm

@@ -7,14 +7,17 @@
 #include "native_desktop.h"
 #include "video_packets.h"
 #include "video_link.h"
+#include "virtual_display.h"
 #ifdef Q_OS_MACOS
 #include "../platform/macos/video_encoder.h"
 #include "../platform/macos/video_decoder.h"
 #include <QScopeGuard>
 #endif
+#include <QApplication>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QMenu>
 #include <QNetworkDatagram>
 #include <QProcess>
 #include <QSaveFile>
@@ -23,6 +26,7 @@
 #include <QtEndian>
 #include <QFile>
 #include <QNetworkInterface>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QSet>
 #include <QTemporaryDir>
@@ -305,6 +309,12 @@ struct DesktopTransportTest final : VideoLink {
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
 
+    static bool offscreenShareHasNoNativeResources(const DesktopControls &controls)
+    {
+        return !controls.sleepGuard_ && !controls.virtualDisplay_ && !controls.virtualDisplayAttempted_ &&
+               !controls.virtualDisplayWait_.isActive() && !controls.capture_;
+    }
+
 #ifdef Q_OS_UNIX
     struct SocketPair {
         int fd[2]{-1, -1};
@@ -461,6 +471,94 @@ class DesktopTest final : public QObject
 {
     Q_OBJECT
   private slots:
+
+    void virtualDisplaySettings()
+    {
+        QSettings settings;
+        QCOMPARE(virtualDisplayMode(), VirtualDisplayMode::AutoWhenEmpty);
+        QCOMPARE(virtualDisplayPreferredSize(), QSize(1920, 1080));
+
+        for (const auto mode : {VirtualDisplayMode::AlwaysOnShare, VirtualDisplayMode::Disabled,
+                                VirtualDisplayMode::AutoWhenEmpty}) {
+            setVirtualDisplayMode(mode);
+            QCOMPARE(virtualDisplayMode(), mode);
+            QCOMPARE(settings.value("desktop/virtualDisplayMode").toInt(), int(mode));
+        }
+        settings.setValue("desktop/virtualDisplayMode", -1);
+        QCOMPARE(virtualDisplayMode(), VirtualDisplayMode::AutoWhenEmpty);
+        settings.remove("desktop/virtualDisplayMode");
+
+        for (const auto size : {QSize(1280, 720), QSize(2560, 1440), QSize(3840, 2160)}) {
+            setVirtualDisplayPreferredSize(size);
+            QCOMPARE(virtualDisplayPreferredSize(), size);
+            QCOMPARE(settings.value("desktop/virtualDisplayPreferredSize").toSize(), size);
+        }
+        settings.remove("desktop/virtualDisplayPreferredSize");
+    }
+
+    void virtualDisplayInvalidSize_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("small-width") << QSize(1279, 1080);
+        QTest::newRow("small-height") << QSize(1920, 719);
+        QTest::newRow("large-width") << QSize(3841, 2160);
+        QTest::newRow("large-height") << QSize(3840, 2161);
+        QTest::newRow("negative") << QSize(-1920, 1080);
+        QTest::newRow("invalid") << QSize();
+    }
+
+    void virtualDisplayInvalidSize()
+    {
+        QFETCH(QSize, size);
+        constexpr QSize defaultSize(1920, 1080);
+        QSettings settings;
+        constexpr auto key = "desktop/virtualDisplayPreferredSize";
+        settings.setValue(key, size);
+        QCOMPARE(virtualDisplayPreferredSize(), defaultSize);
+        setVirtualDisplayPreferredSize(size);
+        QCOMPARE(settings.value(key).toSize(), defaultSize);
+        QCOMPARE(virtualDisplayPreferredSize(), defaultSize);
+        settings.remove(key);
+    }
+
+#ifdef Q_OS_MACOS
+    void macVirtualDisplayDriverStatus()
+    {
+        const auto status = virtualDisplayDriverStatus();
+        QVERIFY2(status.supported && status.installed && !status.requiresInstall, qPrintable(status.detail));
+        QVERIFY(!status.detail.isEmpty());
+    }
+#endif
+
+    void offscreenShareSkipsVirtualDisplay()
+    {
+        if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+            QSKIP("此测试需要 Qt 离屏平台。");
+        setVirtualDisplayMode(VirtualDisplayMode::AlwaysOnShare);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        Discovery discovery(host.probe, {}, QStringLiteral("共享端"));
+        QWidget window;
+        QMenu settings(&window);
+        DesktopControls controls(host.session, discovery, &settings, &window);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 20, false));
+        QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
+        host.session.accept();
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        QCOMPARE(host.session.state(), DesktopSession::Sharing);
+        QVERIFY(host.session.displays().isEmpty());
+        QVERIFY(DesktopTransportTest::offscreenShareHasNoNativeResources(controls));
+        viewer.session.stop();
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
+        QVERIFY(DesktopTransportTest::offscreenShareHasNoNativeResources(controls));
+        QSettings().remove("desktop/virtualDisplayMode");
+    }
 
     void shortcutMapping_data()
     {
@@ -3171,9 +3269,18 @@ class DesktopTest final : public QObject
 };
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
-    if (app.arguments().size() == 3 && app.arguments()[1] == "--serve-fixture")
+    if (argc == 3 && QByteArrayView(argv[1]) == "--serve-fixture") {
+        QCoreApplication app(argc, argv);
         return servePeer(app, app.arguments()[2]);
+    }
+    QApplication app(argc, argv);
+    QTemporaryDir settings;
+    if (!settings.isValid())
+        return 2;
+    app.setOrganizationName(QStringLiteral("WWMM Desktop Tests"));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
     DesktopTest tests;
     return QTest::qExec(&tests, argc, argv);
 }

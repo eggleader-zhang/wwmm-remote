@@ -4,6 +4,7 @@
 #include "input_window.h"
 #include "transfer_bar.h"
 #include "video_packets.h"
+#include "virtual_display.h"
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -22,8 +23,11 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <iterator>
+#include <utility>
 #ifdef Q_OS_MACOS
 #include <CoreGraphics/CGDirectDisplay.h>
 #include <CoreGraphics/CGDisplayConfiguration.h>
@@ -35,6 +39,9 @@ namespace wwmm {
 namespace {
 constexpr quint8 leftControl = 224, leftGui = 227, tab = 43;
 constexpr auto videoFormatSetting = "desktop/videoFormat";
+constexpr auto virtualDisplayStartedEmpty = "startedWithoutDisplays";
+constexpr int virtualDisplayWaitLimit = 25;
+constexpr int captureFailureLimit = 10;
 
 struct VideoFormatPreference {
     VideoCodec codec;
@@ -310,6 +317,7 @@ struct DesktopControls::Callbacks {
     std::atomic_int queued{0}, presented{0};
     std::atomic<quint32> displayedStamp{0};
     std::optional<quint32> receivedStamp, capturedStamp;
+    bool captureFailed = false;
     std::atomic_bool needsIdr{false}, firstPicture{true};
     std::atomic_uint formatGeneration{0};
     int failedFrameRate = 0;
@@ -488,6 +496,12 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     connect(qApp, &QGuiApplication::screenRemoved, this, topologyChanged);
     connect(qApp, &QGuiApplication::primaryScreenChanged, this, topologyChanged);
     connect(&topology_, &QTimer::timeout, this, &DesktopControls::updateHostDisplays);
+    virtualDisplayWait_.setInterval(150);
+    virtualDisplayWait_.setTimerType(Qt::PreciseTimer);
+    connect(&virtualDisplayWait_, &QTimer::timeout, this, [this] {
+        ++virtualDisplayWaitAttempts_;
+        updateHostDisplays();
+    });
     settleMotion_.setSingleShot(true);
     settleMotion_.setInterval(180);
     connect(&settleMotion_, &QTimer::timeout, this, [this] {
@@ -597,6 +611,7 @@ void DesktopControls::retireMedia(bool keepInput)
     frameTimer_.stop();
     presentedFps_ = 0;
     focusPending_ = false;
+    captureError_.reset();
     if (callbacks_) {
         QMutexLocker lock(&callbacks_->mutex);
         callbacks_->target = nullptr;
@@ -665,6 +680,16 @@ void DesktopControls::endMedia(bool keepViewer)
 {
     closeSound();
     retireMedia();
+    captureFailures_ = 0;
+    virtualDisplayWait_.stop();
+    virtualDisplayWaitAttempts_ = 0;
+    virtualDisplayAttempted_ = false;
+    virtualDisplayError_.clear();
+    if (virtualDisplay_) {
+        virtualDisplay_->destroy();
+        virtualDisplay_.reset();
+    }
+    sleepGuard_.reset();
     topology_.stop();
     viewerCursorShape_.reset();
     viewerHasPicture_ = false;
@@ -778,9 +803,14 @@ void DesktopControls::updateState()
 {
     const auto s = session_.state();
     const bool control = session_.interactive();
-    if (s != DesktopSession::Sharing && privacyBar_) {
-        privacyBar_->hide();
-        privacyBar_.release()->deleteLater();
+    if (s != DesktopSession::Sharing) {
+        const bool wasSharing = bool(privacyBar_);
+        if (privacyBar_) {
+            privacyBar_->hide();
+            privacyBar_.release()->deleteLater();
+        }
+        if (wasSharing || s == DesktopSession::Idle || s == DesktopSession::Interrupted)
+            endMedia(s == DesktopSession::Interrupted);
     }
     setVisible(s != DesktopSession::Idle);
     yes_->setVisible(s == DesktopSession::Requested);
@@ -794,10 +824,8 @@ void DesktopControls::updateState()
     const auto name = session_.peerName();
     switch (s) {
     case DesktopSession::Idle:
-        endMedia();
         break;
     case DesktopSession::Interrupted:
-        endMedia(true);
         label_->setText(tr("与 %1 的会话已中断。").arg(name));
         updateReconnect();
         break;
@@ -823,8 +851,12 @@ void DesktopControls::updateState()
         break;
     }
     case DesktopSession::Sharing:
-        if (!privacyBar_)
+        if (!privacyBar_) {
+            if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+                sleepGuard_ = createShareSleepGuard();
             privacyBar_ = std::make_unique<HostPrivacyBar>(session_);
+            label_->setText(tr("正在准备共享桌面…"));
+        }
         updateSound();
         if (control && session_.extended())
             addTransferBar();
@@ -867,11 +899,82 @@ void DesktopControls::addTransferBar()
         column_->addWidget(transfer_);
 }
 
+bool DesktopControls::startVirtualDisplay()
+{
+    // 一次共享只尝试创建一次，避免失败或超时引起的拓扑变化反复创建虚拟屏。
+    virtualDisplayAttempted_ = true;
+    const auto status = virtualDisplayDriverStatus();
+    if (!status.supported || !status.installed) {
+        virtualDisplayError_ = status.requiresInstall
+            ? tr("%1 请前往「本机 → 设置 → 虚拟显示器」安装驱动。").arg(status.detail)
+            : tr("%1 请接入显示器后重新共享。").arg(status.detail);
+        return false;
+    }
+    const auto size = virtualDisplayPreferredSize();
+    const VirtualDisplayConfig config{size.width(), size.height(), session_.frameRate() >= 120 ? 120 : 60, false};
+    virtualDisplay_ = createVirtualDisplayController();
+    if (!virtualDisplay_->create(config, &virtualDisplayError_)) {
+        virtualDisplay_.reset();
+        return false;
+    }
+    virtualDisplayWait_.start();
+    return true;
+}
+
 void DesktopControls::updateHostDisplays()
 {
-    // 离屏环境仍显示共享状态，跳过系统录屏与权限请求。
-    if (QGuiApplication::platformName() != "offscreen")
-        session_.updateHostDisplays(desktopDisplays());
+    if (session_.state() != DesktopSession::Sharing)
+        return;
+    // 离屏测试只走共享协议和界面，跳过系统采集与虚拟显示器。
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
+        if (privacyBar_)
+            privacyBar_->placeOnScreen(QGuiApplication::primaryScreen());
+        return;
+    }
+
+    auto displays = desktopDisplays();
+    const auto mode = virtualDisplayMode();
+    const bool wantsVirtualDisplay = mode == VirtualDisplayMode::AlwaysOnShare ||
+                                     (mode == VirtualDisplayMode::AutoWhenEmpty && displays.isEmpty());
+    const auto virtualId = virtualDisplay_ && virtualDisplay_->isActive() ? virtualDisplay_->displayId() : 0;
+    const auto virtualScreen = virtualId
+        ? std::find_if(displays.begin(), displays.end(), [virtualId](const auto &d) { return d.id == virtualId; })
+        : displays.end();
+    if (virtualDisplayWait_.isActive()) {
+        // 无屏主机可以先用已出现的屏幕，Windows 可能稍后才识别虚拟屏的句柄。
+        const bool appearedOnHeadlessHost = !virtualId && !displays.isEmpty() &&
+            virtualDisplayWait_.property(virtualDisplayStartedEmpty).toBool();
+        const bool ready = virtualDisplay_->isActive() && (virtualScreen != displays.end() || appearedOnHeadlessHost);
+        if (!ready && virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit)
+            return;
+        virtualDisplayWait_.stop();
+        virtualDisplayWaitAttempts_ = 0;
+        if (!ready) {
+            virtualDisplay_->destroy();
+            virtualDisplay_.reset();
+        }
+    } else if (wantsVirtualDisplay && !virtualDisplayAttempted_ && startVirtualDisplay()) {
+        virtualDisplayWait_.setProperty(virtualDisplayStartedEmpty, displays.isEmpty());
+        return;
+    }
+    if (displays.isEmpty() && wantsVirtualDisplay && !virtualDisplayError_.isEmpty()) {
+        const auto reason = virtualDisplayError_;
+        return session_.stop(reason);
+    }
+
+    if (mode == VirtualDisplayMode::AlwaysOnShare && !session_.displayId() && virtualScreen != displays.end()) {
+        // 首次选屏时锁定虚拟屏，随后发布完整拓扑，保留手动切换和已保存的物理屏偏好。
+        std::rotate(displays.begin(), virtualScreen, std::next(virtualScreen));
+        session_.updateHostDisplays({displays.first()});
+    }
+    // 先更新拓扑，让原屏幕消失时正常切屏。仍使用原采集时再按现有策略恢复视频。
+    const bool restart = captureError_ && session_.extended() && displays != session_.displays();
+    session_.updateHostDisplays(std::move(displays), restart);
+    if (captureError_) {
+        const auto error = *std::exchange(captureError_, std::nullopt);
+        if (++captureFailures_ >= captureFailureLimit || !session_.recoverVideo(error))
+            session_.stop(error);
+    }
     if (privacyBar_)
         privacyBar_->placeOnScreen(screenForDisplay(session_.displayId()));
 }
@@ -895,10 +998,10 @@ void DesktopControls::switchDisplay(bool formatOnly)
     }
     retireMedia(formatOnly);
     if (session_.state() == DesktopSession::Sharing) {
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            return;
         if (privacyBar_)
             privacyBar_->placeOnScreen(screenForDisplay(session_.displayId()));
-        if (QGuiApplication::platformName() == "offscreen")
-            return;
         QString name;
         for (const auto &d : session_.displays())
             if (d.id == session_.displayId())
@@ -970,6 +1073,7 @@ void DesktopControls::startCapture()
                 gate->needsIdr = false;
             Callbacks::post(gate, [gate, data = std::move(data), stamp, key](DesktopControls *ui) mutable {
                 --gate->queued;
+                ui->captureFailures_ = 0;
                 if (ui->session_.quality() != VideoQuality::FullHD && gate->capturedStamp &&
                     quint32(stamp - *gate->capturedStamp) < 9000)
                     ui->settleMotion_.start();
@@ -979,16 +1083,13 @@ void DesktopControls::startCapture()
         },
         [gate](QString error) {
             Callbacks::post(gate, [gate, error](DesktopControls *ui) {
-                if (ui->session_.reduceFrameRate() || ui->session_.reduceVideoFormat(error))
+                if (std::exchange(gate->captureFailed, true))
                     return;
                 QTimer::singleShot(280, ui, [ui, gate, error] {
                     if (ui->callbacks_ != gate)
                         return;
-                    const auto displays = desktopDisplays();
-                    if (ui->session_.extended() && displays != ui->session_.displays())
-                        ui->session_.updateHostDisplays(displays, true);
-                    else if (!ui->session_.recoverVideo(error))
-                        ui->session_.stop(error);
+                    ui->captureError_ = error;
+                    ui->updateHostDisplays();
                 });
             });
         },

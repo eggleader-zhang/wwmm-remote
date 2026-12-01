@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 1.7.11 LANGUAGES C CXX)
+project(WWMMRemote VERSION 2.0.0 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -54,6 +54,7 @@ add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/device
     src/auto_start.cpp src/auto_start.h
     src/desktop_tray.cpp src/desktop_tray.h
     src/desktop_update.cpp src/desktop_update.h
+    src/virtual_display.cpp src/virtual_display.h
     src/desktop_controls.cpp src/desktop_controls.h src/desktop_viewer.cpp src/desktop_viewer.h
     src/input_window.cpp src/input_window.h src/transfer_bar.cpp src/transfer_bar.h src/clipboard_images.cpp src/clipboard_images.h)
 target_link_libraries(wwmm_widgets PUBLIC wwmm_lan Qt6::Widgets)
@@ -63,19 +64,19 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD 20)
     add_library(wwmm_native STATIC platform/macos/video_encoder.mm platform/macos/video_decoder.mm
         platform/macos/capture.mm platform/macos/player.mm platform/macos/input.mm platform/macos/audio.mm
-        platform/macos/dock_policy.mm)
+        platform/macos/dock_policy.mm platform/macos/virtual_display.mm)
     set_target_properties(wwmm_native PROPERTIES OBJCXX_STANDARD 20)
     target_compile_options(wwmm_native PRIVATE -fobjc-arc)
     target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui "-framework ScreenCaptureKit" "-framework VideoToolbox"
         "-framework CoreMedia" "-framework CoreVideo" "-framework CoreGraphics" "-framework Metal" "-framework QuartzCore" "-framework AppKit"
-        "-framework ApplicationServices" "-framework Carbon" "-framework AudioToolbox" "-framework ColorSync")
+        "-framework ApplicationServices" "-framework Carbon" "-framework AudioToolbox" "-framework ColorSync" "-framework IOKit")
 elseif(WIN32)
     target_sources(wwmm_widgets PRIVATE platform/windows/keyboard_grab.cpp)
     target_link_libraries(wwmm_widgets PRIVATE user32 advapi32)
     add_library(wwmm_native STATIC platform/windows/desktop.cpp platform/windows/graphics_capture.cpp
-        platform/windows/pointer.cpp platform/windows/input.cpp platform/windows/audio.cpp)
+        platform/windows/pointer.cpp platform/windows/input.cpp platform/windows/audio.cpp platform/windows/virtual_display.cpp)
     target_compile_definitions(wwmm_native PRIVATE NOMINMAX)
-    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui d3d11 d3dcompiler dxgi dxguid gdi32 mfplat mf mfuuid ole32 oleaut32 runtimeobject shcore strmiids user32 wmcodecdspuuid)
+    target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui d3d11 d3dcompiler dxgi dxguid gdi32 mfplat mf mfuuid ole32 oleaut32 runtimeobject shcore strmiids user32 wmcodecdspuuid setupapi powrprof shell32 advapi32)
     if(MSVC)
         target_link_libraries(wwmm_native PRIVATE windowsapp)
     endif()
@@ -87,6 +88,23 @@ qt_add_resources(wwmm_widgets "app_icons" PREFIX "/icons" BASE platform/icons
     FILES platform/icons/wwmm.png platform/icons/menubar.png platform/icons/menubar@2x.png)
 if(WIN32)
     enable_language(RC)
+    add_executable(wwmm_vdd_setup platform/windows/vdd_setup.cpp)
+    set_target_properties(wwmm_vdd_setup PROPERTIES OUTPUT_NAME "wwmm-vdd-setup" AUTOMOC OFF AUTOUIC OFF)
+    target_compile_definitions(wwmm_vdd_setup PRIVATE UNICODE _UNICODE NOMINMAX)
+    target_link_libraries(wwmm_vdd_setup PRIVATE setupapi newdev cfgmgr32 crypt32 wintrust advapi32 ole32)
+    set(vdd_setup_manifest "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/vdd_setup.manifest")
+    if(MSVC)
+        target_sources(wwmm_vdd_setup PRIVATE "${vdd_setup_manifest}")
+        target_link_options(wwmm_vdd_setup PRIVATE /MANIFESTUAC:NO)
+        set_property(TARGET wwmm_vdd_setup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    else()
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wwmm-vdd-setup.rc" CONTENT "1 24 \"${vdd_setup_manifest}\"\n")
+        target_sources(wwmm_vdd_setup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/wwmm-vdd-setup.rc")
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/wwmm-vdd-setup.rc" APPEND PROPERTY
+            OBJECT_DEPENDS "${vdd_setup_manifest}")
+        target_link_options(wwmm_vdd_setup PRIVATE -municode)
+    endif()
+    install(TARGETS wwmm_vdd_setup RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
     configure_file(platform/windows/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/wwmm-version.rc" @ONLY)
     target_sources(wwmm_remote PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/wwmm-version.rc")
     set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/wwmm-version.rc" APPEND PROPERTY

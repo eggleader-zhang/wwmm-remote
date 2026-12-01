@@ -10,25 +10,14 @@ import subprocess
 import tempfile
 import zipfile
 
-from release_sign import apple_identity, apple_sign, notarize, windows_sign
+from release_sign import apple_identity, apple_sign, notarize, windows_sign, windows_vdd_sign
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "WWMM Remote"
 APP = NAME + ".app"
-# Thin/fat Mach-O magic bytes in either byte order.
-MACH = {
-    bytes.fromhex(s)
-    for s in (
-        "feedface",
-        "cefaedfe",
-        "feedfacf",
-        "cffaedfe",
-        "cafebabe",
-        "bebafeca",
-        "cafebabf",
-        "bfbafeca",
-    )
-}
+# 单架构和多架构 Mach-O 的魔数，涵盖两种字节序。
+FAT_MACH = {bytes.fromhex(s) for s in ("cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
+MACH = FAT_MACH | {bytes.fromhex(s) for s in ("feedface", "cefaedfe", "feedfacf", "cffaedfe")}
 
 
 def run(*args, cwd=None, capture=False, env=None):
@@ -72,40 +61,37 @@ def helper_notices(notices, env):
                 shutil.copyfile(f, out)
 
 
-def macho(path):
+def macho_magic(path):
     if path.is_symlink() or not path.is_file():
-        return False
+        return b""
     with path.open("rb") as f:
-        return f.read(4) in MACH
+        return f.read(4)
 
 
-def mac_payload(inputs, work, version):
-    apps = []
-    for arch in ("arm64", "x86_64"):
-        target = work / arch
-        run("ditto", "-x", "-k", next(inputs.rglob(f"*-macos-{arch}.zip")), target)
-        apps.append(target / APP)
+def mac_payload(inputs, work):
     app = work / "image" / APP
     app.parent.mkdir()
-    run("ditto", apps[0], app)
-    paths = {p.relative_to(apps[0]) for p in apps[0].rglob("*") if macho(p)}
-    if paths != {p.relative_to(apps[1]) for p in apps[1].rglob("*") if macho(p)}:
-        raise ValueError("Native bundles contain different sets of Mach-O files")
-    for rel in sorted(paths):
-        slices = []
-        for idx, arch in enumerate(("arm64", "x86_64")):
-            source = apps[idx] / rel
-            if run("lipo", "-archs", source, capture=True).strip() != arch:
-                thin = work / ("thin-" + arch)
-                run("lipo", source, "-thin", arch, "-output", thin)
-                source = thin
-            slices.append(source)
-        run("lipo", "-create", *slices, "-output", app / rel)
-        if set(run("lipo", "-archs", app / rel, capture=True).split()) != {"arm64", "x86_64"}:
-            raise ValueError(f"Missing native slice in {rel}")
+    run("ditto", "-x", "-k", next(inputs.rglob("*-macos-arm64.zip")), app.parent)
+    if app.is_symlink() or not app.is_dir():
+        raise FileNotFoundError(app)
+    paths = []
+    with tempfile.TemporaryDirectory(dir=work) as temp:
+        thin = Path(temp) / "thin"
+        for path in sorted(app.rglob("*")):
+            magic = macho_magic(path)
+            if magic not in MACH:
+                continue
+            if magic in FAT_MACH:
+                run("lipo", path, "-thin", "arm64", "-output", thin)
+                shutil.copymode(path, thin)
+                thin.replace(path)
+            actual = run("lipo", "-archs", path, capture=True).strip()
+            if actual != "arm64":
+                raise ValueError(f"Expected arm64 Mach-O in {path.relative_to(app)}, found {actual}")
+            paths.append(path)
     with apple_identity() as (identity, opts, auth):
-        for p in sorted(paths):
-            apple_sign(app / p, identity, opts)
+        for p in paths:
+            apple_sign(p, identity, opts)
         bundles = [
             p
             for p in app.rglob("*")
@@ -113,7 +99,7 @@ def mac_payload(inputs, work, version):
         ]
         for p in sorted(bundles, key=lambda f: len(f.parts), reverse=True) + [app]:
             apple_sign(p, identity, opts)
-        run("codesign", "--verify", "--deep", "--strict", "--all-architectures", app)
+        run("codesign", "--verify", "--deep", "--strict", app)
         notarize(app, auth)
     os.symlink("/Applications", app.parent / "Applications")
     helper = app / "Contents/Helpers/wwmm-update"
@@ -130,16 +116,28 @@ def inno_tool():
 
 
 def win_payload(inputs, work, version):
-    dirs = []
-    for arch in ("x64", "arm64"):
-        with zipfile.ZipFile(next(inputs.rglob(f"*-windows-{arch}.zip"))) as z:
-            z.extractall(work / arch)
-        d = work / arch / NAME
-        for exe in (d / (NAME + ".exe"), d / "wwmm-update.exe"):
-            windows_sign(exe)
-        dirs.append(d)
+    target = work / "x64"
+    payload = target / NAME
+    vdd = payload / "vdd"
+    certificate = vdd / "wwmmvdd.cer"
+    certificate.unlink(missing_ok=True)
+    with zipfile.ZipFile(next(inputs.rglob("*-windows-x64.zip"))) as z:
+        z.extractall(target)
+    windows_vdd_sign(vdd)
+    setup = payload / "wwmm-vdd-setup.exe"
+    if certificate.is_file():
+        # 在应用签名前绑定驱动证书，避免提权工具信任用户目录中被替换的证书。
+        marker = b"WWMM-VDD-SHA256="
+        placeholder = marker + b"0" * 64
+        executable = setup.read_bytes()
+        if executable.count(placeholder) != 1:
+            raise ValueError("驱动安装工具中找不到唯一的证书指纹字段")
+        fingerprint = hashlib.sha256(certificate.read_bytes()).hexdigest().encode("ascii")
+        setup.write_bytes(executable.replace(placeholder, marker + fingerprint))
+    for exe in (payload / (NAME + ".exe"), payload / "wwmm-update.exe", setup):
+        windows_sign(exe)
     iscc = inno_tool()
-    # Older runner images omit the official Chinese message file. Install the pinned upstream translation.
+    # 某些构建机缺少官方简体中文语言文件，使用固定版本的上游翻译。
     lang = Path(iscc).parent / "Languages/ChineseSimplified.isl"
     script = (ROOT / "installer/windows/setup.iss").read_text(encoding="utf-8-sig")
     if not lang.exists():
@@ -161,8 +159,7 @@ def win_payload(inputs, work, version):
         "/Qp",
         f"/DAppVersion={version}",
         f"/DBuildNumber={os.environ['GITHUB_RUN_NUMBER']}",
-        f"/DX64={dirs[0]}",
-        f"/DArm={dirs[1]}",
+        f"/DX64={payload}",
         f"/DOutput={work}",
         f"/DAppIcon={ROOT/'platform/icons/WWMM.ico'}",
         iss,
@@ -175,7 +172,7 @@ def win_payload(inputs, work, version):
 
 def prepare(platform, inputs, work, version):
     work.mkdir(parents=True, exist_ok=True)
-    sha = mac_payload(inputs, work, version) if platform == "darwin" else win_payload(inputs, work, version)
+    sha = mac_payload(inputs, work) if platform == "darwin" else win_payload(inputs, work, version)
     receipt = {
         "Product": "dev.wwmm.remote",
         "Platform": platform,

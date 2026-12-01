@@ -1,0 +1,53 @@
+#pragma once
+#include <QSize>
+#include <QString>
+#include <memory>
+
+namespace wwmm {
+enum class VirtualDisplayMode { Disabled, AutoWhenEmpty, AlwaysOnShare };
+
+struct VirtualDisplayConfig {
+    int width = 1920;
+    int height = 1080;
+    int refreshHz = 60;
+    bool hiDPI = false;
+};
+
+struct VirtualDisplayDriverStatus {
+    bool supported = false;
+    bool installed = false;
+    bool requiresInstall = false;
+    QString detail;
+};
+
+VirtualDisplayMode virtualDisplayMode();
+void setVirtualDisplayMode(VirtualDisplayMode mode);
+QSize virtualDisplayPreferredSize();
+void setVirtualDisplayPreferredSize(QSize size);
+
+VirtualDisplayDriverStatus virtualDisplayDriverStatus();
+bool installVirtualDisplayDriver(QString *error = nullptr);
+bool uninstallVirtualDisplayDriver(QString *error = nullptr);
+bool hasLaptopBattery();
+bool isClamshellKeepAwakeEnabled();
+bool setClamshellKeepAwakeEnabled(bool enabled, QString *error = nullptr);
+
+class VirtualDisplayController {
+  public:
+    virtual ~VirtualDisplayController() = default;
+    virtual bool isActive() const = 0;
+    virtual quint64 displayId() const = 0;
+    virtual bool create(const VirtualDisplayConfig &config, QString *error = nullptr) = 0;
+    virtual void destroy() = 0;
+};
+
+std::unique_ptr<VirtualDisplayController> createVirtualDisplayController();
+
+class ShareSleepGuard {
+  public:
+    virtual ~ShareSleepGuard() = default;
+};
+
+// Windows 的休眠请求归属于调用线程，共享守卫须在同一线程创建和销毁。
+std::unique_ptr<ShareSleepGuard> createShareSleepGuard();
+} // 命名空间 wwmm

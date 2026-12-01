@@ -8,16 +8,14 @@ import subprocess
 VERSION = "6.12.1"
 ROOT = "https://download.qt.io/online/qtsdkrepository"
 MAC_KIT = "mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64"
-WIN_KIT = "windows_x86/desktop/qt6_6121/qt6_6121_{kit}/qt.qt6.6121.win64_{kit}"
-WIN_BASE = "6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2"
+WIN_KIT = "windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64"
+WIN_BASE = "6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
 MAC_BASE = "6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z"
 
 SDK = {
     "macos": (f"{MAC_KIT}/{MAC_BASE}", "e62976c77ce878b1aa04eac204a5e77eafe08cba7aae7fbf545f00b7df12978c"),
-    "windows-x64": (f"{WIN_KIT.format(kit='msvc2022_64')}/{WIN_BASE}-X86_64.7z",
+    "windows-x64": (f"{WIN_KIT}/{WIN_BASE}",
                     "7e96dac9569f350c4e328be9f4a53ed18175ebfeec3e997cdd16832582ceb71e"),
-    "windows-arm64": (f"{WIN_KIT.format(kit='msvc2022_arm64_cross_compiled')}/{WIN_BASE}-ARM64.7z",
-                      "27e47d61aeb15735916cad1238ea2419111896dff0575ebdc1ad7e001a0862e3"),
 }
 LICENSES = {
     "LGPL-3.0-only.txt": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
@@ -34,7 +32,7 @@ def download(url, output, expected):
 
 
 def install_sdk(target, directory):
-    key = "macos" if target.startswith("macos-") else target
+    key = "macos" if target == "macos-arm64" else target
     path, digest = SDK[key]
     directory.mkdir(parents=True, exist_ok=True)
     archive = directory / f"qt-{VERSION}-{key}.7z"
