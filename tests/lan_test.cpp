@@ -22,6 +22,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTest>
+#include <algorithm>
 #ifndef Q_OS_WIN
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -116,6 +117,48 @@ private slots:
         }
     }
 
+    void directLinkMediumPreference()
+    {
+        const LanAddress wifi{QHostAddress("192.168.0.20"), 23, 4, "en0", false, LanMedium::Wifi};
+        const LanAddress ethernet{QHostAddress("192.168.1.20"), 23, 14, "en14", false, LanMedium::Ethernet};
+        const LanAddress tunnel{QHostAddress("192.168.0.21"), 23, 2, "utun1", true, LanMedium::Tunnel};
+        const QHostAddress peer("192.168.1.42");
+        QCOMPARE(selectLink(peer, {wifi, ethernet, tunnel}), std::optional(ethernet));
+        QCOMPARE(selectLink(peer, {ethernet, wifi}), std::optional(ethernet));
+        QCOMPARE(selectLink(peer, {tunnel, wifi}), std::optional(wifi));
+
+        auto secondWifi = wifi;
+        secondWifi.interfaceIndex = 7;
+        QVERIFY(!selectLink(peer, {wifi, secondWifi}));
+        QCOMPARE(selectLink(peer, {wifi, secondWifi, ethernet}), std::optional(ethernet));
+        auto secondEthernet = ethernet;
+        secondEthernet.interfaceIndex = 15;
+        QVERIFY(!selectLink(peer, {ethernet, wifi, secondEthernet}));
+
+        auto narrower = wifi;
+        narrower.address = QHostAddress("192.168.1.30");
+        narrower.prefixLength = 24;
+        QCOMPARE(selectLink(peer, {ethernet, narrower}), std::optional(narrower));
+    }
+
+    void lanAddressOrdering()
+    {
+        const LanAddress firstEth{QHostAddress("192.168.1.20"), 24, 5, "en5", false, LanMedium::Ethernet};
+        const LanAddress secondEth{QHostAddress("192.168.1.3"), 24, 5, "en5", false, LanMedium::Ethernet};
+        const LanAddress thirdEth{QHostAddress("192.168.1.2"), 24, 14, "en14", false, LanMedium::Ethernet};
+        const LanAddress wifi{QHostAddress("192.168.1.4"), 24, 4, "en0", false, LanMedium::Wifi};
+        const LanAddress tunnel{QHostAddress("100.64.1.8"), 32, 3, "utun1", true, LanMedium::Tunnel};
+        const LanAddress unknown{QHostAddress("10.0.1.15"), 24, 2, "virtual"};
+        const LanAddress ipv6{QHostAddress("fd00::20"), 64, 5, "en5", false, LanMedium::Ethernet};
+        QList<LanAddress> links{ipv6, tunnel, thirdEth, unknown, secondEth, wifi, firstEth};
+        std::sort(links.begin(), links.end(), preferLanAddress);
+        QCOMPARE(links, (QList{firstEth, secondEth, thirdEth, wifi, tunnel, unknown, ipv6}));
+        for (auto scope : {NetworkScope::DirectLinkOnly, NetworkScope::PrivateRouted}) {
+            const auto current = systemLanAddresses(scope);
+            QVERIFY(std::is_sorted(current.cbegin(), current.cend(), preferLanAddress));
+        }
+    }
+
     void wireFormat()
     {
         const QByteArray nonce = QByteArray::fromHex("00112233445566778899aabbccddeeff");
@@ -207,6 +250,17 @@ private slots:
         QVERIFY(!selectLink(QHostAddress("192.168.1.42"), {lan, other, vpn}, routed));
         QVERIFY(!selectLink(QHostAddress("10.0.2.30"), {lan, other}, routed));
         QVERIFY(!selectLink(QHostAddress("10.0.2.30"), {other, lan}, routed));
+
+        auto ethernet = lan;
+        ethernet.medium = LanMedium::Ethernet;
+        const LanAddress wifi{QHostAddress("10.0.1.20"), 24, 2, "en1", false, LanMedium::Wifi};
+        const QHostAddress routedPeer("10.0.2.30");
+        QVERIFY(!selectLink(routedPeer, {wifi, ethernet}));
+        QCOMPARE(selectLink(routedPeer, {wifi, ethernet}, routed), std::optional(ethernet));
+        QCOMPARE(selectLink(routedPeer, {ethernet, wifi}, routed), std::optional(ethernet));
+        auto tunnel = vpn;
+        tunnel.medium = LanMedium::Tunnel;
+        QCOMPARE(selectLink(QHostAddress("100.64.1.2"), {ethernet, wifi, tunnel}, routed), std::optional(tunnel));
 
         const LanAddress ula{QHostAddress("fd11:22::1"), 64, 4, "en0"};
         const LanAddress tail{QHostAddress("fd7a:115c:a1e0::5"), 128, 8, "utun2", true};

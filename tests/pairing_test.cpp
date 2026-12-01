@@ -405,6 +405,14 @@ void runKeyboardTestOnOwnDesktop()
 } // namespace
 
 namespace wwmm {
+struct DiscoveryTestAccess {
+    static QList<Advertisement> advertisements(Discovery &discovery, const LocalEndpoint &local)
+    {
+        discovery.listening_ = {local};
+        return discovery.advertisements();
+    }
+};
+
 struct DesktopTransportTest {
     static void startCursorSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
                                    const QByteArray &peer)
@@ -615,6 +623,65 @@ class PairTest : public QObject
         QVERIFY(find.devices().isEmpty());
         a.probe.setReceiving(false);
         QVERIFY(bus->advertisements.isEmpty());
+    }
+
+    void discoveryLinkAdvertisements_data()
+    {
+        QTest::addColumn<LanMedium>("medium");
+        QTest::addColumn<QString>("hint");
+        QTest::newRow("ethernet") << LanMedium::Ethernet << QStringLiteral("eth");
+        QTest::newRow("wifi") << LanMedium::Wifi << QStringLiteral("wifi");
+        QTest::newRow("tunnel") << LanMedium::Tunnel << QStringLiteral("tun");
+        QTest::newRow("unknown") << LanMedium::Unknown << QString{};
+    }
+
+    void discoveryLinkAdvertisements()
+    {
+        QFETCH(LanMedium, medium);
+        QFETCH(QString, hint);
+        const LanAddress link{QHostAddress("192.168.1.20"), 24, 4, "test", medium == LanMedium::Tunnel, medium};
+        LanProbe probe([link] { return QList{link}; }, 0);
+        Discovery discovery(probe, QByteArray(32, 'a'), "本机", [](QObject *p) { return new FakeDns(p); });
+        const auto ads = DiscoveryTestAccess::advertisements(discovery, {link, defaultProbePort});
+        QCOMPARE(ads.size(), 1);
+        const auto &fields = ads.first().fields;
+        QCOMPARE(fields.contains("link"), !hint.isEmpty());
+        QCOMPARE(fields.value("link"), hint);
+    }
+
+    void discoveryLinkPreference()
+    {
+        const LanAddress wifi{QHostAddress("192.168.0.20"), 23, 4, "en0", false, LanMedium::Wifi};
+        const LanAddress ethernet{QHostAddress("192.168.1.20"), 23, 14, "en14", false, LanMedium::Ethernet};
+        LanProbe probe([&] { return QList{wifi, ethernet}; }, 0);
+        FakeDns *bus = nullptr;
+        Discovery discovery(probe, QByteArray(32, 'a'), "本机", [&](QObject *p) { return bus = new FakeDns(p); });
+        const QByteArray key(32, 'b');
+        auto publish = [&](const LanAddress &link, const QString &instance, const QString &address,
+                           const QString &hint) {
+            ServiceFields fields{{"v", "2"}, {"pk", QString::fromLatin1(key.toHex())}, {"name", "UGVlcg"},
+                                 {"os", "Windows"}, {"addr", address}, {"desk", "3"}, {"input", "1"}};
+            if (!hint.isEmpty())
+                fields.insert("link", hint);
+            emit bus->resolved(link.interfaceIndex, instance, defaultProbePort, fields);
+        };
+        publish(wifi, "a-wifi", "192.168.0.30", "wifi");
+        QCOMPARE(discovery.devicesByKey().value(key).peerMedium, LanMedium::Wifi);
+        publish(wifi, "z-eth", "192.168.1.30", "eth");
+        QCOMPARE(discovery.devicesByKey().size(), 1);
+        QCOMPARE(discovery.devicesByKey().value(key).peerMedium, LanMedium::Ethernet);
+        QCOMPARE(discovery.devicesByKey().value(key).endpoint.address, QHostAddress("192.168.1.30"));
+
+        publish(ethernet, "wired", "192.168.1.31", "tun");
+        QCOMPARE(discovery.devicesByKey().value(key).link, wifi);
+        publish(ethernet, "wired", "192.168.1.31", "eth");
+        QCOMPARE(discovery.devicesByKey().value(key).link, ethernet);
+
+        emit bus->removed(wifi.interfaceIndex, "z-eth");
+        publish(wifi, "a-wifi", "192.168.0.30", {});
+        publish(ethernet, "wired", "192.168.1.31", {});
+        QCOMPARE(discovery.devicesByKey().value(key).peerMedium, LanMedium::Unknown);
+        QCOMPARE(discovery.devicesByKey().value(key).link, ethernet);
     }
 
     void pairAndRetry()

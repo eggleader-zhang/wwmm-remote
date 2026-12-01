@@ -4,11 +4,14 @@
 #include <QMap>
 #include <QNetworkProxy>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QTimer>
 #include <QUdpSocket>
 #include <QtEndian>
+#include <algorithm>
 #include <array>
 #include <deque>
+#include <iterator>
 #include <utility>
 #include <srtp.h>
 #include "modules/pacing/interval_budget.h"
@@ -28,6 +31,21 @@ struct DefaultTrials : webrtc::FieldTrialsView {
 constexpr quint32 audioSsrc = 0x57415531;
 constexpr int historyMs = 100;
 constexpr size_t maxHistory = 1536;
+constexpr size_t maxRetransmits = 512;
+constexpr size_t estimatedPacketBytes = 1180;
+constexpr int refreshIntervalMs = 100;
+
+int pacingRateKbps(int bitrate)
+{
+    return std::max(15000, int(qint64(bitrate) * 5 / 2000));
+}
+
+struct QueuedFrame {
+    QByteArray annexB;
+    quint32 timestamp;
+    VideoCodec codec;
+    bool key;
+};
 struct CachedPacket {
     quint16 seq;
     qint64 sent;
@@ -74,7 +92,7 @@ struct VideoLink::Impl {
     bool sending;
     QUdpSocket udp;
     QTimer timer, audioTimer;
-    QTimer historyExpiry, statsTimer;
+    QTimer historyExpiry, refreshTimer, statsTimer;
     std::shared_ptr<AudioStream> audio;
     srtp_t audioContext = nullptr;
     quint16 audioSequence = quint16(QRandomGenerator::global()->generate());
@@ -87,6 +105,7 @@ struct VideoLink::Impl {
     DefaultTrials trials;
     webrtc::AimdRateControl rate{trials, true};
     int bitrate = videoBitrate, ceiling = videoBitrate;
+    VideoQuality quality = VideoQuality::FullHD;
     VideoCodec codec = VideoCodec::H264, deliveredCodec = VideoCodec::H264;
     VideoChroma chroma = VideoChroma::YUV420;
     bool backlogged = false;
@@ -97,20 +116,35 @@ struct VideoLink::Impl {
     QElapsedTimer statsClock;
     qint64 mediaBytes = 0, videoBytes = 0;
     quint32 statsExpected = 0, statsReceived = 0;
-    webrtc::IntervalBudget budget{140000, false};
+    webrtc::IntervalBudget budget{pacingRateKbps(videoBitrate), false};
     quint16 sequence = 0;
-    std::deque<QByteArray> pending;
+    std::deque<QueuedFrame> pendingFrames;
+    std::deque<QByteArray> pendingPackets;
+    std::deque<CachedPacket> retransmitQueue;
+    QSet<quint16> retransmitSequences;
     std::deque<CachedPacket> history;
     QList<Assembly> frames;
     std::optional<quint32> delivered;
     std::optional<quint16> nextSeq;
     bool needIdr = true, refreshAfterDrain = false;
-    std::optional<quint32> pendingIdr;
     qint64 lastTick = -4, lastPli = -200, lastRefresh = -200;
+    size_t pendingPacketCount() const
+    {
+        size_t count = pendingPackets.size() + retransmitQueue.size();
+        for (const auto &frame : pendingFrames)
+            count += (size_t(frame.annexB.size()) + estimatedPacketBytes - 1) / estimatedPacketBytes;
+        return count;
+    }
     void wake()
     {
         if (!timer.isActive())
             timer.start();
+    }
+    void stopPacing()
+    {
+        timer.stop();
+        if (!history.empty() && !historyExpiry.isActive())
+            historyExpiry.start(historyMs + 1);
     }
     ~Impl()
     {
@@ -144,8 +178,10 @@ VideoLink::VideoLink(bool sender, QObject *parent, quint16 initialSequence)
     p_->audioTimer.setInterval(10);
     connect(&p_->audioTimer, &QTimer::timeout, this, &VideoLink::pumpAudio);
     p_->timer.setTimerType(Qt::PreciseTimer);
-    p_->timer.setInterval(2);
+    p_->timer.setInterval(sender ? 1 : 2);
     connect(&p_->timer, &QTimer::timeout, this, &VideoLink::tick);
+    p_->refreshTimer.setSingleShot(true);
+    connect(&p_->refreshTimer, &QTimer::timeout, this, &VideoLink::tick);
     p_->statsTimer.setInterval(1000);
     connect(&p_->statsTimer, &QTimer::timeout, this, &VideoLink::sampleReception);
     connect(&p_->udp, &QUdpSocket::readyRead, this, &VideoLink::receive);
@@ -163,7 +199,7 @@ bool VideoLink::writeDatagram(const QByteArray &wire)
 
 VideoLink::BufferUsage VideoLink::bufferUsage() const
 {
-    BufferUsage usage{p_->pending.size(), p_->history.size(), p_->frames.size(), 0, 0};
+    BufferUsage usage{p_->pendingPacketCount(), p_->history.size(), p_->frames.size(), 0, 0};
     for (const auto &frame : std::as_const(p_->frames)) {
         usage.fragments += frame.parts.size();
         usage.bytes += frame.size;
@@ -189,8 +225,8 @@ quint16 VideoLink::openSocket(const LanAddress &link, NetworkScope scope)
         p_->udp.close();
         return 0;
     }
-    p_->udp.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 2 * 1024 * 1024);
-    p_->udp.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 512 * 1024);
+    p_->udp.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+    p_->udp.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 2 * 1024 * 1024);
     return p_->udp.localPort();
 }
 
@@ -220,22 +256,28 @@ bool VideoLink::connectPeer(const Endpoint &peer, const QByteArray &keys, const 
 void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, VideoCodec codec, VideoChroma chroma)
 {
     const auto ceiling = qualityBitrate(quality, fps, codec, chroma);
-    if (ceiling == p_->ceiling && codec == p_->codec && chroma == p_->chroma)
+    if (ceiling == p_->ceiling && quality == p_->quality && codec == p_->codec && chroma == p_->chroma)
         return;
     if (codec != p_->codec || chroma != p_->chroma)
         p_->history.clear();
+    p_->quality = quality;
     p_->codec = codec;
     p_->chroma = chroma;
     p_->ceiling = ceiling;
     p_->bitrate = keepEstimate ? std::min(p_->bitrate, ceiling) : ceiling;
     p_->rate.SetEstimate(webrtc::DataRate::BitsPerSec(p_->bitrate),
                          webrtc::Timestamp::Millis(nowMs()));
-    p_->budget.set_target_rate_kbps(std::max(40000, p_->bitrate * 7 / 1000));
-    p_->pending.clear();
-    p_->pendingIdr.reset();
+    p_->budget.set_target_rate_kbps(pacingRateKbps(p_->bitrate));
+    p_->pendingFrames.clear();
+    p_->pendingPackets.clear();
+    p_->retransmitQueue.clear();
+    p_->retransmitSequences.clear();
+    p_->refreshTimer.stop();
     p_->refreshAfterDrain = false;
     p_->needIdr = true;
     p_->backlogged = false;
+    if (p_->sending)
+        p_->stopPacing();
     emit bitrateChanged(p_->bitrate);
 }
 
@@ -252,8 +294,8 @@ void VideoLink::pumpAudio()
 {
     if (!p_->audio || !p_->audioContext)
         return;
-    // An old sound packet can be concealed on playback. It must not delay fresh screen data.
-    const bool congested = p_->pending.size() * 1200u > size_t(p_->bitrate / 400);
+    // 播放端可以掩蔽旧音频包的缺失，积压时优先发送新画面。
+    const bool congested = p_->pendingPacketCount() * 1200u > size_t(p_->bitrate / 400);
     for (int i = 0; i < 3; ++i) {
         auto next = p_->audio->take();
         if (!next)
@@ -282,36 +324,32 @@ void VideoLink::submit(const QByteArray &annexB, quint32 timestamp, VideoCodec c
         emit failed(tr("硬件编码器返回的画面与协商的视频格式不符。"), timestamp);
         return;
     }
-    // Limit queued motion to a short burst. Complete an in-flight reference picture before
-    // abandoning dependent pictures, otherwise a large 4K keyframe could be starved forever.
+    // 只丢尚未分配序号的帧，已经开始发送的帧必须完整发出。
     const size_t backlog = size_t(std::clamp(p_->bitrate / 24000, 80, 700));
-    if (p_->pending.size() > backlog) {
+    if (p_->pendingPacketCount() > backlog) {
+        auto &frames = p_->pendingFrames;
+        if (key) {
+            frames.clear();
+        } else {
+            // 保留最新的待发关键帧，避免后续增量帧把恢复点挤出队列。
+            while (!frames.empty() && !frames.back().key)
+                frames.pop_back();
+            if (!frames.empty())
+                frames.erase(frames.begin(), std::prev(frames.end()));
+        }
         p_->backlogged = true;
         p_->needIdr = true;
-        if (p_->pendingIdr) {
-            p_->refreshAfterDrain = true;
-            p_->wake();
-            return;
-        }
-        p_->pending.clear();
+        p_->refreshAfterDrain = true;
     }
     if (p_->needIdr && !key) {
         p_->refreshAfterDrain = true;
         p_->wake();
         return;
     }
-    auto packets = packetizeVideo(annexB, key, p_->sequence, timestamp, SRTP_MAX_TRAILER_LEN + 4, codec);
-    if (packets.isEmpty()) {
-        p_->needIdr = true;
-        emit keyframeNeeded();
-        return;
-    }
     p_->needIdr = false;
     p_->refreshAfterDrain = false;
-    if (key)
-        p_->pendingIdr = timestamp;
-    for (auto &packet : packets)
-        p_->pending.push_back(std::move(packet));
+    p_->refreshTimer.stop();
+    p_->pendingFrames.push_back({annexB, timestamp, codec, key});
     p_->wake();
     tick();
 }
@@ -327,13 +365,40 @@ void VideoLink::tick()
     }
     const auto delta = std::clamp<qint64>(now - p_->lastTick, 0, 4);
     p_->lastTick = now;
-    p_->budget.IncreaseBudget(delta);
-    while (!p_->pending.empty() && p_->budget.bytes_remaining() > 0) {
-        auto packet = std::move(p_->pending.front());
-        p_->pending.pop_front();
-        if (p_->pendingIdr && (quint8(packet[1]) & 0x80) &&
-            qFromBigEndian<quint32>(packet.constData() + 4) == *p_->pendingIdr)
-            p_->pendingIdr.reset();
+    if (delta > 0)
+        p_->budget.IncreaseBudget(delta);
+    while (!p_->retransmitQueue.empty()) {
+        const bool fresh = now - p_->retransmitQueue.front().sent <= historyMs;
+        if (fresh && !p_->budget.bytes_remaining())
+            break;
+        auto packet = std::move(p_->retransmitQueue.front());
+        p_->retransmitQueue.pop_front();
+        p_->retransmitSequences.remove(packet.seq);
+        if (fresh) {
+            p_->budget.UseBudget(size_t(packet.wire.size()));
+            writeDatagram(packet.wire);
+        }
+    }
+    while (p_->budget.bytes_remaining() > 0) {
+        if (p_->pendingPackets.empty()) {
+            if (p_->pendingFrames.empty())
+                break;
+            auto frame = std::move(p_->pendingFrames.front());
+            p_->pendingFrames.pop_front();
+            auto sequence = p_->sequence;
+            auto packets = packetizeVideo(frame.annexB, frame.key, sequence, frame.timestamp,
+                                          SRTP_MAX_TRAILER_LEN + 4, frame.codec);
+            if (packets.isEmpty()) {
+                p_->pendingFrames.clear();
+                p_->needIdr = p_->refreshAfterDrain = true;
+                break;
+            }
+            p_->sequence = sequence;
+            for (auto &packet : packets)
+                p_->pendingPackets.push_back(std::move(packet));
+        }
+        auto packet = std::move(p_->pendingPackets.front());
+        p_->pendingPackets.pop_front();
         if (!seal(p_->outbound, packet, false) || !writeDatagram(packet)) {
             emit transportLost(tr("无法发送局域网视频。"));
             return;
@@ -346,15 +411,18 @@ void VideoLink::tick()
     }
     while (!p_->history.empty() && now - p_->history.front().sent > historyMs)
         p_->history.pop_front();
-    if (p_->refreshAfterDrain && !p_->pendingIdr && now - p_->lastRefresh >= 100) {
-        p_->lastRefresh = now;
-        p_->refreshAfterDrain = false;
-        emit keyframeNeeded();
-    }
-    if (p_->pending.empty() && !p_->refreshAfterDrain) {
-        p_->timer.stop();
-        if (!p_->history.empty() && !p_->historyExpiry.isActive())
-            p_->historyExpiry.start(historyMs + 1);
+    if (p_->pendingPackets.empty() && p_->pendingFrames.empty() && p_->retransmitQueue.empty()) {
+        p_->stopPacing();
+        if (p_->refreshAfterDrain) {
+            const auto delay = refreshIntervalMs - (now - p_->lastRefresh);
+            if (delay > 0) {
+                p_->refreshTimer.start(int(delay));
+            } else {
+                p_->lastRefresh = now;
+                p_->refreshAfterDrain = false;
+                emit keyframeNeeded();
+            }
+        }
     }
 }
 
@@ -363,7 +431,7 @@ void VideoLink::receive()
     alignas(4) std::array<char, 1600> wire;
     QHostAddress source;
     quint16 port = 0;
-    for (int i = 0; i < 256 && p_->udp.hasPendingDatagrams(); ++i) {
+    for (int i = 0; i < 512 && p_->udp.hasPendingDatagrams(); ++i) {
         const int wireSize = int(p_->udp.readDatagram(wire.data(), wire.size(), &source, &port));
         if (port == p_->peer.port && source.isEqual(p_->peer.address, p_->scope == NetworkScope::PrivateRouted
                 ? QHostAddress::StrictConversion : QHostAddress::ConvertV4MappedToIPv4))
@@ -684,21 +752,31 @@ void VideoLink::onFeedback(QByteArrayView data)
             p_->rate.SetEstimate(webrtc::DataRate::BitsPerSec(next), at);
         if (std::abs(next - p_->bitrate) >= 250000) {
             p_->bitrate = next;
-            p_->budget.set_target_rate_kbps(std::max(40000, next * 7 / 1000));
+            p_->budget.set_target_rate_kbps(pacingRateKbps(next));
             emit bitrateChanged(next);
         }
     } else if (quint8(data[1]) == 206 && data.size() == 12) {
-        if (now - p_->lastRefresh >= 100) {
+        if (now - p_->lastRefresh >= refreshIntervalMs) {
             p_->lastRefresh = now;
             emit keyframeNeeded();
         }
     } else if (quint8(data[1]) == 205 && data.size() == 16) {
         const auto base = qFromBigEndian<quint16>(data.constData() + 12),
                    mask = qFromBigEndian<quint16>(data.constData() + 14);
+        const auto queued = p_->retransmitQueue.size();
         for (const auto &entry : p_->history) {
+            if (p_->retransmitQueue.size() >= maxRetransmits)
+                break;
             const int offset = quint16(entry.seq - base);
-            if (now - entry.sent <= historyMs && (offset == 0 || (offset <= 16 && (mask & (1u << (offset - 1))))))
-                writeDatagram(entry.wire);
+            const bool requested = offset == 0 || (offset <= 16 && (mask & (1u << (offset - 1))));
+            if (requested && now - entry.sent <= historyMs && !p_->retransmitSequences.contains(entry.seq)) {
+                p_->retransmitQueue.push_back(entry);
+                p_->retransmitSequences.insert(entry.seq);
+            }
+        }
+        if (p_->retransmitQueue.size() > queued) {
+            p_->wake();
+            tick();
         }
     }
 }

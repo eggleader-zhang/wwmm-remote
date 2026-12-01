@@ -242,6 +242,12 @@ QList<QByteArray> weakNetworkGop(VideoCodec codec)
         gop.append(QByteArray::fromHex(slice) + filler);
     return gop;
 }
+
+QByteArray largeH264Frame(const QByteArray &frame)
+{
+    return frame + QByteArray::fromHex("000000010c") + QByteArray(128 * 1024, char(0xff)) + char(0x80);
+}
+
 int servePeer(QCoreApplication &app, const QString &path)
 {
     QFile file(path + "/viewer");
@@ -288,6 +294,7 @@ struct DesktopTransportTest final : VideoLink {
     std::function<bool(const QByteArray &)> send;
     const qint64 *clock = nullptr;
     using VideoLink::bufferUsage;
+    using VideoLink::sendFeedback;
     using VideoLink::tick;
     void acceptWire(QByteArray wire)
     {
@@ -1361,6 +1368,143 @@ class DesktopTest final : public QObject
                 DesktopTransportTest::factory(*session, {});
             }
         }
+    }
+
+    void videoBacklogKeepsRtpSequence_data()
+    {
+        QTest::addColumn<bool>("keyAtOverflow");
+        QTest::newRow("discard-delta") << false;
+        QTest::newRow("keep-new-keyframe") << true;
+    }
+
+    void videoBacklogKeepsRtpSequence()
+    {
+        QFETCH(bool, keyAtOverflow);
+        DesktopTransportTest sender(true), receiver(false);
+        qint64 now = 0;
+        sender.clock = receiver.clock = &now;
+        const LanAddress local{QHostAddress::LocalHost, 8, 1, "test"};
+        const QByteArray keys(60, 'k');
+        QVERIFY(sender.bind(local) && receiver.bind(local));
+        QVERIFY(sender.connectPeer({local.address, receiver.port}, keys));
+        QVERIFY(receiver.connectPeer({local.address, sender.port}, keys));
+        sender.setQuality(VideoQuality::HD, false, 30);
+        QList<QByteArray> media, feedback;
+        sender.send = [&](const QByteArray &wire) { media.append(wire); return true; };
+        receiver.send = [&](const QByteArray &wire) { feedback.append(wire); return true; };
+        qsizetype forwarded = 0;
+        auto forward = [&] {
+            while (forwarded < media.size())
+                receiver.acceptWire(media.at(forwarded++));
+            receiver.tick();
+        };
+        QSignalSpy frames(&receiver, &VideoLink::frameReady);
+        QSignalSpy reports(&sender, &VideoLink::receptionSample);
+        QSignalSpy refreshes(&sender, &VideoLink::keyframeNeeded);
+        const auto gop = weakNetworkGop(VideoCodec::H264);
+        const auto delta = largeH264Frame(gop.at(1));
+        sender.submit(gop.first(), 1500);
+        forward();
+        QCOMPARE(frames.size(), 1);
+
+        ++now;
+        const auto sentBeforeDelta = media.size();
+        sender.submit(delta, 3000);
+        QVERIFY(media.size() > sentBeforeDelta);
+        const auto inFlight = sender.bufferUsage().pending;
+        QVERIFY(inFlight > 0);
+        sender.submit(delta, 4500);
+        sender.submit(delta, 6000);
+        const auto queued = sender.bufferUsage().pending;
+        QVERIFY(queued > 250);
+        sender.submit(keyAtOverflow ? gop.first() : delta, 7500);
+        if (keyAtOverflow) {
+            QVERIFY(sender.bufferUsage().pending > inFlight);
+            QVERIFY(sender.bufferUsage().pending < queued);
+        } else {
+            QCOMPARE(sender.bufferUsage().pending, inFlight);
+        }
+        for (; now < 200 && sender.bufferUsage().pending; ++now) {
+            sender.tick();
+            forward();
+        }
+        QCOMPARE(sender.bufferUsage().pending, size_t(0));
+        QCOMPARE(refreshes.size(), keyAtOverflow ? 0 : 1);
+
+        now = 500;
+        sender.submit(gop.first(), 9000);
+        forward();
+        QList<quint32> delivered;
+        for (const auto &frame : frames)
+            delivered.append(frame.at(1).toUInt());
+        QCOMPARE(delivered, (keyAtOverflow ? QList<quint32>{1500, 3000, 7500, 9000}
+                                          : QList<quint32>{1500, 3000, 9000}));
+        for (qsizetype i = 0; i < media.size(); ++i)
+            QCOMPARE(qFromBigEndian<quint16>(media.at(i).constData() + 2), quint16(65530 + i));
+        QCOMPARE(feedback.size(), 1);
+        QCOMPARE(quint8(feedback.first()[1]), quint8(201));
+        sender.acceptWire(feedback.first());
+        QCOMPARE(reports.size(), 1);
+        QCOMPARE(reports.first().at(1).toInt(), 0);
+        QVERIFY(reports.first().at(3).toBool());
+    }
+
+    void videoRetransmitUsesPacingBudget()
+    {
+        DesktopTransportTest sender(true), receiver(false);
+        qint64 now = 0;
+        sender.clock = receiver.clock = &now;
+        const LanAddress local{QHostAddress::LocalHost, 8, 1, "test"};
+        const QByteArray keys(60, 'r');
+        QVERIFY(sender.bind(local) && receiver.bind(local));
+        QVERIFY(sender.connectPeer({local.address, receiver.port}, keys));
+        QVERIFY(receiver.connectPeer({local.address, sender.port}, keys));
+        QList<QByteArray> media;
+        qsizetype sentBytes = 0;
+        sender.send = [&](const QByteArray &wire) {
+            media.append(wire);
+            sentBytes += wire.size();
+            return true;
+        };
+        receiver.send = [&](const QByteArray &wire) { sender.acceptWire(wire); return true; };
+        const auto gop = weakNetworkGop(VideoCodec::H264);
+        sender.submit(largeH264Frame(gop.first()), 3000);
+        sender.submit(gop.at(1), 6000);
+        const auto initialCount = media.size(), initialBytes = sentBytes;
+        const auto initialPending = sender.bufferUsage().pending;
+        QVERIFY(initialCount >= 2 && initialPending > 0);
+        // 默认 20 Mbps 对应 50 Mbps 的发包速率，首次计入 4 毫秒预算。
+        constexpr qsizetype bytesPerMs = 6250;
+        QVERIFY(initialBytes >= 4 * bytesPerMs);
+        QVERIFY(initialBytes - media.last().size() < 4 * bytesPerMs);
+        const auto first = media.at(0), second = media.at(1);
+        const auto seq = qFromBigEndian<quint16>(first.constData() + 2);
+        receiver.sendFeedback(false, seq, 1);
+        receiver.sendFeedback(false, seq, 1);
+        QCOMPARE(media.size(), initialCount);
+        QCOMPARE(sender.bufferUsage().pending, initialPending + 2);
+
+        ++now;
+        sender.tick();
+        QVERIFY(media.size() > initialCount + 2);
+        QCOMPARE(media.at(initialCount), first);
+        QCOMPARE(media.at(initialCount + 1), second);
+        QCOMPARE(qFromBigEndian<quint16>(media.at(initialCount + 2).constData() + 2), quint16(seq + initialCount));
+        const auto available = 5 * bytesPerMs - initialBytes;
+        QVERIFY(sentBytes - initialBytes >= available);
+        QVERIFY(sentBytes - initialBytes - media.last().size() < available);
+
+        const auto remaining = sender.bufferUsage().pending;
+        QVERIFY(remaining > 0);
+        receiver.sendFeedback(false, seq);
+        QCOMPARE(sender.bufferUsage().pending, remaining + 1);
+        const auto sentBeforeSwitch = media.size();
+        sender.setQuality(VideoQuality::HD, false, 30, VideoCodec::HEVC);
+        QCOMPARE(sender.bufferUsage().pending, size_t(0));
+        QCOMPARE(sender.bufferUsage().history, size_t(0));
+        ++now;
+        sender.tick();
+        QCOMPARE(media.size(), sentBeforeSwitch);
     }
 
     void weakNetworkImpairmentRecovery_data()

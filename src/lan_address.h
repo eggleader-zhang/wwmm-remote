@@ -11,6 +11,7 @@ namespace wwmm {
 inline constexpr quint16 defaultProbePort = 52183;
 
 enum class NetworkScope : quint8 { DirectLinkOnly = 0, PrivateRouted = 1 };
+enum class LanMedium : quint8 { Unknown = 0, Tunnel = 1, Wifi = 2, Ethernet = 3 };
 
 struct LanAddress {
     QHostAddress address;
@@ -18,6 +19,7 @@ struct LanAddress {
     unsigned int interfaceIndex;
     QString interfaceName;
     bool pointToPoint = false;
+    LanMedium medium = LanMedium::Unknown;
 
     bool operator==(const LanAddress &) const = default;
 };
@@ -30,6 +32,7 @@ struct Endpoint {
 };
 
 QList<LanAddress> systemLanAddresses(NetworkScope scope = NetworkScope::DirectLinkOnly);
+bool preferLanAddress(const LanAddress &a, const LanAddress &b);
 std::optional<Endpoint> parseEndpoint(QString text);
 QString formatEndpoint(const Endpoint &endpoint);
 bool isPrivateAddress(const QHostAddress &address);

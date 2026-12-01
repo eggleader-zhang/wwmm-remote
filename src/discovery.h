@@ -32,6 +32,7 @@ struct NearbyDevice {
     bool hevc444 = false;
     bool codecNegotiation = false;
     bool cursorShape = false;
+    LanMedium peerMedium = LanMedium::Unknown;
     // Missing DNS-SD hints still allow an explicit, authenticated session request.
     bool canRequestDesktop(bool withInput) const
     {
@@ -71,6 +72,7 @@ public:
     void changed();
 
 private:
+    friend struct DiscoveryTestAccess;
     void refreshOn(const QList<LanAddress> &links);
     QList<Advertisement> advertisements() const;
     void resolved(unsigned index, const QString &instance, quint16 port, const ServiceFields &fields);

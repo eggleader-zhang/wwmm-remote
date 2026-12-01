@@ -67,7 +67,8 @@ struct DesktopSession::Network {
     {
         worker->moveToThread(&thread);
         QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
-        thread.start();
+        thread.setObjectName(QStringLiteral("wwmm-video-net"));
+        thread.start(QThread::HighPriority);
         QMetaObject::invokeMethod(
             worker,
             [&] {

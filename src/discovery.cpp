@@ -4,11 +4,25 @@
 #include <QCryptographicHash>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
+#include <algorithm>
 #include <tuple>
+#include <utility>
 
 namespace wwmm
 {
 namespace {
+constexpr std::pair<LanMedium, const char *> linkHints[] = {
+    {LanMedium::Ethernet, "eth"}, {LanMedium::Wifi, "wifi"}, {LanMedium::Tunnel, "tun"}};
+
+LanMedium peerMedium(const ServiceFields &fields)
+{
+    const auto hint = fields.value("link");
+    for (const auto &[medium, value] : linkHints)
+        if (hint == value)
+            return medium;
+    return LanMedium::Unknown;
+}
+
 DesktopAccess desktopAccess(const ServiceFields &fields)
 {
     const auto desktop = fields.value("desk").trimmed();
@@ -121,6 +135,9 @@ QList<Advertisement> Discovery::advertisements() const
                      {"os", osName(localOS())}}, !capabilitiesReady_});
         if (hevc444_)
             ads.last().fields.insert("yuv444", "1");
+        for (const auto &[medium, hint] : linkHints)
+            if (medium == local.link.medium)
+                ads.last().fields.insert("link", hint);
     }
     return ads;
 }
@@ -172,7 +189,8 @@ void Discovery::resolved(unsigned index, const QString &instance, quint16 port, 
                       fields.value("hevc") == "1",
                       fields.value("hevc") == "1" && fields.value("yuv444") == "1",
                       fields.value("hevc") == "0" || fields.value("hevc") == "1",
-                      fields.value("cshape") == "1"};
+                      fields.value("cshape") == "1",
+                      peerMedium(fields)};
     const auto previous = seen_.constFind(source);
     if (previous == seen_.cend() ? seen_.size() >= 256 : *previous == peer)
         return;
@@ -195,6 +213,7 @@ const QMap<QByteArray, NearbyDevice> &Discovery::devicesByKey() const
         return std::tuple{d.desktop, d.cursorShape, d.extendedDesktop, d.richMedia, d.adaptiveVideo,
                           d.cursorVisibility, d.macKeyboard, d.rttProbe, d.frameRateControl, d.codecNegotiation,
                           d.hevc, d.hevc444,
+                          std::min(d.link.medium, d.peerMedium), d.link.medium, d.peerMedium,
                           d.endpoint.address.protocol() == QAbstractSocket::IPv4Protocol};
     };
     for (const auto &peer : seen_) {
