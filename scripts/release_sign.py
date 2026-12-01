@@ -169,8 +169,18 @@ def windows_sign(path):
 
 
 def powershell(script, environment):
+    exe = shutil.which("pwsh") or shutil.which("powershell.exe") or "powershell.exe"
+    windows_powershell = Path(exe).stem.lower() != "pwsh"
+    if windows_powershell:
+        # 让 Windows PowerShell 使用自己的默认模块路径。
+        environment = {**os.environ, **(environment or {})}
+    if environment is not None:
+        environment = {
+            key: value for key, value in environment.items()
+            if value is not None and (not windows_powershell or key.lower() != "psmodulepath")
+        }
     command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    run("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", command, env=environment)
+    run(exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", command, env=environment)
 
 
 def windows_vdd_sign(vdd_dir):
@@ -206,7 +216,8 @@ def windows_vdd_sign(vdd_dir):
         public = Path(work) / "wwmmvdd.cer"
         environment = dict(os.environ, WWMM_VDD_SIGN_PFX_PATH=str(pfx), WWMM_VDD_SIGN_CER_PATH=str(public),
                            WWMM_VDD_SIGN_DLL_PATH=str(directory / DLL), WWMM_VDD_SIGN_CAT_PATH=str(directory / CAT))
-        environment.pop("WINDOWS_VDD_PFX", None)
+        # 用 None 标记需要剔除的凭据，避免回退合并环境时重新引入。
+        environment["WINDOWS_VDD_PFX"] = None
         try:
             secret_file(Path(work), pfx.name, certificate)
             powershell(
@@ -245,7 +256,7 @@ def windows_vdd_sign(vdd_dir):
                     raise RuntimeError(f"无法为 {name} 完成带时间戳的驱动签名")
         finally:
             pfx.unlink(missing_ok=True)
-            environment.pop("WINDOWS_VDD_PASSWORD", None)
+            environment["WINDOWS_VDD_PASSWORD"] = None
 
         powershell(
             """
