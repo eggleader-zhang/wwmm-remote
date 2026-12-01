@@ -1,4 +1,4 @@
-#include <initguid.h>
+#include <windows.h>
 #include "virtual_display.h"
 #include "vdd/vdd_protocol.h"
 #include <QDir>
@@ -16,6 +16,11 @@
 
 namespace wwmm {
 namespace {
+constexpr GUID powerButtonSubgroup{
+    0x4f971e89, 0xeebd, 0x4455, {0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47}};
+constexpr GUID lidCloseAction{
+    0x5ca83367, 0x6e45, 0x459f, {0xa2, 0x7b, 0x47, 0x6b, 0x1d, 0x01, 0xc9, 0x36}};
+
 bool fail(QString *error, const QString &message)
 {
     if (error)
@@ -363,8 +368,8 @@ bool isClamshellKeepAwakeEnabled()
     const std::unique_ptr<GUID, decltype(&LocalFree)> scheme(active, LocalFree);
     DWORD value = 0;
     return status == ERROR_SUCCESS &&
-           PowerReadACValueIndex(nullptr, scheme.get(), &GUID_SYSTEM_BUTTON_SUBGROUP, &GUID_LIDCLOSE_ACTION,
-                                 &value) == ERROR_SUCCESS && value == 0;
+           PowerReadACValueIndex(nullptr, scheme.get(), &powerButtonSubgroup, &lidCloseAction, &value) ==
+               ERROR_SUCCESS && value == 0;
 }
 
 bool setClamshellKeepAwakeEnabled(bool enabled, QString *error)
@@ -375,21 +380,19 @@ bool setClamshellKeepAwakeEnabled(bool enabled, QString *error)
     if (status != ERROR_SUCCESS)
         return fail(error, systemError(QStringLiteral("无法获取当前 Windows 电源计划。"), status));
     DWORD previous = 0;
-    status = PowerReadACValueIndex(nullptr, scheme.get(), &GUID_SYSTEM_BUTTON_SUBGROUP, &GUID_LIDCLOSE_ACTION,
-                                   &previous);
+    status = PowerReadACValueIndex(nullptr, scheme.get(), &powerButtonSubgroup, &lidCloseAction, &previous);
     if (status != ERROR_SUCCESS)
         return fail(error, systemError(QStringLiteral("无法读取接通电源时的合盖设置。"), status));
     const DWORD value = enabled ? 0 : 1;
     if (value == previous)
         return true;
-    status = PowerWriteACValueIndex(nullptr, scheme.get(), &GUID_SYSTEM_BUTTON_SUBGROUP, &GUID_LIDCLOSE_ACTION, value);
+    status = PowerWriteACValueIndex(nullptr, scheme.get(), &powerButtonSubgroup, &lidCloseAction, value);
     if (status != ERROR_SUCCESS)
         return fail(error, systemError(QStringLiteral("无法更改接通电源时的合盖设置。"), status));
     status = PowerSetActiveScheme(nullptr, scheme.get());
     if (status == ERROR_SUCCESS)
         return true;
-    const auto restored = PowerWriteACValueIndex(nullptr, scheme.get(), &GUID_SYSTEM_BUTTON_SUBGROUP,
-                                                 &GUID_LIDCLOSE_ACTION, previous);
+    const auto restored = PowerWriteACValueIndex(nullptr, scheme.get(), &powerButtonSubgroup, &lidCloseAction, previous);
     return fail(error, systemError(restored == ERROR_SUCCESS ? QStringLiteral("无法应用合盖设置，已恢复原设置。")
                                                             : QStringLiteral("无法应用合盖设置，也无法恢复原设置。"),
                                    status));
