@@ -1475,11 +1475,32 @@ class PairTest : public QObject
         QVERIFY(menu.findChild<QAction *>("checkForUpdates")->isEnabled());
     }
 
-    void macBundleAppearsInDock()
+    void macDynamicDockPolicy()
     {
         QFile plist(QFINDTESTDATA("platform/macos/Info.plist.in"));
         QVERIFY2(plist.open(QIODevice::ReadOnly), qPrintable(plist.errorString()));
-        QVERIFY(!plist.readAll().contains("LSUIElement"));
+        QVERIFY(plist.readAll().contains("<key>LSUIElement</key><true/>"));
+
+        QTRY_VERIFY(!hasVisibleAppWindow());
+        QWidget window;
+        window.show();
+        QTRY_VERIFY(hasVisibleAppWindow());
+        window.showMinimized();
+        QTRY_VERIFY(window.isMinimized());
+        QVERIFY(hasVisibleAppWindow());
+        window.hide();
+        QTRY_VERIFY(!hasVisibleAppWindow());
+
+        QWidget tool(nullptr, Qt::Tool);
+        tool.show();
+        QTRY_VERIFY(tool.isVisible());
+        QVERIFY(!hasVisibleAppWindow());
+
+        QDialog dialog;
+        dialog.show();
+        QTRY_VERIFY(hasVisibleAppWindow());
+        QVERIFY(dialog.close());
+        QTRY_VERIFY(!hasVisibleAppWindow());
     }
 
     void deviceVersionAndAbout()
@@ -1571,11 +1592,16 @@ class PairTest : public QObject
 
     void devicesAutoStartSetting()
     {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
         Node node("自启动测试");
         QString error;
         QVERIFY2(node.store.open(error), qPrintable(error));
         Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
         DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        auto *autoConnect = panel.findChild<QAction *>("autoConnectSetting");
+        QVERIFY(autoConnect && autoConnect->isCheckable());
+        QVERIFY(!autoConnect->isChecked());
         auto *autoStart = panel.findChild<QAction *>("autoStartSetting");
         QVERIFY(autoStart && autoStart->isCheckable());
         QCOMPARE(autoStart->text(), QStringLiteral("开机自动启动"));

@@ -126,26 +126,13 @@ int main(int argc, char **argv)
         settings.setValue(QStringLiteral("diagnostics/receive"), enabled);
     });
     if (!startInBackground)
-        window->show();
+        wwmm::showDevicesWindow(*window);
 #ifdef Q_OS_MACOS
     // 响应应用激活和程序坞重开，后台启动时也可打开设备窗口。
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, window.get(),
                      [devices = window.get()](Qt::ApplicationState state) {
-        if (state != Qt::ApplicationActive || QApplication::activeModalWidget())
+        if (state != Qt::ApplicationActive || QApplication::activeModalWidget() || wwmm::hasVisibleAppWindow())
             return;
-        for (const auto *widget : QApplication::topLevelWidgets()) {
-            if (!widget->isVisible() || widget->testAttribute(Qt::WA_DontShowOnScreen))
-                continue;
-            switch (widget->windowType()) {
-            case Qt::Window:
-            case Qt::Dialog:
-            case Qt::Sheet:
-            case Qt::Drawer:
-                return;
-            default:
-                break;
-            }
-        }
         wwmm::showDevicesWindow(*devices);
     });
 #endif

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 1.7.10 LANGUAGES C CXX)
+project(WWMMRemote VERSION 1.7.11 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -62,7 +62,8 @@ if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     add_library(wwmm_native STATIC platform/macos/video_encoder.mm platform/macos/video_decoder.mm
-        platform/macos/capture.mm platform/macos/player.mm platform/macos/input.mm platform/macos/audio.mm)
+        platform/macos/capture.mm platform/macos/player.mm platform/macos/input.mm platform/macos/audio.mm
+        platform/macos/dock_policy.mm)
     set_target_properties(wwmm_native PROPERTIES OBJCXX_STANDARD 20)
     target_compile_options(wwmm_native PRIVATE -fobjc-arc)
     target_link_libraries(wwmm_native PUBLIC wwmm_lan PRIVATE Qt6::Gui "-framework ScreenCaptureKit" "-framework VideoToolbox"

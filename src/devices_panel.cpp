@@ -486,8 +486,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         QMessageBox::warning(this, autoStart->text(), error);
     });
     autoConnect_ = settings->addAction(tr("自动连接上次的设备"));
+    autoConnect_->setObjectName("autoConnectSetting");
     autoConnect_->setCheckable(true);
-    autoConnect_->setChecked(QSettings().value("desktop/autoConnect", true).toBool());
+    // 首次安装默认关闭，避免打开应用后在未操作时主动发起远程连接。
+    autoConnect_->setChecked(QSettings().value("desktop/autoConnect", false).toBool());
     autoConnect_->setToolTip(tr("打开应用时连接上次的设备，意外断线后自动重连"));
     auto *autoClipboard = settings->addAction(tr("连接时自动开启剪贴板同步"));
     autoClipboard->setObjectName("autoClipboardSetting");

@@ -6,6 +6,10 @@ namespace wwmm {
 class DesktopSession;
 class DesktopUpdate;
 
+bool hasVisibleAppWindow();
+#ifdef Q_OS_MACOS
+void setMacDockVisible(bool visible);
+#endif
 void showDevicesWindow(QWidget &window);
 void openDevicesWindow(QWidget &window);
 

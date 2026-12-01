@@ -9,6 +9,10 @@
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QSysInfo>
+#ifdef Q_OS_MACOS
+#include <QEvent>
+#include <QTimer>
+#endif
 
 namespace wwmm {
 namespace {
@@ -16,10 +20,68 @@ QString idleToolTip()
 {
     return QStringLiteral("%1 v%2").arg(qApp->applicationName(), QStringLiteral(WWMM_VERSION_STRING));
 }
+
+#ifdef Q_OS_MACOS
+class MacDockPolicy final : public QObject {
+  public:
+    explicit MacDockPolicy(QObject *parent) : QObject(parent)
+    {
+        // 合并同一轮窗口事件，避免切换窗口时程序坞图标闪烁。
+        syncTimer_.setSingleShot(true);
+        syncTimer_.setInterval(0);
+        connect(&syncTimer_, &QTimer::timeout, this, [] { setMacDockVisible(hasVisibleAppWindow()); });
+        qApp->installEventFilter(this);
+        syncTimer_.start();
+    }
+
+  protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (syncTimer_.isActive())
+            return false;
+        switch (event->type()) {
+        case QEvent::Show:
+        case QEvent::Hide:
+        case QEvent::Close:
+        case QEvent::DeferredDelete:
+            if (const auto *widget = qobject_cast<QWidget *>(watched); widget && widget->isWindow())
+                syncTimer_.start();
+            break;
+        default:
+            break;
+        }
+        return false;
+    }
+
+  private:
+    QTimer syncTimer_;
+};
+#endif
+}
+
+bool hasVisibleAppWindow()
+{
+    for (const auto *widget : QApplication::topLevelWidgets()) {
+        if (!widget || !widget->isVisible() || widget->testAttribute(Qt::WA_DontShowOnScreen))
+            continue;
+        switch (widget->windowType()) {
+        case Qt::Window:
+        case Qt::Dialog:
+        case Qt::Sheet:
+        case Qt::Drawer:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 void showDevicesWindow(QWidget &window)
 {
+#ifdef Q_OS_MACOS
+    setMacDockVisible(true);
+#endif
     if (window.isMinimized())
         window.setWindowState(window.windowState() & ~Qt::WindowMinimized);
     window.show();
@@ -97,6 +159,9 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
     });
 #endif
     icon_.show();
+#ifdef Q_OS_MACOS
+    new MacDockPolicy(this);
+#endif
 }
 
 void DesktopTray::watch(DesktopSession &session)
