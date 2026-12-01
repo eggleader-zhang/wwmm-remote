@@ -150,10 +150,10 @@ def build(output, version, cache):
     wdk = nuget_package(cache, WDK)
     sdk = nuget_package(cache, SDK)
     sdk_x64 = nuget_package(cache, SDK_X64)
-    wdf_include = kit_file(wdk, "wdf.h", "include", "wdf", "umdf", "2.15").parent
+    wdf_include = kit_file(wdk, "wdf.h", "include", "wdf", "umdf", "2.27").parent
     idd_include = kit_file(wdk, "iddcx.h", "include", "iddcx", "1.4").parent
     wdk_include = idd_include.parent.parent.parent
-    wdf_stub = kit_file(wdk, "wdfdriverstubum.lib", "lib", "umdf", "x64", "2.15")
+    wdf_stub = kit_file(wdk, "wdfdriverstubum.lib", "lib", "umdf", "x64", "2.27")
     idd_stub = kit_file(wdk, "iddcxstub.lib", "lib", "x64", "1.4")
     sdk_include = kit_file(sdk, "windows.h", "include", "um", KIT_BUILD).parent.parent
     sdk_lib = kit_file(sdk_x64, "d3d11.lib", "um", "x64").parent
@@ -176,7 +176,7 @@ def build(output, version, cache):
     if wdk_lib.is_dir():
         lib_paths.append(wdk_lib)
     defines = [
-        "UMDF_VERSION_MAJOR=2", "UMDF_VERSION_MINOR=15", "IDDCX_VERSION_MAJOR=1", "IDDCX_VERSION_MINOR=4",
+        "UMDF_VERSION_MAJOR=2", "UMDF_VERSION_MINOR=27", "IDDCX_VERSION_MAJOR=1", "IDDCX_VERSION_MINOR=4",
         "IDDCX_MINIMUM_VERSION_REQUIRED=4",
         "UMDF_USING_NTSTATUS", "_AMD64_", "_WIN64", "_WIN32_WINNT=0x0A00", "WINVER=0x0A00",
         "UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN",

@@ -52,7 +52,7 @@ UmdfServiceOrder=WWMMVirtualDisplay
 UmdfKernelModeClientPolicy=AllowKernelModeClients
 
 [WWMMVirtualDisplay_Install]
-UmdfLibraryVersion=2.15.0
+UmdfLibraryVersion=2.27.0
 ServiceBinary=%12%\UMDF\WWMMVirtualDisplay.dll
 UmdfExtensions=IddCx0102
 
