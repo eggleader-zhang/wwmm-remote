@@ -16,6 +16,25 @@ QSize preferredSizeOrDefault(QSize size)
 }
 } // 匿名命名空间
 
+VirtualDisplayPlan planVirtualDisplay(VirtualDisplayMode mode, bool hasPhysicalDisplays,
+                                      bool lidClosed, bool hasExternalPhysical)
+{
+    const bool mirrorBuiltIn = lidClosed && !hasExternalPhysical;
+    switch (mode) {
+    case VirtualDisplayMode::Disabled:
+        return {};
+    case VirtualDisplayMode::AutoWhenEmpty:
+        if (!hasPhysicalDisplays)
+            return {true, false, true};
+        if (mirrorBuiltIn)
+            return {true, true, true};
+        return {};
+    case VirtualDisplayMode::AlwaysOnShare:
+        return {true, mirrorBuiltIn, true};
+    }
+    return {};
+}
+
 VirtualDisplayMode virtualDisplayMode()
 {
     bool ok = false;

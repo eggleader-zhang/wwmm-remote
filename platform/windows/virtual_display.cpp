@@ -361,6 +361,16 @@ bool hasLaptopBattery()
     return GetSystemPowerStatus(&status) && status.BatteryFlag != unknown && !(status.BatteryFlag & noBattery);
 }
 
+bool isLidClosed()
+{
+    return false;
+}
+
+bool hasExternalPhysicalDisplay(quint64)
+{
+    return false;
+}
+
 bool isClamshellKeepAwakeEnabled()
 {
     GUID *active = nullptr;

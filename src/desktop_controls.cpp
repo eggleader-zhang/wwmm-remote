@@ -496,6 +496,14 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     connect(qApp, &QGuiApplication::screenRemoved, this, topologyChanged);
     connect(qApp, &QGuiApplication::primaryScreenChanged, this, topologyChanged);
     connect(&topology_, &QTimer::timeout, this, &DesktopControls::updateHostDisplays);
+    lidPoll_.setInterval(1000);
+    connect(&lidPoll_, &QTimer::timeout, this, [this] {
+        const bool closed = isLidClosed();
+        if (lastLidClosed_ == closed)
+            return;
+        lastLidClosed_ = closed;
+        updateHostDisplays();
+    });
     virtualDisplayWait_.setInterval(150);
     virtualDisplayWait_.setTimerType(Qt::PreciseTimer);
     connect(&virtualDisplayWait_, &QTimer::timeout, this, [this] {
@@ -681,6 +689,8 @@ void DesktopControls::endMedia(bool keepViewer)
     closeSound();
     retireMedia();
     captureFailures_ = 0;
+    lidPoll_.stop();
+    lastLidClosed_.reset();
     virtualDisplayWait_.stop();
     virtualDisplayWaitAttempts_ = 0;
     virtualDisplayAttempted_ = false;
@@ -852,8 +862,13 @@ void DesktopControls::updateState()
     }
     case DesktopSession::Sharing:
         if (!privacyBar_) {
-            if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+            if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
                 sleepGuard_ = createShareSleepGuard();
+                if (hasLaptopBattery()) {
+                    lastLidClosed_ = isLidClosed();
+                    lidPoll_.start();
+                }
+            }
             privacyBar_ = std::make_unique<HostPrivacyBar>(session_);
             label_->setText(tr("正在准备共享桌面…"));
         }
@@ -901,7 +916,7 @@ void DesktopControls::addTransferBar()
 
 bool DesktopControls::startVirtualDisplay()
 {
-    // 一次共享只尝试创建一次，避免失败或超时引起的拓扑变化反复创建虚拟屏。
+    // 同一次虚拟屏需求只尝试创建一次，避免失败或超时引起反复创建。
     virtualDisplayAttempted_ = true;
     const auto status = virtualDisplayDriverStatus();
     if (!status.supported || !status.installed) {
@@ -934,35 +949,67 @@ void DesktopControls::updateHostDisplays()
 
     auto displays = desktopDisplays();
     const auto mode = virtualDisplayMode();
-    const bool wantsVirtualDisplay = mode == VirtualDisplayMode::AlwaysOnShare ||
-                                     (mode == VirtualDisplayMode::AutoWhenEmpty && displays.isEmpty());
-    const auto virtualId = virtualDisplay_ && virtualDisplay_->isActive() ? virtualDisplay_->displayId() : 0;
-    const auto virtualScreen = virtualId
-        ? std::find_if(displays.begin(), displays.end(), [virtualId](const auto &d) { return d.id == virtualId; })
-        : displays.end();
+    const bool virtualActive = virtualDisplay_ && virtualDisplay_->isActive();
+    auto virtualId = virtualActive ? virtualDisplay_->displayId() : 0;
+    const auto findVirtualScreen = [&displays](quint64 id) {
+        return id ? std::find_if(displays.begin(), displays.end(), [id](const auto &d) { return d.id == id; })
+                  : displays.end();
+    };
+    auto virtualScreen = findVirtualScreen(virtualId);
+    // Windows 无屏启动时可能先枚举到虚拟屏，稍后才能确认其句柄。
+    const bool headlessIdPending = virtualActive && !virtualId &&
+        virtualDisplayWait_.property(virtualDisplayStartedEmpty).toBool();
+    const bool hasPhysicalDisplays =
+        (!headlessIdPending && std::any_of(displays.cbegin(), displays.cend(),
+                                          [virtualId](const auto &d) { return d.id != virtualId; })) ||
+        (virtualDisplay_ && virtualDisplay_->isMirroringBuiltIn());
+    const auto plan = planVirtualDisplay(mode, hasPhysicalDisplays, isLidClosed(), hasExternalPhysicalDisplay(virtualId));
+
+    bool discardVirtualDisplay = !plan.needVirtualDisplay;
     if (virtualDisplayWait_.isActive()) {
-        // 无屏主机可以先用已出现的屏幕，Windows 可能稍后才识别虚拟屏的句柄。
-        const bool appearedOnHeadlessHost = !virtualId && !displays.isEmpty() &&
-            virtualDisplayWait_.property(virtualDisplayStartedEmpty).toBool();
-        const bool ready = virtualDisplay_->isActive() && (virtualScreen != displays.end() || appearedOnHeadlessHost);
-        if (!ready && virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit)
+        const bool ready = virtualActive && (virtualScreen != displays.end() || (headlessIdPending && !displays.isEmpty()));
+        if (plan.needVirtualDisplay && !ready && virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit)
             return;
         virtualDisplayWait_.stop();
         virtualDisplayWaitAttempts_ = 0;
-        if (!ready) {
-            virtualDisplay_->destroy();
-            virtualDisplay_.reset();
+        discardVirtualDisplay = discardVirtualDisplay || !ready;
+    }
+    if (!plan.needVirtualDisplay) {
+        virtualDisplayAttempted_ = false;
+        virtualDisplayError_.clear();
+    }
+    if (discardVirtualDisplay && virtualDisplay_) {
+        virtualDisplay_->destroy();
+        virtualDisplay_.reset();
+        displays = desktopDisplays();
+        if (virtualId)
+            displays.removeIf([virtualId](const auto &d) { return d.id == virtualId; });
+        virtualId = 0;
+        virtualScreen = displays.end();
+        if (!plan.needVirtualDisplay && displays.isEmpty()) {
+            // 给系统一次刷新拓扑的机会，避免恢复物理屏时因列表暂时为空而断开共享。
+            topology_.start();
+            return;
         }
-    } else if (wantsVirtualDisplay && !virtualDisplayAttempted_ && startVirtualDisplay()) {
+    }
+    if (plan.needVirtualDisplay && !virtualDisplayAttempted_ && startVirtualDisplay()) {
         virtualDisplayWait_.setProperty(virtualDisplayStartedEmpty, displays.isEmpty());
         return;
     }
-    if (displays.isEmpty() && wantsVirtualDisplay && !virtualDisplayError_.isEmpty()) {
+    if (virtualDisplay_ && virtualScreen != displays.end()) {
+        const bool mirrorChanged = plan.mirrorBuiltIn ? virtualDisplay_->setMirrorBuiltIn(true)
+            : virtualDisplay_->isMirroringBuiltIn() && virtualDisplay_->setMirrorBuiltIn(false);
+        if (mirrorChanged) {
+            displays = desktopDisplays();
+            virtualScreen = findVirtualScreen(virtualId);
+        }
+    }
+    if (displays.isEmpty() && plan.needVirtualDisplay && !virtualDisplayError_.isEmpty()) {
         const auto reason = virtualDisplayError_;
         return session_.stop(reason);
     }
 
-    if (mode == VirtualDisplayMode::AlwaysOnShare && !session_.displayId() && virtualScreen != displays.end()) {
+    if (plan.preferVirtualDisplay && !session_.displayId() && virtualScreen != displays.end()) {
         // 首次选屏时锁定虚拟屏，随后发布完整拓扑，保留手动切换和已保存的物理屏偏好。
         std::rotate(displays.begin(), virtualScreen, std::next(virtualScreen));
         session_.updateHostDisplays({displays.first()});

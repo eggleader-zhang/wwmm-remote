@@ -67,7 +67,15 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
         action->setData(int(mode));
         modes->addAction(action);
     };
-    addMode(QObject::tr("无显示器时自动启用（推荐）"), VirtualDisplayMode::AutoWhenEmpty);
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    const bool laptop = hasLaptopBattery();
+#endif
+    auto automaticModeText = QObject::tr("无显示器时自动启用（推荐）");
+#ifdef Q_OS_MACOS
+    if (laptop)
+        automaticModeText = QObject::tr("无显示器或合盖时自动启用（推荐）");
+#endif
+    addMode(automaticModeText, VirtualDisplayMode::AutoWhenEmpty);
     addMode(QObject::tr("远程共享时始终启用"), VirtualDisplayMode::AlwaysOnShare);
     addMode(QObject::tr("关闭"), VirtualDisplayMode::Disabled);
     QObject::connect(modes, &QActionGroup::triggered, menu,
@@ -123,7 +131,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 #endif
 
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
-    if (!hasLaptopBattery())
+    if (!laptop)
         return;
 #ifdef Q_OS_MACOS
     auto *clamshell = menu->addAction(QObject::tr("允许合盖时保持运行（MacBook）"));

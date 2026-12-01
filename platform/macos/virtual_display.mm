@@ -1,13 +1,18 @@
 #include "virtual_display.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
+#include <QList>
 #include <QProcess>
 #include <QRegularExpression>
+#include <algorithm>
 #include <dispatch/dispatch.h>
+#include <optional>
 #include <unistd.h>
+#include <utility>
 
 // 通过运行时加载 CoreGraphics 私有类，声明供 ARC 检查调用及所有权。
 @interface CGVirtualDisplayDescriptor : NSObject
@@ -46,6 +51,9 @@
 
 namespace wwmm {
 namespace {
+constexpr unsigned int virtualDisplayVendorId = 0x5757;
+constexpr unsigned int virtualDisplayProductId = 0x4d4d;
+
 struct VirtualDisplayClasses {
     Class descriptor = NSClassFromString(@"CGVirtualDisplayDescriptor");
     Class mode = NSClassFromString(@"CGVirtualDisplayMode");
@@ -62,11 +70,24 @@ bool fail(QString *error, const QString &message)
     return false;
 }
 
+std::optional<QList<CGDirectDisplayID>> onlineDisplays()
+{
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess)
+        return std::nullopt;
+    QList<CGDirectDisplayID> displays(count);
+    if (count && CGGetOnlineDisplayList(count, displays.data(), &count) != kCGErrorSuccess)
+        return std::nullopt;
+    displays.resize(count);
+    return displays;
+}
+
 class MacVirtualDisplayController final : public VirtualDisplayController {
   public:
     ~MacVirtualDisplayController() override { destroy(); }
     bool isActive() const override { return displayId_ != 0; }
     quint64 displayId() const override { return displayId_; }
+    bool isMirroringBuiltIn() const override { return !mirroredBuiltins_.isEmpty(); }
 
     bool create(const VirtualDisplayConfig &config, QString *error) override
     {
@@ -85,8 +106,8 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
             CGVirtualDisplayDescriptor *descriptor = [classes.descriptor new];
             descriptor.queue = dispatch_queue_create("dev.wwmm.virtual-display", DISPATCH_QUEUE_SERIAL);
             descriptor.name = @"WWMM Virtual Display";
-            descriptor.vendorID = 0x5757;
-            descriptor.productID = 0x4d4d;
+            descriptor.vendorID = virtualDisplayVendorId;
+            descriptor.productID = virtualDisplayProductId;
             // 同一用户的虚拟屏使用固定标识，使会话可以沿用已保存的选屏偏好。
             descriptor.serialNum = unsigned(getuid()) + 1;
             if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
@@ -132,15 +153,75 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
         }
     }
 
+    bool setMirrorBuiltIn(bool enabled) override
+    {
+        const auto virtualId = CGDirectDisplayID(displayId_);
+        if (!virtualId)
+            return false;
+
+        QList<CGDirectDisplayID> builtins;
+        const auto mirrorsVirtual = [virtualId](CGDirectDisplayID id) {
+            return CGDisplayMirrorsDisplay(id) == virtualId;
+        };
+        if (enabled) {
+            const auto online = onlineDisplays();
+            if (!online)
+                return false;
+            for (const auto id : *online)
+                if (id != virtualId && CGDisplayIsBuiltin(id))
+                    builtins.append(id);
+            if (builtins.isEmpty() || (CGDisplayMirrorsDisplay(virtualId) == kCGNullDirectDisplay &&
+                                      std::all_of(builtins.cbegin(), builtins.cend(), mirrorsVirtual))) {
+                mirroredBuiltins_ = std::move(builtins);
+                return false;
+            }
+        } else {
+            for (const auto id : std::as_const(mirroredBuiltins_))
+                if (mirrorsVirtual(id))
+                    builtins.append(id);
+            if (builtins.isEmpty()) {
+                mirroredBuiltins_.clear();
+                return false;
+            }
+        }
+
+        CGDisplayConfigRef config = nullptr;
+        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess)
+            return false;
+        // 将虚拟屏设为主屏，镜像组沿用虚拟屏的桌面。
+        if (enabled && CGConfigureDisplayOrigin(config, virtualId, 0, 0) != kCGErrorSuccess) {
+            CGCancelDisplayConfiguration(config);
+            return false;
+        }
+        const auto source = enabled ? virtualId : kCGNullDirectDisplay;
+        for (const auto id : std::as_const(builtins)) {
+            if (CGConfigureDisplayMirrorOfDisplay(config, id, source) != kCGErrorSuccess) {
+                CGCancelDisplayConfiguration(config);
+                return false;
+            }
+        }
+        // 提交返回后配置句柄即失效，失败时也无需取消。
+        if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) != kCGErrorSuccess)
+            return false;
+        if (enabled)
+            mirroredBuiltins_ = std::move(builtins);
+        else
+            mirroredBuiltins_.clear();
+        return true;
+    }
+
     void destroy() override
     {
+        setMirrorBuiltIn(false);
         displayId_ = 0;
         display_ = nil;
+        mirroredBuiltins_.clear();
     }
 
   private:
     CGVirtualDisplay *display_ = nil;
     quint64 displayId_ = 0;
+    QList<CGDirectDisplayID> mirroredBuiltins_;
 };
 
 class MacShareSleepGuard final : public ShareSleepGuard {
@@ -200,6 +281,31 @@ bool hasLaptopBattery()
     }
     CFRelease(info);
     return battery;
+}
+
+bool isLidClosed()
+{
+    const auto root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+    if (!root)
+        return false;
+    const auto state = IORegistryEntryCreateCFProperty(root, CFSTR("AppleClamshellState"), kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    if (!state)
+        return false;
+    const bool closed = CFGetTypeID(state) == CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(state));
+    CFRelease(state);
+    return closed;
+}
+
+bool hasExternalPhysicalDisplay(quint64 excludeDisplayId)
+{
+    const auto online = onlineDisplays();
+    if (!online)
+        return false;
+    return std::any_of(online->cbegin(), online->cend(), [excludeDisplayId](CGDirectDisplayID id) {
+        return id != excludeDisplayId && !CGDisplayIsBuiltin(id) &&
+               (CGDisplayVendorNumber(id) != virtualDisplayVendorId || CGDisplayModelNumber(id) != virtualDisplayProductId);
+    });
 }
 
 bool isClamshellKeepAwakeEnabled()

@@ -6,6 +6,16 @@
 namespace wwmm {
 enum class VirtualDisplayMode { Disabled, AutoWhenEmpty, AlwaysOnShare };
 
+struct VirtualDisplayPlan {
+    bool needVirtualDisplay = false;
+    bool mirrorBuiltIn = false;
+    bool preferVirtualDisplay = false;
+    bool operator==(const VirtualDisplayPlan &) const = default;
+};
+
+VirtualDisplayPlan planVirtualDisplay(VirtualDisplayMode mode, bool hasPhysicalDisplays,
+                                      bool lidClosed, bool hasExternalPhysical);
+
 struct VirtualDisplayConfig {
     int width = 1920;
     int height = 1080;
@@ -29,6 +39,8 @@ VirtualDisplayDriverStatus virtualDisplayDriverStatus();
 bool installVirtualDisplayDriver(QString *error = nullptr);
 bool uninstallVirtualDisplayDriver(QString *error = nullptr);
 bool hasLaptopBattery();
+bool isLidClosed();
+bool hasExternalPhysicalDisplay(quint64 excludeDisplayId = 0);
 bool isClamshellKeepAwakeEnabled();
 bool setClamshellKeepAwakeEnabled(bool enabled, QString *error = nullptr);
 
@@ -37,6 +49,8 @@ class VirtualDisplayController {
     virtual ~VirtualDisplayController() = default;
     virtual bool isActive() const = 0;
     virtual quint64 displayId() const = 0;
+    virtual bool isMirroringBuiltIn() const { return false; }
+    virtual bool setMirrorBuiltIn(bool enabled) { Q_UNUSED(enabled); return false; }
     virtual bool create(const VirtualDisplayConfig &config, QString *error = nullptr) = 0;
     virtual void destroy() = 0;
 };

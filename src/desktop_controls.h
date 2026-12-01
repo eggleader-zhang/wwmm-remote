@@ -3,13 +3,14 @@
 #include "native_desktop.h"
 #include "native_input.h"
 #include "native_audio.h"
+#include <QTimer>
 #include <QWidget>
+#include <optional>
 class QLabel;
 class QCheckBox;
 class QAction;
 class QMenu;
 class QPushButton;
-class QTimer;
 class QVBoxLayout;
 
 namespace wwmm {
@@ -76,6 +77,8 @@ class DesktopControls final : public QWidget {
     std::unique_ptr<HostInput> input_;
     QTimer *focusTimer_;
     QTimer settleMotion_, topology_, frameTimer_, cursorTimer_, virtualDisplayWait_;
+    QTimer lidPoll_;
+    std::optional<bool> lastLidClosed_;
     int virtualDisplayWaitAttempts_ = 0;
     bool virtualDisplayAttempted_ = false;
     QString virtualDisplayError_;

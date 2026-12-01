@@ -319,7 +319,8 @@ struct DesktopTransportTest final : VideoLink {
     static bool offscreenShareHasNoNativeResources(const DesktopControls &controls)
     {
         return !controls.sleepGuard_ && !controls.virtualDisplay_ && !controls.virtualDisplayAttempted_ &&
-               !controls.virtualDisplayWait_.isActive() && !controls.capture_;
+               !controls.virtualDisplayWait_.isActive() && !controls.lidPoll_.isActive() &&
+               !controls.lastLidClosed_.has_value() && !controls.capture_;
     }
 
 #ifdef Q_OS_UNIX
@@ -528,12 +529,54 @@ class DesktopTest final : public QObject
         settings.remove(key);
     }
 
+    void virtualDisplayPlan_data()
+    {
+        QTest::addColumn<bool>("hasPhysicalDisplays");
+        QTest::addColumn<bool>("lidClosed");
+        QTest::addColumn<bool>("hasExternalPhysical");
+        QTest::addColumn<VirtualDisplayPlan>("automatic");
+        QTest::addColumn<VirtualDisplayPlan>("always");
+        constexpr VirtualDisplayPlan disabled;
+        constexpr VirtualDisplayPlan virtualOnly{true, false, true};
+        constexpr VirtualDisplayPlan mirrored{true, true, true};
+        QTest::newRow("headless-open-internal") << false << false << false << virtualOnly << virtualOnly;
+        QTest::newRow("headless-open-external") << false << false << true << virtualOnly << virtualOnly;
+        QTest::newRow("headless-closed-internal") << false << true << false << virtualOnly << mirrored;
+        QTest::newRow("headless-closed-external") << false << true << true << virtualOnly << virtualOnly;
+        QTest::newRow("physical-open-internal") << true << false << false << disabled << virtualOnly;
+        QTest::newRow("physical-open-external") << true << false << true << disabled << virtualOnly;
+        QTest::newRow("physical-closed-internal") << true << true << false << mirrored << mirrored;
+        QTest::newRow("physical-closed-external") << true << true << true << disabled << virtualOnly;
+    }
+
+    void virtualDisplayPlan()
+    {
+        QFETCH(bool, hasPhysicalDisplays);
+        QFETCH(bool, lidClosed);
+        QFETCH(bool, hasExternalPhysical);
+        QFETCH(VirtualDisplayPlan, automatic);
+        QFETCH(VirtualDisplayPlan, always);
+        QCOMPARE(planVirtualDisplay(VirtualDisplayMode::Disabled, hasPhysicalDisplays, lidClosed, hasExternalPhysical),
+                 VirtualDisplayPlan{});
+        QCOMPARE(planVirtualDisplay(VirtualDisplayMode::AutoWhenEmpty, hasPhysicalDisplays, lidClosed, hasExternalPhysical),
+                 automatic);
+        QCOMPARE(planVirtualDisplay(VirtualDisplayMode::AlwaysOnShare, hasPhysicalDisplays, lidClosed, hasExternalPhysical),
+                 always);
+    }
+
 #ifdef Q_OS_MACOS
     void macVirtualDisplayDriverStatus()
     {
         const auto status = virtualDisplayDriverStatus();
         QVERIFY2(status.supported && status.installed && !status.requiresInstall, qPrintable(status.detail));
         QVERIFY(!status.detail.isEmpty());
+    }
+
+    void macDisplayDetection()
+    {
+        // 返回值取决于测试机器，只验证合盖和外接屏查询可安全完成。
+        isLidClosed();
+        hasExternalPhysicalDisplay();
     }
 #endif
 
