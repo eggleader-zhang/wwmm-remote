@@ -10,7 +10,13 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+
+
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def run(*args, capture=False, env=None):

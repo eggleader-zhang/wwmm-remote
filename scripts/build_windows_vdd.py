@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import URLError
@@ -201,6 +202,10 @@ def build(output, version, cache):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True, help="输出 INF、DLL 和 CAT 的目录")
     parser.add_argument("--version", required=True, help="写入 DriverVer 的版本，例如 2.0.0")

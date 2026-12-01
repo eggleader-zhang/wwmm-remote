@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -269,6 +270,10 @@ def finish(platform, work, output, version, bundle):
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=("prepare", "finish"))
     p.add_argument("platform", choices=("darwin", "windows"))
