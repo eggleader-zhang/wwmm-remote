@@ -69,9 +69,12 @@ def nuget_package(cache, package):
 
 
 def kit_file(root, filename, *parts):
+    name = filename.casefold()
+    required_parts = {part.casefold() for part in parts}
     matches = [
-        path for path in root.rglob(filename)
-        if path.is_file() and set(parts).issubset({p.lower() for p in path.parent.parts})
+        path for path in root.rglob("*")
+        if path.name.casefold() == name and path.is_file()
+        and required_parts.issubset(part.casefold() for part in path.parent.relative_to(root).parts)
     ]
     if not matches:
         raise FileNotFoundError(f"在 {root} 中找不到 {filename}（{'/'.join(parts)}）")
@@ -149,10 +152,12 @@ def build(output, version, cache):
     sdk_x64 = nuget_package(cache, SDK_X64)
     wdf_include = kit_file(wdk, "wdf.h", "include", "wdf", "umdf", "2.15").parent
     idd_include = kit_file(wdk, "iddcx.h", "include", "iddcx", "1.4").parent
+    wdk_include = idd_include.parent.parent.parent
     wdf_stub = kit_file(wdk, "wdfdriverstubum.lib", "lib", "umdf", "x64", "2.15")
     idd_stub = kit_file(wdk, "iddcxstub.lib", "lib", "x64", "1.4")
     sdk_include = kit_file(sdk, "windows.h", "include", "um", KIT_BUILD).parent.parent
-    sdk_lib = kit_file(sdk_x64, "d3d11.lib", "lib", "um", "x64", KIT_BUILD).parent
+    sdk_lib = kit_file(sdk_x64, "d3d11.lib", "um", "x64").parent
+    ucrt_lib = kit_file(sdk_x64, "libucrt.lib", "ucrt", "x64").parent
     inf2cat = kit_tool("inf2cat.exe", wdk, sdk, sdk_x64)
     signtool = kit_tool("signtool.exe", sdk, sdk_x64, wdk)
     environment = msvc_environment()
@@ -161,7 +166,15 @@ def build(output, version, cache):
     if not cl or not link:
         raise FileNotFoundError("找不到 cl.exe 或 link.exe")
 
-    includes = [wdf_include, idd_include, *(sdk_include / name for name in ("um", "shared", "ucrt", "winrt"))]
+    includes = [
+        wdf_include, idd_include,
+        *(path for path in (wdk_include / "um", wdk_include / "shared") if path.is_dir()),
+        *(sdk_include / name for name in ("um", "shared", "ucrt", "winrt")),
+    ]
+    lib_paths = [sdk_lib, ucrt_lib]
+    wdk_lib = idd_stub.parent.parent.parent
+    if wdk_lib.is_dir():
+        lib_paths.append(wdk_lib)
     defines = [
         "UMDF_VERSION_MAJOR=2", "UMDF_VERSION_MINOR=15", "IDDCX_VERSION_MAJOR=1", "IDDCX_VERSION_MINOR=4",
         "IDDCX_MINIMUM_VERSION_REQUIRED=4",
@@ -185,7 +198,7 @@ def build(output, version, cache):
              "/dynamicbase", "/nxcompat",
              "/guard:cf", "/incremental:no", "/manifest:no", f"/out:{package / DLL}",
              f"/implib:{work / 'driver.lib'}",
-             f"/libpath:{sdk_lib}", f"/libpath:{sdk_lib.parent.parent / 'ucrt' / 'x64'}",
+             *(f"/libpath:{path}" for path in dict.fromkeys(lib_paths)),
              "driver.obj", wdf_stub, idd_stub, "d3d11.lib", "dxgi.lib", "avrt.lib",
              "kernel32.lib", "ntdll.lib", "onecoreuap.lib", "advapi32.lib", "ole32.lib", "setupapi.lib"],
             cwd=work, env=environment, check=True,
