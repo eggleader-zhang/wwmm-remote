@@ -52,6 +52,11 @@ struct CachedPacket {
     QByteArray wire;
 };
 struct Assembly {
+    struct Picture {
+        QByteArray data;
+        bool key = false;
+    };
+
     quint32 timestamp;
     VideoCodec codec;
     qint64 arrived, lastNack = -100;
@@ -60,6 +65,27 @@ struct Assembly {
     qsizetype size = 0;
     qint64 lastPart = 0;
     bool keyframe = false, mixed = false;
+    std::optional<Picture> picture;
+
+    Picture &assemble(int count)
+    {
+        if (picture)
+            return *picture;
+        auto &result = picture.emplace();
+        QList<QByteArray> ordered;
+        ordered.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            auto part = parts.find(quint16(*first + i));
+            if (part == parts.end())
+                return result;
+            // Keep sequence numbers for duplicate detection while the picture waits for a gap.
+            ordered.append(std::move(part.value()));
+        }
+        result.data = assembleVideo(ordered, codec);
+        if (!validAccessUnit(result.data, result.key, codec))
+            result.data.clear();
+        return result;
+    }
 };
 bool configure(srtp_t &ctx, const char *key, quint32 ssrc)
 {
@@ -543,26 +569,18 @@ void VideoLink::deliver()
         }
         int count = f.first && f.last ? int(quint16(*f.last - *f.first)) + 1 : 0;
         if (count && count <= maxFragments && f.parts.size() == count) {
-            QList<QByteArray> parts;
-            parts.reserve(count);
-            for (int i = 0; i < count; ++i) {
-                auto p = f.parts.constFind(quint16(*f.first + i));
-                if (p == f.parts.cend())
-                    break;
-                parts.append(*p);
-            }
-            bool key = false;
-            const auto codec = f.codec;
-            auto frame = assembleVideo(parts, codec);
-            bool valid = parts.size() == count && validAccessUnit(frame, key, codec);
-            bool gap = p_->nextSeq && *p_->nextSeq != *f.first;
-            auto ts = f.timestamp;
+            auto &picture = f.assemble(count);
+            const bool key = picture.key;
+            const bool gap = p_->nextSeq && *p_->nextSeq != *f.first;
             if (gap && !key && now - f.arrived < 12)
                 break;
+            const auto codec = f.codec;
+            const auto ts = f.timestamp;
+            auto frame = std::move(picture.data);
             p_->nextSeq = quint16(*f.last + 1);
             p_->delivered = ts;
             p_->frames.removeFirst();
-            if (!valid || (!key && (gap || p_->needIdr || codec != p_->deliveredCodec))) {
+            if (frame.isEmpty() || (!key && (gap || p_->needIdr || codec != p_->deliveredCodec))) {
                 requestKeyframe();
                 continue;
             }

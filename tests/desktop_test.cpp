@@ -321,6 +321,7 @@ struct DesktopTransportTest final : VideoLink {
     std::function<bool(const QByteArray &)> send;
     const qint64 *clock = nullptr;
     using VideoLink::bufferUsage;
+    using VideoLink::onRtp;
     using VideoLink::sendFeedback;
     using VideoLink::tick;
     void acceptWire(QByteArray wire)
@@ -1937,6 +1938,62 @@ class DesktopTest final : public QObject
         ++now;
         sender.tick();
         QCOMPARE(media.size(), sentBeforeSwitch);
+    }
+
+    void completeFrameWaitsForPredecessor_data()
+    {
+        QTest::addColumn<VideoCodec>("codec");
+        QTest::addColumn<bool>("fillsGap");
+        QTest::newRow("H264-arrives") << VideoCodec::H264 << true;
+        QTest::newRow("H264-times-out") << VideoCodec::H264 << false;
+        QTest::newRow("HEVC-arrives") << VideoCodec::HEVC << true;
+        QTest::newRow("HEVC-times-out") << VideoCodec::HEVC << false;
+    }
+
+    void completeFrameWaitsForPredecessor()
+    {
+        QFETCH(VideoCodec, codec);
+        QFETCH(bool, fillsGap);
+        const auto gop = weakNetworkGop(codec);
+        quint16 sequence = 65530;
+        const auto first = packetizeVideo(gop[0], true, sequence, 1500, codec);
+        const auto missing = packetizeVideo(gop[1], false, sequence, 3000, codec);
+        const auto later = packetizeVideo(gop[2], false, sequence, 4500, codec);
+        QVERIFY(later.size() > 1);
+        DesktopTransportTest receiver(false);
+        qint64 now = 0;
+        receiver.clock = &now;
+        QSignalSpy frames(&receiver, &VideoLink::frameReady);
+        auto receive = [&](const QList<QByteArray> &packets) {
+            for (const auto &packet : packets)
+                receiver.onRtp(packet, packet.size());
+        };
+        receive(first);
+        receive(later);
+        for (int tick = 2; tick < 12; tick += 2) {
+            now = tick;
+            receiver.onRtp(later.first(), later.first().size());
+            receiver.tick();
+            QCOMPARE(frames.size(), 1);
+        }
+        if (fillsGap) {
+            now = 11;
+            receive(missing);
+            QCOMPARE(frames.size(), 3);
+            QCOMPARE(frames[1][0].toByteArray(), gop[1]);
+            QCOMPARE(frames[1][1].toUInt(), 3000u);
+            QCOMPARE(frames[2][0].toByteArray(), gop[2]);
+            QCOMPARE(frames[2][1].toUInt(), 4500u);
+        } else {
+            now = 12;
+            receiver.tick();
+            receive(missing);
+            QCOMPARE(frames.size(), 1);
+            receive(packetizeVideo(gop[0], true, sequence, 6000, codec));
+            QCOMPARE(frames.size(), 2);
+            QCOMPARE(frames.last()[1].toUInt(), 6000u);
+        }
+        QCOMPARE(receiver.bufferUsage().frames, 0);
     }
 
     void weakNetworkImpairmentRecovery_data()
