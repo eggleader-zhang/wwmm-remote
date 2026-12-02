@@ -24,6 +24,8 @@ QByteArray portMessage(char op, quint16 port)
 
 int desktopVersion(const NearbyDevice &peer)
 {
+    if (peer.capsLockState)
+        return 21;
     if (peer.cursorShape)
         return 20;
     if (!peer.extendedDesktop)
@@ -352,6 +354,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     frameRateProtocol_ = version >= 18;
     codecProtocol_ = version >= 19;
     cursorShapeProtocol_ = version >= 20;
+    capsLockProtocol_ = version >= 21;
     captureCursor_ = !cursorProtocol_ || preferCursor_;
     macKeyboardProtocol_ = version >= 15 && withInput && localOS() == DesktopOS::windows && os == DesktopOS::macOS;
 }
@@ -428,6 +431,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
 {
     ++epoch_;
     resetCursorShapes();
+    remoteCapsLock_.reset();
     host_ = expected.isEmpty();
     interactive_ = withInput;
     format_ = preferredFormat_ = formatLimit_ = Avc420;
@@ -435,6 +439,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
         codecProtocol_ = false;
         frameRateProtocol_ = false;
         rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = false;
+        capsLockProtocol_ = false;
         macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
     }
@@ -618,6 +623,14 @@ void DesktopSession::handle(const QByteArray &data)
     lastSeen_.restart();
     if (data.isEmpty() || data == "K")
         return;
+    const char op = data[0];
+    if (op == 'O') {
+        if (capsLockProtocol_ && state_ == Viewing && interactive_ && data.size() == 2 && quint8(data[1]) <= 1) {
+            remoteCapsLock_ = data[1] != 0;
+            emit capsLockReceived(*remoteCapsLock_);
+        }
+        return;
+    }
     if (extended_ && (state_ == Sharing || state_ == Viewing)) {
         if (rich_ && mediaMessage(data))
             return;
@@ -658,15 +671,16 @@ void DesktopSession::handle(const QByteArray &data)
         emit focusReceived(InputFocus(quint8(data[1])));
         return;
     }
-    const char op = data[0];
     const bool modern = op == 'v' || op == 'y' || op == 'c' || op == 'a';
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool codecOffer = modern && data.size() == baseSize + 4 && (data[baseSize] == 19 || data[baseSize] == 20) &&
+    const bool codecOffer = modern && data.size() == baseSize + 4 &&
+                            (data[baseSize] == 19 || data[baseSize] == 20 || data[baseSize] == 21) &&
                             quint8(data[baseSize + 1]) <= 1 && quint8(data[baseSize + 2]) <= Hevc444 &&
                             quint8(data.back()) <= quint8(data[baseSize + 2]);
-    const bool cursorShapeOffer = codecOffer && data[baseSize] == 20;
+    const bool cursorShapeOffer = codecOffer && data[baseSize] >= 20;
+    const bool capsLockOffer = codecOffer && data[baseSize] == 21;
     const bool frameRateOffer = codecOffer || (cursorOptions && data[baseSize] == 18);
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
@@ -691,6 +705,7 @@ void DesktopSession::handle(const QByteArray &data)
         macKeyboardProtocol_ = macKeysOffer;
         cursorProtocol_ = cursorOffer;
         cursorShapeProtocol_ = cursorShapeOffer;
+        capsLockProtocol_ = capsLockOffer;
         rttProtocol_ = rttOffer;
         frameRateProtocol_ = frameRateOffer;
         codecProtocol_ = codecOffer;
@@ -711,7 +726,7 @@ void DesktopSession::handle(const QByteArray &data)
     } else if (!host_ && state_ == Waiting && modern == extended_ && richOffer == rich_ && adaptiveOffer == adaptive_ &&
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
                frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
-               cursorShapeOffer == cursorShapeProtocol_ &&
+               cursorShapeOffer == cursorShapeProtocol_ && capsLockOffer == capsLockProtocol_ &&
                (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
@@ -894,6 +909,13 @@ void DesktopSession::drainPaste()
 void DesktopSession::reportFocus(InputFocus focus)
 {
     if (state_ == Sharing && interactive_ && !control_->send(QByteArray("J", 1).append(char(focus))))
+        interrupt(tr("输入连接已断开。"));
+}
+
+void DesktopSession::reportCapsLock(bool on)
+{
+    if (state_ == Sharing && interactive_ && capsLockProtocol_ &&
+        !control_->send(QByteArray("O", 1).append(char(on ? 1 : 0))))
         interrupt(tr("输入连接已断开。"));
 }
 
@@ -1098,6 +1120,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};
     rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = cursorUnavailable_ = false;
+    capsLockProtocol_ = false;
+    remoteCapsLock_.reset();
     macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
     displayReady_ = needDisplayIdr_ = listing_ = false;
     captureCursor_ = true;

@@ -12,6 +12,7 @@
 #include "video_link.h"
 #include <QApplication>
 #include <QAction>
+#include <QActionGroup>
 #include <QBuffer>
 #include <QClipboard>
 #include <QContextMenuEvent>
@@ -432,7 +433,7 @@ struct DiscoveryTestAccess {
 
 struct DesktopTransportTest {
     static void startUiSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
-                               const QByteArray &peer, bool interactive = true)
+                               const QByteArray &peer, bool interactive = true, int controlVersion = 20)
     {
         // 使用内存字节流建立真实的控制会话，独立验证界面联动。
         class TestVideoLink final : public VideoLink {
@@ -451,9 +452,15 @@ struct DesktopTransportTest {
         client->other = server;
         share.attach(server, link, {});
         share.startControl();
-        view.setPeerProtocol(localOS(), interactive ? 20 : 3, interactive);
+        view.setPeerProtocol(localOS(), interactive ? controlVersion : 3, interactive);
         view.attach(client, link, peer, interactive);
         view.startControl();
+    }
+
+    static void allowUiInput(DesktopSession &view, DesktopSession &share)
+    {
+        // 离屏测试模拟双方已确认首帧，避免创建原生播放器。
+        view.displayReady_ = share.displayReady_ = true;
     }
 };
 } // wwmm 命名空间
@@ -606,6 +613,7 @@ class PairTest : public QObject
         legacy.remove("rtt");
         legacy.remove("fps");
         legacy.remove("cshape");
+        legacy.remove("capslock");
         emit bus->resolved(index, "one", otherPort, legacy);
         QCOMPARE(find.devices().size(), 1);
         QVERIFY(!find.devices().first().rttProbe);
@@ -640,6 +648,35 @@ class PairTest : public QObject
         QVERIFY(find.devices().isEmpty());
         a.probe.setReceiving(false);
         QVERIFY(bus->advertisements.isEmpty());
+    }
+
+    void discoveryCapsLockHint()
+    {
+        const LanAddress link{QHostAddress("192.168.1.20"), 24, 4, "test"};
+        LanProbe probe([link] { return QList{link}; }, 0);
+        FakeDns *bus = nullptr;
+        Discovery discovery(probe, QByteArray(32, 'a'), "本机", [&](QObject *parent) {
+            return bus = new FakeDns(parent);
+        });
+        QVERIFY(bus);
+        const auto ads = DiscoveryTestAccess::advertisements(discovery, {link, defaultProbePort});
+        QCOMPARE(ads.size(), 1);
+        const auto key = QByteArray(32, 'b');
+        auto fields = ads.first().fields;
+        QCOMPARE(fields.value("capslock"), QStringLiteral("1"));
+        fields["pk"] = QString::fromLatin1(key.toHex());
+        auto v20 = fields;
+        v20.remove("capslock");
+        emit bus->resolved(link.interfaceIndex, "one", defaultProbePort, v20);
+        QVERIFY(discovery.devicesByKey().contains(key));
+        QVERIFY(!discovery.devicesByKey().value(key).capsLockState);
+        emit bus->resolved(link.interfaceIndex, "two", defaultProbePort + 1, fields);
+        QVERIFY(discovery.devicesByKey().value(key).capsLockState);
+        QCOMPARE(discovery.devicesByKey().value(key).endpoint.port, defaultProbePort + 1);
+        fields["capslock"] = "2";
+        emit bus->resolved(link.interfaceIndex, "two", defaultProbePort + 1, fields);
+        QVERIFY(!discovery.devicesByKey().value(key).capsLockState);
+        QCOMPARE(discovery.devicesByKey().value(key).endpoint.port, defaultProbePort);
     }
 
     void discoveryLinkAdvertisements_data()
@@ -2956,6 +2993,110 @@ class PairTest : public QObject
         QVERIFY(dynamic->isHidden());
     }
 
+    void viewerCapsLockButton()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        DesktopViewer dialog(nullptr, true);
+        auto *capsLock = dialog.findChild<QPushButton *>("headerCapsLockButton");
+        auto *fullScreen = dialog.findChild<QPushButton *>("headerFullScreenButton");
+        auto *quickActions = dialog.findChild<QPushButton *>("quickActionsButton");
+        QVERIFY(capsLock && fullScreen && quickActions);
+        dialog.show();
+        QTRY_VERIFY(capsLock->isVisible());
+        QVERIFY(quickActions->geometry().right() < capsLock->x());
+        QVERIFY(capsLock->geometry().right() < fullScreen->x());
+        QCOMPARE(capsLock->text(), QStringLiteral("大写"));
+        QVERIFY(!capsLock->icon().isNull());
+
+        const auto verifyState = [&](std::optional<bool> enabled, const QString &state, const QString &tip,
+                                     const QString &name) {
+            dialog.setRemoteCapsLock(enabled);
+            QCOMPARE(capsLock->property("capsLockState").toString(), state);
+            QCOMPARE(capsLock->toolTip(), tip);
+            QCOMPARE(capsLock->accessibleName(), name);
+        };
+        verifyState(std::nullopt, QStringLiteral("unknown"), QStringLiteral("点击切换远端大写锁定"),
+                    QStringLiteral("切换远端大写锁定"));
+        verifyState(false, QStringLiteral("off"), QStringLiteral("远端大写锁定已关闭（点击开启）"),
+                    QStringLiteral("远端大写锁定已关闭"));
+        verifyState(true, QStringLiteral("on"), QStringLiteral("远端大写锁定已开启（点击关闭）"),
+                    QStringLiteral("远端大写锁定已开启"));
+
+        DesktopViewer readOnly;
+        readOnly.show();
+        QVERIFY(!readOnly.findChild<QPushButton *>("headerCapsLockButton"));
+    }
+
+    void viewerCapsLockSession_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::newRow("v21-control") << 21;
+        QTest::newRow("v20-control") << 20;
+    }
+
+    void viewerCapsLockSession()
+    {
+        QFETCH(int, version);
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, capabilities);
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, capabilities);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey(), true, version);
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        auto *dialog = controls.viewer();
+        QVERIFY(dialog);
+        auto *capsLock = dialog->findChild<QPushButton *>("headerCapsLockButton");
+        QVERIFY(capsLock && capsLock->isVisible() && capsLock->isEnabled());
+        const auto state = [capsLock] { return capsLock->property("capsLockState").toString(); };
+        QCOMPARE(state(), QStringLiteral("unknown"));
+
+        DesktopTransportTest::allowUiInput(view, share);
+        QList<InputEvent> keys;
+        connect(&share, &DesktopSession::inputReceived, &share, [&](const InputEvent &event) {
+            if (event.kind == InputKind::KeyDown || event.kind == InputKind::KeyUp)
+                keys.append(event);
+        });
+        QSignalSpy toggle(dialog, &DesktopViewer::capsLockToggleRequested);
+        QTest::mouseClick(capsLock, Qt::LeftButton);
+        QCOMPARE(toggle.size(), 1);
+        QTRY_COMPARE(keys.size(), 2);
+        QCOMPARE(keys.at(0).kind, InputKind::KeyDown);
+        QCOMPARE(keys.at(1).kind, InputKind::KeyUp);
+        for (const auto &event : keys) {
+            QCOMPARE(event.key, 57);
+            QCOMPARE(event.mods, 0);
+            QVERIFY(!event.macKeyboard);
+        }
+        QCOMPARE(state(), QStringLiteral("unknown"));
+
+        if (version == 21) {
+            share.reportCapsLock(false);
+            QTRY_COMPARE(state(), QStringLiteral("off"));
+            share.reportCapsLock(true);
+            QTRY_COMPARE(state(), QStringLiteral("on"));
+        }
+        share.interrupt(QStringLiteral("测试中断"));
+        QTRY_COMPARE(view.state(), DesktopSession::Interrupted);
+        QCOMPARE(controls.viewer(), dialog);
+        QCOMPARE(state(), QStringLiteral("unknown"));
+    }
+
     void viewerFrameRateControls()
     {
         const IsolatedViewerSettings settings;
@@ -3130,13 +3271,16 @@ class PairTest : public QObject
     {
         const IsolatedViewerSettings settings;
         QVERIFY(settings.isValid());
-        constexpr auto key = "desktop/videoFormat";
+        constexpr auto legacyKey = "desktop/videoFormat";
+        QSettings().setValue(legacyKey, QStringLiteral("h264"));
         Node viewer("查看端"), host("共享端");
         QVERIFY(!host.links.isEmpty());
         QString error;
         QVERIFY(viewer.store.open(error) && host.store.open(error));
         host.probe.setReceiving(true);
-        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        const auto peer = host.store.publicKey();
+        const auto key = QStringLiteral("viewer/peers/%1/videoFormat").arg(QString::fromLatin1(peer.toHex()));
+        QVERIFY(viewer.store.remember(peer, host.name, error));
         QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
         Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
                             [](QObject *parent) { return new FakeDns(parent); });
@@ -3150,15 +3294,14 @@ class PairTest : public QObject
             QWidget window;
             QMenu settingsMenu;
             DesktopControls controls(view, discovery, &settingsMenu, &window);
-            if (reload) {
-                QCOMPARE(view.preferredCodec(), VideoCodec::HEVC);
-                QCOMPARE(view.preferredChroma(), VideoChroma::YUV444);
-            }
-            DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
+            DesktopTransportTest::startUiSession(view, share, host.links.first(), peer);
             QTRY_COMPARE(share.state(), DesktopSession::Requested);
+            // 对端在接受请求前就应收到旧全局值或该设备的独立偏好。
+            const auto expectedCodec = reload ? VideoCodec::HEVC : VideoCodec::H264;
+            QCOMPARE(share.codec(), expectedCodec);
             share.accept();
             QTRY_COMPARE(view.state(), DesktopSession::Viewing);
-            QCOMPARE(view.codec(), VideoCodec::HEVC);
+            QCOMPARE(view.codec(), expectedCodec);
             QCOMPARE(view.chroma(), VideoChroma::YUV420);
 
             auto *dialog = controls.viewer();
@@ -3175,7 +3318,7 @@ class PairTest : public QObject
                 QVERIFY(actions.at(2)->isChecked() && !actions.at(2)->isEnabled());
                 QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.265"));
             } else {
-                QVERIFY(!QSettings().contains(key) && actions.at(1)->isChecked());
+                QVERIFY(!QSettings().contains(key) && actions.at(0)->isChecked());
                 const QStringList values{"h264", "hevc", "hevc444"};
                 for (qsizetype i = 0; i < actions.size(); ++i) {
                     actions.at(i)->trigger();
@@ -3189,9 +3332,154 @@ class PairTest : public QObject
                 QCOMPARE(notice->text(), QStringLiteral("已自动回退至 H.265"));
                 QCOMPARE(QSettings().value(key).toString(), QStringLiteral("hevc444"));
             }
+            QCOMPARE(QSettings().value(legacyKey).toString(), QStringLiteral("h264"));
             view.stop();
             QTRY_COMPARE(share.state(), DesktopSession::Idle);
         }
+    }
+
+    void viewerPeerPreferences()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node viewer("查看端"), first("设备 A"), second("设备 B");
+        QVERIFY(!first.links.isEmpty() && !second.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error));
+        for (auto *host : {&first, &second}) {
+            QVERIFY(host->store.open(error));
+            host->probe.setReceiving(true);
+            QVERIFY(viewer.store.remember(host->store.publicKey(), host->name, error));
+            QVERIFY(host->store.remember(viewer.store.publicKey(), viewer.name, error));
+        }
+        const auto codecs = [] { return VideoCodecCapabilities{true, true, true, true}; };
+        const auto allowInput = [](QString &) { return true; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, codecs);
+        DesktopSession shareFirst(first.probe, first.store, allowInput, nullptr, codecs);
+        DesktopSession shareSecond(second.probe, second.store, allowInput, nullptr, codecs);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        const DesktopDisplay display{1, "主屏", {3840, 2160}, true, "main"};
+        QRect firstGeometry, secondGeometry;
+        const struct {
+            bool firstPeer, configure;
+        } visits[] = {{true, true}, {true, false}, {false, true}, {false, false}, {true, false}};
+
+        for (const auto [firstPeer, configure] : visits) {
+            auto &host = firstPeer ? first : second;
+            auto &share = firstPeer ? shareFirst : shareSecond;
+            auto &windowed = firstPeer ? firstGeometry : secondGeometry;
+            const auto peer = host.store.publicKey();
+            const auto group = QStringLiteral("viewer/peers/%1/").arg(QString::fromLatin1(peer.toHex()));
+            const auto quality = firstPeer ? VideoQuality::QHD : VideoQuality::UHD;
+            const int fps = firstPeer ? 120 : 30;
+            const auto codec = firstPeer ? VideoCodec::H264 : VideoCodec::HEVC;
+            const auto chroma = firstPeer ? VideoChroma::YUV420 : VideoChroma::YUV444;
+            DesktopTransportTest::startUiSession(view, share, host.links.first(), peer, true, 21);
+            QTRY_COMPARE(share.state(), DesktopSession::Requested);
+            QCOMPARE(share.codec(), configure ? VideoCodec::HEVC : codec);
+            QCOMPARE(share.chroma(), configure ? VideoChroma::YUV420 : chroma);
+            share.accept();
+            QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+            QCOMPARE(view.peerKey(), peer);
+            QPointer<DesktopViewer> dialog(controls.viewer());
+            QVERIFY(dialog && dialog->isVisible());
+            auto *original = dialog->findChild<QAction *>("originalPixels");
+            auto *fullscreen = dialog->findChild<QAction *>("toggleFullScreen");
+            QVERIFY(original && fullscreen);
+            const bool restoreOriginalAndFullScreen = !configure && firstPeer;
+            QCOMPARE(dialog->inputSurface()->viewport().originalPixels, restoreOriginalAndFullScreen);
+            QTRY_COMPARE(dialog->isFullScreen(), restoreOriginalAndFullScreen);
+
+            // 帧率在建连后即可恢复，画质等到远端公布首个显示器再恢复。
+            QTRY_COMPARE(view.frameRate(), configure ? videoFps : fps);
+            QCOMPARE(view.displayId(), 0u);
+            QCOMPARE(view.qualityLimit(), VideoQuality::FullHD);
+            share.updateHostDisplays({display});
+            QTRY_COMPARE(view.displayId(), display.id);
+            if (configure) {
+                auto *qualities = dialog->sessionMenu()->findChild<QMenu *>("qualityMenu");
+                auto *rates = dialog->sessionMenu()->findChild<QMenu *>("frameRateMenu");
+                auto *formats = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
+                QVERIFY(qualities && rates && formats);
+                qualities->actions().at(int(quality))->trigger();
+                rates->actions().at(firstPeer ? 2 : 0)->trigger();
+                formats->actions().at(firstPeer ? 0 : 2)->trigger();
+                dialog->resize(firstPeer ? QSize(600, 420) : QSize(560, 390));
+                dialog->move(dialog->screen()->availableGeometry().topLeft() +
+                             (firstPeer ? QPoint(42, 48) : QPoint(61, 65)));
+                windowed = dialog->geometry();
+                original->trigger();
+                fullscreen->trigger();
+                QTRY_VERIFY(dialog->isFullScreen());
+                if (!firstPeer) {
+                    original->actionGroup()->actions().first()->trigger();
+                    fullscreen->trigger();
+                    QTRY_VERIFY(!dialog->isFullScreen());
+                }
+            } else if (firstPeer) {
+                fullscreen->trigger();
+                QTRY_VERIFY(!dialog->isFullScreen());
+                QTRY_COMPARE(dialog->geometry(), windowed);
+                fullscreen->trigger();
+                QTRY_VERIFY(dialog->isFullScreen());
+            } else {
+                QTRY_COMPARE(dialog->geometry(), windowed);
+            }
+
+            QTRY_COMPARE(view.quality(), quality);
+            QTRY_COMPARE(view.frameRate(), fps);
+            QTRY_COMPARE(view.codec(), codec);
+            QTRY_COMPARE(view.chroma(), chroma);
+            QCOMPARE(dialog->inputSurface()->viewport().originalPixels, firstPeer);
+            QCOMPARE(dialog->isFullScreen(), firstPeer);
+            if (configure && firstPeer) {
+                QVERIFY(view.reduceQuality());
+                QTRY_COMPARE(view.quality(), VideoQuality::FullHD);
+                QVERIFY(view.reduceFrameRate());
+                QTRY_COMPARE(view.frameRate(), videoFps);
+            } else if (configure) {
+                QVERIFY(view.reduceVideoFormat());
+                QTRY_COMPARE(view.chroma(), VideoChroma::YUV420);
+            }
+
+            QVERIFY(dialog->close());
+            QTRY_COMPARE(view.state(), DesktopSession::Idle);
+            QTRY_COMPARE(share.state(), DesktopSession::Idle);
+            QTRY_VERIFY(dialog.isNull());
+            QSettings saved;
+            QCOMPARE(saved.value(group + "quality").toString(), firstPeer ? "1440p" : "4k");
+            QCOMPARE(saved.value(group + "frameRate").toInt(), fps);
+            QCOMPARE(saved.value(group + "videoFormat").toString(), firstPeer ? "h264" : "hevc444");
+            QCOMPARE(saved.value(group + "originalPixels").toBool(), firstPeer);
+            QCOMPARE(saved.value(group + "fullScreen").toBool(), firstPeer);
+        }
+
+        // 首个显示器就绪前手动选择画质，应取消本次连接待恢复的旧值。
+        const auto peer = first.store.publicKey();
+        DesktopTransportTest::startUiSession(view, shareFirst, first.links.first(), peer, true, 21);
+        QTRY_COMPARE(shareFirst.state(), DesktopSession::Requested);
+        shareFirst.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_COMPARE(view.frameRate(), 120);
+        QCOMPARE(view.displayId(), 0u);
+        QVERIFY(controls.viewer());
+        emit controls.viewer()->qualityRequested(VideoQuality::FullHD);
+        QSignalSpy qualityChanges(&view, &DesktopSession::qualityChanged);
+        shareFirst.updateHostDisplays({display});
+        QTRY_COMPARE(view.displayId(), display.id);
+        // 等待后发的帧率请求得到应答，确保先前的画质请求也已处理。
+        view.chooseFrameRate(videoFps);
+        QTRY_COMPARE(view.frameRate(), videoFps);
+        QVERIFY(qualityChanges.isEmpty());
+        QCOMPARE(view.qualityLimit(), VideoQuality::FullHD);
+        const auto key = QStringLiteral("viewer/peers/%1/quality").arg(QString::fromLatin1(peer.toHex()));
+        QCOMPARE(QSettings().value(key).toString(), QStringLiteral("1080p"));
+        view.stop();
+        QTRY_COMPARE(shareFirst.state(), DesktopSession::Idle);
     }
 
     void viewerStatsCornersAndTrend()
@@ -3333,6 +3621,7 @@ class PairTest : public QObject
             QCOMPARE(headerFull->minimumSizeHint(), hint);
             if (headerFull->isVisible()) {
                 QTRY_VERIFY(headerFull->width() >= hint.width());
+                QVERIFY(header->rect().contains(headerFull->geometry()));
                 QCOMPARE(headerFull->height(), quick->height());
                 QCOMPARE(headerFull->height(), center->height());
             }
@@ -3349,22 +3638,29 @@ class PairTest : public QObject
         };
 
         setTheme(false);
+        dialog.setPeerName(QStringLiteral("远程工作站的长设备名称"));
+        dialog.setDisplays({{1, "工作站主屏幕", {3840, 2160}, true, {}},
+                            {2, "工作站副屏幕", {2560, 1440}, false, {}}}, 1);
         dialog.resize(600, 420);
         dialog.move(dialog.screen()->availableGeometry().topLeft() + QPoint(52, 48));
         dialog.show();
         QTRY_VERIFY(header->isVisible() && ball->isHidden());
         surface->presented();
+        QCOMPARE(dialog.width(), 600);
         verifyButton(QStringLiteral("全屏"));
         const QRect windowed = dialog.geometry();
         QEvent deactivate(QEvent::WindowDeactivate);
         QCoreApplication::sendEvent(&dialog, &deactivate);
         QSettings saved;
         saved.beginGroup(QStringLiteral("viewer/peers/") + QString::fromLatin1(firstKey.toHex()));
-        QVERIFY(!saved.value("geometry").toByteArray().isEmpty());
+        const auto savedGeometry = saved.value("geometry").toByteArray();
+        QVERIFY(!savedGeometry.isEmpty());
 
         // 点击顶部全屏按钮进入全屏：顶部栏隐藏，全屏悬浮球显示，且移至顶部边缘不再弹出顶部栏。
         QTest::mouseClick(headerFull, Qt::LeftButton);
         QTRY_VERIFY(dialog.isFullScreen() && header->isHidden() && ball->isVisible());
+        QVERIFY(saved.value("fullScreen").toBool());
+        QCOMPARE(saved.value("geometry").toByteArray(), savedGeometry);
         verifyButton(QStringLiteral("退出全屏"));
         QTRY_COMPARE(video->geometry().size(), dialog.size());
         setTheme(true);
@@ -3390,6 +3686,7 @@ class PairTest : public QObject
         QTest::keyClick(ballSwitch, Qt::Key_F, modifiers);
         QTRY_VERIFY(!dialog.isFullScreen() && popup->isHidden() && header->isVisible() && ball->isHidden());
         QTRY_COMPARE(dialog.geometry(), windowed);
+        QCOMPARE(saved.value("fullScreen", true).toBool(), false);
         verifyButton(QStringLiteral("全屏"));
 
         // 验证交互视频表面只在本地处理全屏快捷键，旧快捷键仍交给远端。
@@ -3436,6 +3733,7 @@ class PairTest : public QObject
         original->trigger();
         QVERIFY(dialog.inputSurface()->viewport().originalPixels);
         dialog.close();
+        QCOMPARE(saved.value("fullScreen", true).toBool(), false);
         DesktopViewer reopened;
         reopened.setPeerIdentity(firstKey);
         reopened.show();
@@ -3445,6 +3743,53 @@ class PairTest : public QObject
         QVERIFY(!reopened.inputSurface()->viewport().originalPixels);
         reopened.setPeerIdentity(firstKey);
         QVERIFY(reopened.inputSurface()->viewport().originalPixels);
+
+        // 隐藏时的全屏切换同样保存，尚未显示就关闭时保留待恢复状态。
+        reopened.hide();
+        auto *reopenedFull = reopened.findChild<QAction *>("toggleFullScreen");
+        QVERIFY(reopenedFull);
+        reopenedFull->trigger();
+        QVERIFY(reopened.isHidden() && saved.value("fullScreen").toBool());
+        reopened.setPeerIdentity(secondKey);
+        {
+            DesktopViewer pending;
+            pending.setPeerIdentity(firstKey);
+            QVERIFY(pending.close());
+        }
+        QVERIFY(saved.value("fullScreen").toBool());
+
+        // 隐藏或可见时切换设备均应用该设备的全屏状态。
+        reopened.setPeerIdentity(firstKey);
+        reopened.setPeerIdentity(secondKey);
+        reopened.show();
+        QVERIFY(!reopened.isFullScreen());
+        reopened.setPeerIdentity(firstKey);
+        QTRY_VERIFY(reopened.isFullScreen());
+        reopened.setPeerIdentity(secondKey);
+        QTRY_VERIFY(!reopened.isFullScreen());
+
+        // 首次显示前手动退出全屏会取消待恢复的状态。
+        reopened.hide();
+        reopened.setPeerIdentity(firstKey);
+        reopenedFull->trigger();
+        QVERIFY(reopened.isHidden() && !saved.value("fullScreen").toBool());
+        reopened.show();
+        QVERIFY(!reopened.isFullScreen());
+        QTRY_COMPARE(reopened.geometry(), windowed);
+
+        // 外部窗口状态变化退出全屏后，仍可保存随后调整的位置和大小。
+        reopenedFull->trigger();
+        QTRY_VERIFY(reopened.isFullScreen());
+        reopened.showNormal();
+        QTRY_COMPARE(reopened.geometry(), windowed);
+        QTRY_COMPARE(saved.value("fullScreen", true).toBool(), false);
+        const QRect adjusted(windowed.topLeft() + QPoint(12, 12), QSize(620, 440));
+        reopened.setGeometry(adjusted);
+        reopened.hide();
+        DesktopViewer adjustedWindow;
+        adjustedWindow.setPeerIdentity(firstKey);
+        adjustedWindow.show();
+        QTRY_COMPARE(adjustedWindow.geometry(), adjusted);
     }
 
     void viewerDisplaySwitchLoadingAndShortcuts()

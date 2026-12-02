@@ -7,7 +7,7 @@ namespace wwmm {
 void DesktopSession::appendMediaOptions(QByteArray &message) const
 {
     if (codecProtocol_) {
-        message.append(char(cursorShapeProtocol_ ? 20 : 19)).append(char(captureCursor_))
+        message.append(char(capsLockProtocol_ ? 21 : cursorShapeProtocol_ ? 20 : 19)).append(char(captureCursor_))
             .append(char(formatLimit_)).append(char(preferredFormat_));
     } else if (cursorProtocol_) {
         message.append(char(frameRateProtocol_ ? 18 : rttProtocol_ ? 17 : 16));
@@ -39,7 +39,7 @@ void DesktopSession::chooseVideoFormat(VideoCodec codec, VideoChroma chroma)
         (chroma != VideoChroma::YUV420 && (codec != VideoCodec::HEVC || chroma != VideoChroma::YUV444)))
         return;
     const auto choice = codec == VideoCodec::H264 ? Avc420 : chroma == VideoChroma::YUV444 ? Hevc444 : Hevc420;
-    if (state_ == Idle || state_ == Interrupted) {
+    if (state_ == Idle || state_ == Interrupted || state_ == Connecting) {
         initialFormat_ = choice;
         preferredFormat_ = choice;
         return;

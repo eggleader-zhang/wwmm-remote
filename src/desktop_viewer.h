@@ -20,6 +20,7 @@ class QAction;
 
 namespace wwmm {
 QString toggleFullScreenShortcutText(DesktopOS os = localOS());
+QString peerViewSettings(const QByteArray &key);
 
 enum class RemoteShortcut { SwitchApp, LockScreen, Search, Overview, ShowDesktop };
 enum class StatsCorner { TopLeft, TopRight, BottomLeft, BottomRight };
@@ -28,6 +29,7 @@ struct CursorShape;
 class ControlCenterPopup;
 class ElidedLabel;
 class FullscreenBall;
+class HeaderCapsLockButton;
 class HeaderFullScreenButton;
 class InputWindow;
 class QuickActionsPopup;
@@ -50,6 +52,7 @@ class DesktopViewer final : public QDialog {
     void setLocalCursorVisible(bool visible);
     void setRemoteCursorShape(const CursorShape &shape);
     void clearRemoteCursorShape();
+    void setRemoteCapsLock(std::optional<bool> enabled);
     void setStatus(const QString &text, int durationMs = 6000, bool showInFullscreen = false);
     void waitForPicture(const QString &message);
     void pictureShown();
@@ -72,6 +75,7 @@ class DesktopViewer final : public QDialog {
   signals:
     void switchRequested();
     void remoteShortcutRequested(wwmm::RemoteShortcut shortcut);
+    void capsLockToggleRequested();
     void displayRequested(quint64 id);
     void qualityRequested(wwmm::VideoQuality quality);
     void frameRateRequested(int fps);
@@ -100,6 +104,8 @@ class DesktopViewer final : public QDialog {
     void applyViewport();
     void captureWindowedGeometry();
     void saveViewState();
+    void setViewerFullScreen(bool fullscreen);
+    void finishFullScreenTransition();
     void toggleFullScreen();
     void updateFullscreenButton();
     bool viewerIsActive() const;
@@ -125,13 +131,14 @@ class DesktopViewer final : public QDialog {
     QPushButton *retry_;
     QWidget *header_ = nullptr;
     QPushButton *quickActions_ = nullptr, *controlCenter_ = nullptr;
+    HeaderCapsLockButton *capsLockButton_ = nullptr;
     HeaderFullScreenButton *headerFullScreen_ = nullptr;
     FullscreenBall *fullscreenBall_ = nullptr;
     QuickActionsPopup *quickActionsPopup_ = nullptr;
     ControlCenterPopup *popup_ = nullptr;
-    ElidedLabel *peerLabel_, *status_;
+    ElidedLabel *peerLabel_, *sessionTime_, *status_;
     QTabBar *displayTabs_;
-    QLabel *shield_, *networkSignal_, *sessionTime_;
+    QLabel *shield_, *networkSignal_;
     StatsOverlay *statsOverlay_;
     QMenu *menu_, *displays_, *quality_, *frameRate_, *videoFormat_;
     QAction *fit_, *original_, *fullScreen_, *fullscreenBallAction_, *sound_, *collaboration_, *monitoring_, *stats_;
@@ -143,6 +150,8 @@ class DesktopViewer final : public QDialog {
     std::optional<bool> darkTheme_;
     std::optional<double> lastJitterMs_, lastLossPercent_;
     QByteArray peerKey_, windowedGeometry_;
+    bool restoreFullScreen_ = false, windowedGeometryLocked_ = false;
+    bool waitingForCocoaFullScreenExit_ = false;
     QString peerName_, waitingMessage_, notice_, preedit_;
     QElapsedTimer sessionClock_;
     QTimer sessionTimer_, noticeTimer_;

@@ -12,6 +12,7 @@ class QCheckBox;
 class QAction;
 class QMenu;
 class QPushButton;
+class QVariant;
 class QVBoxLayout;
 
 namespace wwmm {
@@ -36,6 +37,10 @@ class DesktopControls final : public QWidget {
     friend struct DesktopTransportTest;
     struct Callbacks;
     void updateState();
+    void loadPeerVideoFormat();
+    void loadPeerMediaPreferences();
+    void applyPendingPeerQuality();
+    void savePeerPreference(const QString &name, const QVariant &value);
     void updateCursorAction();
     bool dynamicCursorActive() const;
     void updateCursorPolling(bool reset = false);
@@ -57,6 +62,7 @@ class DesktopControls final : public QWidget {
     std::optional<NearbyDevice> reconnectPeer() const;
     void updateReconnect();
     void refreshInputFocus();
+    void refreshCapsLock(bool force = false);
     DesktopSession &session_;
     Discovery &discovery_;
     QLabel *label_;
@@ -95,6 +101,9 @@ class DesktopControls final : public QWidget {
     VideoChroma playerChroma_ = VideoChroma::YUV420;
     bool dragging_ = false, viewerHasPicture_ = false, macHintShown_ = false;
     std::optional<InputFocus> lastFocus_;
+    std::optional<bool> lastCapsLock_;
+    std::optional<VideoQuality> pendingPeerQuality_;
+    bool peerVideoFormatLoaded_ = false;
     bool focusPending_ = false;
 };
 } // namespace wwmm

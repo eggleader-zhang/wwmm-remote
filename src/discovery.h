@@ -33,6 +33,7 @@ struct NearbyDevice {
     bool codecNegotiation = false;
     bool cursorShape = false;
     LanMedium peerMedium = LanMedium::Unknown;
+    bool capsLockState = false;
     // Missing DNS-SD hints still allow an explicit, authenticated session request.
     bool canRequestDesktop(bool withInput) const
     {

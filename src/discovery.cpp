@@ -125,6 +125,7 @@ QList<Advertisement> Discovery::advertisements() const
                      {"mackeys", "1"},
                      {"cursor", "1"},
                      {"cshape", "1"},
+                     {"capslock", "1"},
                      {"rtt", "1"},
                      {"fps", "1"},
                      {"hevc", hevc_ ? "1" : "0"},
@@ -190,7 +191,8 @@ void Discovery::resolved(unsigned index, const QString &instance, quint16 port, 
                       fields.value("hevc") == "1" && fields.value("yuv444") == "1",
                       fields.value("hevc") == "0" || fields.value("hevc") == "1",
                       fields.value("cshape") == "1",
-                      peerMedium(fields)};
+                      peerMedium(fields),
+                      fields.value("capslock") == "1"};
     const auto previous = seen_.constFind(source);
     if (previous == seen_.cend() ? seen_.size() >= 256 : *previous == peer)
         return;
@@ -210,7 +212,7 @@ const QMap<QByteArray, NearbyDevice> &Discovery::devicesByKey() const
         return *byKey_;
     auto &unique = byKey_.emplace();
     auto preference = [](const NearbyDevice &d) {
-        return std::tuple{d.desktop, d.cursorShape, d.extendedDesktop, d.richMedia, d.adaptiveVideo,
+        return std::tuple{d.desktop, d.capsLockState, d.cursorShape, d.extendedDesktop, d.richMedia, d.adaptiveVideo,
                           d.cursorVisibility, d.macKeyboard, d.rttProbe, d.frameRateControl, d.codecNegotiation,
                           d.hevc, d.hevc444,
                           std::min(d.link.medium, d.peerMedium), d.link.medium, d.peerMedium,

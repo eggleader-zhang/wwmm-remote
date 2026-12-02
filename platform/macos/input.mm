@@ -3,6 +3,9 @@
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include "native_input.h"
+#include <Availability.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 #include <QBuffer>
 #include <QImage>
 #include <QProcess>
@@ -60,7 +63,27 @@ CGEventFlags flagsFor(quint8 mods)
     return f;
 }
 
-constexpr quint8 upArrowUsage = 82, f11Usage = 68;
+constexpr quint8 capsLockUsage = 57, upArrowUsage = 82, f11Usage = 68;
+
+bool toggleSystemCapsLock()
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
+    const auto mainPort = kIOMainPortDefault;
+#else
+    const auto mainPort = kIOMasterPortDefault;
+#endif
+    const auto service = IOServiceGetMatchingService(mainPort, IOServiceMatching(kIOHIDSystemClass));
+    if (!service)
+        return false;
+    const auto releaseService = qScopeGuard([service] { IOObjectRelease(service); });
+    io_connect_t connection = IO_OBJECT_NULL;
+    if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connection) != KERN_SUCCESS)
+        return false;
+    const auto closeConnection = qScopeGuard([connection] { IOServiceClose(connection); });
+    bool on = false;
+    return IOHIDGetModifierLockState(connection, kIOHIDCapsLockState, &on) == KERN_SUCCESS &&
+           IOHIDSetModifierLockState(connection, kIOHIDCapsLockState, !on) == KERN_SUCCESS;
+}
 
 constexpr CGEventFlags hardwareFlagsFor(quint8 usage)
 {
@@ -147,6 +170,7 @@ class MacInput final : public InputSink {
     quint8 swallowedDockKey_ = 0;
     quint8 otherSwallowedDockKey_ = 0;
     bool upArrowPosted_ = false, f11Posted_ = false;
+    bool capsLockEventPosted_ = false;
     std::optional<CGPoint> lastPointer_;
     CursorVisibilityState cursorVisibility_;
 
@@ -224,6 +248,15 @@ class MacInput final : public InputSink {
 
     bool key(quint8 usage, bool down, bool repeat) override
     {
+        if (usage == capsLockUsage) {
+            // 只在首次按下时翻转锁定状态。回退投递了按下事件时，仍需投递对应的抬起事件。
+            if (repeat || (!down && !capsLockEventPosted_))
+                return true;
+            if (down && toggleSystemCapsLock()) {
+                recordKeyboardInput();
+                return true;
+            }
+        }
         bool *postedDockKey = nullptr;
         if (usage == upArrowUsage)
             postedDockKey = &upArrowPosted_;
@@ -251,7 +284,12 @@ class MacInput final : public InputSink {
             *postedDockKey = down;
         if (down)
             recordKeyboardInput();
-        return post(event, flagsFor(mods_) | hardwareFlagsFor(usage));
+        auto flags = flagsFor(mods_) | hardwareFlagsFor(usage);
+        if (usage == capsLockUsage)
+            capsLockEventPosted_ = down;
+        else if (systemCapsLockOn())
+            flags |= kCGEventFlagMaskAlphaShift;
+        return post(event, flags);
     }
 
     quint8 letterKey(quint8 ascii) override
@@ -376,6 +414,11 @@ CFTypeRef attribute(AXUIElementRef element, CFStringRef name)
     return result;
 }
 } // namespace
+
+bool systemCapsLockOn()
+{
+    return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0;
+}
 
 quint64 clipboardRevision()
 {

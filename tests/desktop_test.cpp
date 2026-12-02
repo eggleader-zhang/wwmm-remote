@@ -730,6 +730,7 @@ class DesktopTest final : public QObject
         QCOMPARE(hidKey(DesktopOS::windows, 0x136), quint8(229));
         QCOMPARE(hidKey(DesktopOS::windows, 0x145), quint8(83));
         QCOMPARE(nativeKeyCode(DesktopOS::windows, 229), 0x36);
+        QCOMPARE(nativeKeyCode(DesktopOS::windows, 57), 0x3a);
         QCOMPARE(nativeKeyCode(DesktopOS::windows, 83), 0x45);
 
         constexpr std::array<quint32, 8> virtualKeys{0xa2, 0xa0, 0xa4, 0x5b, 0xa3, 0xa1, 0xa5, 0x5c};
@@ -2463,6 +2464,112 @@ class DesktopTest final : public QObject
         QVERIFY(cursorFrames(wire).isEmpty());
     }
 
+    void capsLockNegotiation_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<bool>("withInput");
+        QTest::newRow("v21-control") << 21 << true;
+        QTest::newRow("v21-view-only") << 21 << false;
+        QTest::newRow("v20-control") << 20 << true;
+    }
+
+    void capsLockNegotiation()
+    {
+        QFETCH(int, version);
+        QFETCH(bool, withInput);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.cursorShape = true;
+        peer.capsLockState = version == 21;
+        auto &view = viewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, version, withInput));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        auto *viewChannel = DesktopTransportTest::control(view);
+        auto *shareChannel = DesktopTransportTest::control(share);
+        QSignalSpy viewWire(viewChannel, &TrustedChannel::message);
+        QSignalSpy shareWire(shareChannel, &TrustedChannel::message);
+        QSignalSpy received(&view, &DesktopSession::capsLockReceived);
+        QSignalSpy receivedByShare(&share, &DesktopSession::capsLockReceived);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QCOMPARE(share.state(), DesktopSession::Sharing);
+        QVERIFY(!viewWire.isEmpty());
+        const auto reply = viewWire.first().first().toByteArray();
+        const int baseSize = withInput ? 4 : 3;
+        QCOMPARE(reply.size(), baseSize + 4);
+        QCOMPARE(reply[baseSize], char(version));
+        for (auto *session : {&share, &view}) {
+            QCOMPARE(session->supportsCapsLockState(), version == 21);
+            QVERIFY(session->supportsCursorShape());
+            QVERIFY(!session->remoteCapsLock().has_value());
+        }
+
+        const auto onMessage = QByteArray("O", 1).append(char(1));
+        const auto offMessage = QByteArray("O", 1).append(char(0));
+        if (version == 21 && withInput) {
+            share.reportCapsLock(true);
+            QTRY_COMPARE(received.size(), 1);
+            QCOMPARE(received.at(0).at(0).toBool(), true);
+            QCOMPARE(view.remoteCapsLock(), std::optional(true));
+            share.reportCapsLock(false);
+            QTRY_COMPARE(received.size(), 2);
+            QCOMPARE(received.at(1).at(0).toBool(), false);
+            QCOMPARE(view.remoteCapsLock(), std::optional(false));
+            QList<QByteArray> reports;
+            for (const auto &entry : viewWire) {
+                const auto message = entry.first().toByteArray();
+                if (message.startsWith('O'))
+                    reports.append(message);
+            }
+            QCOMPARE(reports, (QList<QByteArray>{onMessage, offMessage}));
+
+            // 验证长度、取值和消息方向，随后用同一通道的有效消息确认处理完毕。
+            for (const auto &message : {QByteArray("O"), QByteArray("O", 1).append(char(2)), onMessage + char(0)})
+                QVERIFY(shareChannel->send(message));
+            QSignalSpy focus(&view, &DesktopSession::focusReceived);
+            share.reportFocus(InputFocus::Text);
+            QTRY_COMPARE(focus.size(), 1);
+            QCOMPARE(received.size(), 2);
+            QCOMPARE(view.remoteCapsLock(), std::optional(false));
+
+            QVERIFY(viewChannel->send(onMessage));
+            QTRY_VERIFY(std::any_of(shareWire.cbegin(), shareWire.cend(), [&](const auto &entry) {
+                return entry.first().toByteArray() == onMessage;
+            }));
+            QVERIFY(receivedByShare.isEmpty());
+            QVERIFY(!share.remoteCapsLock().has_value());
+        } else {
+            share.reportCapsLock(true);
+            share.reportCapsLock(false);
+            view.reportCapsLock(true);
+            share.enableSound(true);
+            QTRY_VERIFY(view.peerSound());
+            for (const auto &entry : viewWire)
+                QVERIFY(!entry.first().toByteArray().startsWith('O'));
+
+            // 未协商能力或只读时，忽略对端主动发送的状态。
+            QVERIFY(shareChannel->send(onMessage));
+            share.enableSound(false);
+            QTRY_VERIFY(!view.peerSound());
+            QVERIFY(received.isEmpty());
+            QVERIFY(!view.remoteCapsLock().has_value());
+        }
+        QCOMPARE(view.state(), DesktopSession::Viewing);
+        QCOMPARE(share.state(), DesktopSession::Sharing);
+        share.interrupt(QStringLiteral("测试中断"));
+        QTRY_COMPARE(view.state(), DesktopSession::Interrupted);
+        for (auto *session : {&share, &view}) {
+            QVERIFY(!session->supportsCapsLockState());
+            QVERIFY(!session->remoteCapsLock().has_value());
+        }
+    }
+
     void videoFormatPreferenceSurvivesReconnect()
     {
         const auto capabilities = [] { return VideoCodecCapabilities{true, true, true, true}; };
@@ -3412,7 +3519,7 @@ class DesktopTest final : public QObject
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
                                    [&](auto info) { endpointInfo = info; });
         QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, 20u);
+        QCOMPARE(endpointInfo->desktopVersion, 21u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());
@@ -3428,6 +3535,7 @@ class DesktopTest final : public QObject
             QVERIFY(session->extended() && session->richMedia() && session->canSetRemoteCursor());
             QVERIFY(session->supportsRttProbe() && session->frameRateProtocol() && session->codecProtocol());
             QVERIFY(session->supportsCursorShape() && session->canSyncCursorShape());
+            QVERIFY(session->supportsCapsLockState());
             QVERIFY(session->supportsHevc() && session->supportsChroma444());
             QCOMPARE(session->codec(), VideoCodec::HEVC);
         }

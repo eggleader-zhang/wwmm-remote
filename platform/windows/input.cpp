@@ -274,6 +274,11 @@ QString windowClass(HWND hwnd)
 }
 } // namespace
 
+bool systemCapsLockOn()
+{
+    return (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+}
+
 quint64 clipboardRevision()
 {
     return GetClipboardSequenceNumber();

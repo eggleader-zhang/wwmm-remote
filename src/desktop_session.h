@@ -115,6 +115,9 @@ class DesktopSession final : public QObject {
     void reportCursorUnavailable();
     void sendCursorShape(const CursorShape &shape);
 
+    bool supportsCapsLockState() const { return capsLockProtocol_; }
+    std::optional<bool> remoteCapsLock() const { return remoteCapsLock_; }
+    void reportCapsLock(bool on);
     void sendInput(InputEvent event, bool useMacKeyboard = true);
     void reportFocus(InputFocus focus);
     void accept(bool rememberDevice = false);
@@ -144,6 +147,7 @@ class DesktopSession final : public QObject {
     void captureCursorChanged();
     void remoteCursorUnavailable();
     void cursorShapeReceived(const wwmm::CursorShape &shape);
+    void capsLockReceived(bool on);
 
   private:
     friend struct DesktopTransportTest;
@@ -205,6 +209,8 @@ class DesktopSession final : public QObject {
     bool interactive_ = false, extended_ = false, displayReady_ = false, needDisplayIdr_ = false;
     bool macKeyboardProtocol_ = false, autoMacKeys_ = true;
     bool cursorProtocol_ = false, cursorShapeProtocol_ = false, cursorUnavailable_ = false;
+    bool capsLockProtocol_ = false;
+    std::optional<bool> remoteCapsLock_;
     bool preferCursor_ = true, captureCursor_ = true;
     CursorShapeCache<quint64, bool> sentCursorShapes_;
     CursorShapeReceiver receivedCursorShapes_;

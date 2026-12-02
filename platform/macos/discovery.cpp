@@ -131,7 +131,7 @@ private:
         }
         ServiceFields fields;
         for (auto key : {"v", "pk", "name", "addr", "os", "desk", "input", "office", "media", "adapt",
-                         "mackeys", "cursor", "cshape", "rtt", "fps", "hevc", "yuv444", "link"}) {
+                         "mackeys", "cursor", "cshape", "rtt", "fps", "hevc", "yuv444", "capslock", "link"}) {
             uint8_t size = 0;
             auto data = static_cast<const char *>(TXTRecordGetValuePtr(length, txt, key, &size));
             if (data)

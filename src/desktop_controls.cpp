@@ -48,12 +48,23 @@
 
 namespace wwmm {
 namespace {
-constexpr quint8 leftControl = 224, leftGui = 227, tab = 43;
-constexpr auto videoFormatSetting = "desktop/videoFormat";
+constexpr quint8 leftControl = 224, leftGui = 227, tab = 43, capsLockUsage = 57;
+constexpr auto legacyVideoFormatSetting = "desktop/videoFormat";
 constexpr auto virtualDisplayStartedEmpty = "startedWithoutDisplays";
 constexpr int virtualDisplayWaitLimit = 25;
 constexpr int captureFailureLimit = 10;
 constexpr int settleMotionMs = 180;
+
+struct QualityPreference {
+    VideoQuality quality;
+    const char *value;
+};
+
+constexpr QualityPreference qualityPreferences[] = {
+    {VideoQuality::FullHD, "1080p"},
+    {VideoQuality::QHD, "1440p"},
+    {VideoQuality::UHD, "4k"},
+};
 
 struct VideoFormatPreference {
     VideoCodec codec;
@@ -453,12 +464,6 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
                                  QAction *macKeysAction)
     : QWidget(parent), session_(session), discovery_(discovery), macKeysAction_(macKeysAction)
 {
-    const auto savedFormat = QSettings().value(videoFormatSetting).toString();
-    for (const auto &format : videoFormatPreferences)
-        if (savedFormat == QLatin1StringView(format.value)) {
-            session_.chooseVideoFormat(format.codec, format.chroma);
-            break;
-        }
     settings->addSeparator()->setMenuRole(QAction::NoRole);
     auto cursorAction = [this, settings](const QString &label, const QString &key) {
         auto *action = new QAction(label, this);
@@ -490,6 +495,10 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         viewerCursorShape_ = shape;
         if (dynamicCursorActive())
             viewer_->setRemoteCursorShape(shape);
+    });
+    connect(&session, &DesktopSession::capsLockReceived, this, [this](bool on) {
+        if (viewer_)
+            viewer_->setRemoteCapsLock(on);
     });
     connect(&session, &DesktopSession::remoteCursorUnavailable, this, [this] {
         viewerCursorShape_.reset();
@@ -567,7 +576,10 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     row->addWidget(stop_);
     focusTimer_ = new QTimer(this);
     focusTimer_->setInterval(200);
-    connect(focusTimer_, &QTimer::timeout, this, &DesktopControls::refreshInputFocus);
+    connect(focusTimer_, &QTimer::timeout, this, [this] {
+        refreshInputFocus();
+        refreshCapsLock();
+    });
     connect(rememberAccess_, &QPushButton::clicked, this, [this] { session_.accept(true); });
     connect(yes_, &QPushButton::clicked, this, [this] { session_.accept(); });
     connect(stop_, &QPushButton::clicked, this, [this] { session_.stop(); });
@@ -683,6 +695,13 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             session_.stop(tr("系统未能执行远程输入。请确认输入权限并返回普通桌面后重试。"));
             return;
         }
+        if (session_.supportsCapsLockState() && event.key == capsLockUsage &&
+            (event.kind == InputKind::KeyDown || event.kind == InputKind::KeyUp)) {
+            // 给系统处理注入事件留出时间，并复查一次更新较慢的状态。
+            auto refresh = [this] { refreshCapsLock(); };
+            QTimer::singleShot(15, this, refresh);
+            QTimer::singleShot(60, this, refresh);
+        }
         if (event.kind != InputKind::Reset)
             refreshCursorShape();
         if (capture_ && (event.kind == InputKind::KeyDown || event.kind == InputKind::Text ||
@@ -734,6 +753,7 @@ void DesktopControls::retireMedia(bool keepInput)
         input_.reset();
         inputSink_.reset();
         lastFocus_.reset();
+        lastCapsLock_.reset();
     }
     settleMotion_.stop();
     frameTimer_.stop();
@@ -831,6 +851,7 @@ void DesktopControls::endMedia(bool keepViewer)
     if (viewer_) {
         viewer_->allowFileDrops(false);
         if (keepViewer) {
+            viewer_->setRemoteCapsLock(std::nullopt);
             viewer_->inputSurface()->changeDisplay();
             viewer_->inputSurface()->setInputFocus(InputFocus::Raw);
             return;
@@ -934,17 +955,74 @@ void DesktopControls::refreshCursorShape()
     session_.sendCursorShape(*shape);
 }
 
+void DesktopControls::loadPeerVideoFormat()
+{
+    const auto key = session_.peerKey();
+    if (peerVideoFormatLoaded_ || key.isEmpty())
+        return;
+    peerVideoFormatLoaded_ = true;
+    QSettings settings;
+    const auto saved = settings.value(peerViewSettings(key) + QStringLiteral("/videoFormat"),
+                                      settings.value(legacyVideoFormatSetting)).toString();
+    for (const auto &format : videoFormatPreferences)
+        if (saved == QLatin1StringView(format.value)) {
+            session_.chooseVideoFormat(format.codec, format.chroma);
+            return;
+        }
+    session_.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+}
+
+void DesktopControls::loadPeerMediaPreferences()
+{
+    const auto key = session_.peerKey();
+    if (key.isEmpty())
+        return;
+    QSettings settings;
+    settings.beginGroup(peerViewSettings(key));
+    const auto saved = settings.value("quality").toString();
+    for (const auto &option : qualityPreferences)
+        if (saved == QLatin1StringView(option.value)) {
+            pendingPeerQuality_ = option.quality;
+            break;
+        }
+    const int fps = settings.value("frameRate").toInt();
+    if (session_.frameRateProtocol() && validFrameRate(fps) && fps != session_.frameRateLimit())
+        session_.chooseFrameRate(fps);
+}
+
+void DesktopControls::applyPendingPeerQuality()
+{
+    // 画质请求需要远端显示器 ID，每次连接只恢复一次。
+    if (!session_.displayId())
+        return;
+    const auto saved = std::exchange(pendingPeerQuality_, std::nullopt);
+    if (saved && session_.richMedia() && *saved != session_.qualityLimit())
+        session_.chooseQuality(*saved);
+}
+
+void DesktopControls::savePeerPreference(const QString &name, const QVariant &value)
+{
+    const auto key = session_.peerKey();
+    if (!key.isEmpty())
+        QSettings().setValue(peerViewSettings(key) + u'/' + name, value);
+}
+
 void DesktopControls::updateState()
 {
     const auto s = session_.state();
     const bool control = session_.interactive();
+    const bool disconnected = s == DesktopSession::Idle || s == DesktopSession::Interrupted;
+    if (disconnected) {
+        peerVideoFormatLoaded_ = false;
+        pendingPeerQuality_.reset();
+    }
     if (s != DesktopSession::Sharing) {
         const bool wasSharing = bool(privacyBar_);
         if (privacyBar_) {
             privacyBar_->hide();
             privacyBar_.release()->deleteLater();
         }
-        if (wasSharing || s == DesktopSession::Idle || s == DesktopSession::Interrupted)
+        if (wasSharing || disconnected)
             endMedia(s == DesktopSession::Interrupted);
     }
     setVisible(s != DesktopSession::Idle);
@@ -965,6 +1043,8 @@ void DesktopControls::updateState()
         updateReconnect();
         break;
     case DesktopSession::Connecting:
+        // 握手发送媒体选项之前先读取本次连接设备的编码偏好。
+        loadPeerVideoFormat();
         label_->setText(tr("正在验证设备身份…"));
         if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
@@ -1005,12 +1085,18 @@ void DesktopControls::updateState()
             privacyBar_->show();
         break;
     case DesktopSession::Viewing:
+        loadPeerVideoFormat();
+        if (session_.state() == DesktopSession::Viewing)
+            loadPeerMediaPreferences();
+        if (session_.state() != DesktopSession::Viewing)
+            return;
         label_->setText((control ? tr("正在控制 %1 的桌面。") : tr("正在查看 %1 的桌面。")).arg(name));
         openViewer();
         if (control && session_.extended())
             addTransferBar();
         if (!session_.extended())
             startPlayer();
+        applyPendingPeerQuality();
         break;
     }
     updateCursorPolling();
@@ -1191,9 +1277,10 @@ void DesktopControls::switchDisplay(bool formatOnly)
             input_ = std::make_unique<HostInput>(session_.peerOS(), localOS(), *inputSink_);
             focusTimer_->start();
             refreshInputFocus();
+            refreshCapsLock(true);
         }
         updateCursorPolling(!formatOnly);
-    } else if (viewer_) {
+    } else if (session_.state() == DesktopSession::Viewing && viewer_) {
         if (!formatOnly) {
             viewerCursorShape_.reset();
             viewer_->clearRemoteCursorShape();
@@ -1203,6 +1290,7 @@ void DesktopControls::switchDisplay(bool formatOnly)
         viewer_->waitForPicture(formatOnly ? tr("正在调整画质…") : tr("正在切换显示器…"));
         updateConnectionStats();
         startPlayer();
+        applyPendingPeerQuality();
     }
 }
 
@@ -1225,6 +1313,18 @@ void DesktopControls::refreshInputFocus()
         }
     });
     watcher->setFuture(QtConcurrent::run(&focusedInputKind));
+}
+
+void DesktopControls::refreshCapsLock(bool force)
+{
+    if (session_.state() != DesktopSession::Sharing || !session_.interactive() ||
+        !session_.supportsCapsLockState() || QGuiApplication::platformName() == QStringLiteral("offscreen"))
+        return;
+    const bool on = systemCapsLockOn();
+    if (force || lastCapsLock_ != on) {
+        lastCapsLock_ = on;
+        session_.reportCapsLock(on);
+    }
 }
 
 void DesktopControls::startCapture()
@@ -1287,6 +1387,7 @@ void DesktopControls::openViewer()
     if (viewer_) {
         viewer_->setPeerIdentity(session_.peerKey());
         viewer_->setPeerOS(session_.peerOS());
+        viewer_->setRemoteCapsLock(session_.remoteCapsLock());
         viewer_->inputSurface()->setMacKeyboard(session_.usesMacKeyboard());
         viewer_->showDesktop(session_.richMedia(), session_.frameRateProtocol());
         viewer_->setPeerName(name);
@@ -1304,6 +1405,7 @@ void DesktopControls::openViewer()
     connect(this, &QObject::destroyed, window, [window] { delete window; });
     viewer_->setPeerIdentity(session_.peerKey());
     viewer_->setPeerOS(session_.peerOS());
+    viewer_->setRemoteCapsLock(session_.remoteCapsLock());
     viewer_->setLocalCursorVisible(localCursor_->isChecked());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {
@@ -1311,12 +1413,29 @@ void DesktopControls::openViewer()
             if (auto peer = reconnectPeer())
                 session_.view(*peer, session_.interactive());
     });
-    connect(viewer_, &DesktopViewer::qualityRequested, &session_, &DesktopSession::chooseQuality);
-    connect(viewer_, &DesktopViewer::frameRateRequested, &session_, &DesktopSession::chooseFrameRate);
+    connect(viewer_, &DesktopViewer::qualityRequested, this, [this](VideoQuality quality) {
+        if (session_.state() != DesktopSession::Viewing)
+            return;
+        pendingPeerQuality_.reset();
+        for (const auto &option : qualityPreferences)
+            if (quality == option.quality) {
+                savePeerPreference(QStringLiteral("quality"), QString::fromLatin1(option.value));
+                session_.chooseQuality(quality);
+                break;
+            }
+    });
+    connect(viewer_, &DesktopViewer::frameRateRequested, this, [this](int fps) {
+        if (session_.state() != DesktopSession::Viewing || !validFrameRate(fps))
+            return;
+        savePeerPreference(QStringLiteral("frameRate"), fps);
+        session_.chooseFrameRate(fps);
+    });
     connect(viewer_, &DesktopViewer::videoFormatRequested, this, [this](VideoCodec codec, VideoChroma chroma) {
+        if (session_.state() != DesktopSession::Viewing)
+            return;
         for (const auto &format : videoFormatPreferences)
             if (format.codec == codec && format.chroma == chroma) {
-                QSettings().setValue(videoFormatSetting, QLatin1StringView(format.value).toString());
+                savePeerPreference(QStringLiteral("videoFormat"), QString::fromLatin1(format.value));
                 session_.chooseVideoFormat(codec, chroma);
                 break;
             }
@@ -1343,6 +1462,16 @@ void DesktopControls::openViewer()
             }
         });
         connect(viewer_, &DesktopViewer::remoteShortcutRequested, this, &DesktopControls::sendRemoteShortcut);
+        connect(viewer_, &DesktopViewer::capsLockToggleRequested, this, [this] {
+            InputEvent event;
+            event.key = capsLockUsage;
+            event.kind = InputKind::KeyDown;
+            session_.sendInput(event, false);
+            event.kind = InputKind::KeyUp;
+            session_.sendInput(event, false);
+            if (viewer_)
+                viewer_->focusVideo();
+        });
     }
     connect(viewer_, &QDialog::finished, this, [this] { session_.stop(); });
     updateConnectionStats();
@@ -1376,6 +1505,9 @@ void DesktopControls::sendRemoteShortcut(RemoteShortcut shortcut)
 
 void DesktopControls::startPlayer()
 {
+    // 离屏平台的窗口 ID 无法交给原生播放器。
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+        return;
     playerQuality_ = session_.quality();
     playerCodec_ = session_.codec();
     playerChroma_ = session_.chroma();

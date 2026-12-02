@@ -40,6 +40,7 @@
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStringList>
+#include <QStyle>
 #include <QStyleHints>
 #include <QStyleOptionButton>
 #include <QTabBar>
@@ -50,6 +51,7 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <utility>
 
 namespace wwmm {
 namespace {
@@ -62,6 +64,11 @@ constexpr QSize defaultViewerSize(960, 600);
 constexpr QKeyCombination previousDisplayKey(Qt::ControlModifier, Qt::Key_PageUp);
 constexpr QKeyCombination nextDisplayKey(Qt::ControlModifier, Qt::Key_PageDown);
 constexpr QKeyCombination toggleFullScreenKey(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_F);
+
+bool usesCocoaFullScreen()
+{
+    return QGuiApplication::platformName() == QStringLiteral("cocoa");
+}
 
 int displayKeyStep(const QKeyEvent &event)
 {
@@ -273,11 +280,6 @@ int videoFormatIndex(VideoCodec codec, VideoChroma chroma)
     return chroma == VideoChroma::YUV444 ? 2 : 1;
 }
 
-QString peerViewSettings(const QByteArray &key)
-{
-    return QStringLiteral("viewer/peers/") + QString::fromLatin1(key.toHex());
-}
-
 QString formatSpeed(qint64 bytes)
 {
     const QLocale locale;
@@ -317,6 +319,11 @@ QString networkMetrics(const ConnectionStats &stats)
 }
 } // 匿名命名空间
 
+QString peerViewSettings(const QByteArray &key)
+{
+    return QStringLiteral("viewer/peers/") + QString::fromLatin1(key.toHex());
+}
+
 QString toggleFullScreenShortcutText(DesktopOS os)
 {
     return os == DesktopOS::macOS ? QStringLiteral("⌘⇧F") : QStringLiteral("Ctrl+Shift+F");
@@ -328,33 +335,27 @@ class ElidedLabel final : public QLabel {
 
     void setFullText(const QString &text)
     {
-        if (text_ == text)
+        const auto previous = this->text();
+        if (previous == text)
             return;
-        text_ = text;
-        setToolTip(text_);
-        setAccessibleName(text_);
-        updateText();
-        updateGeometry();
+        if (accessibleName().isEmpty() || accessibleName() == previous)
+            setAccessibleName(text);
+        setToolTip(text);
+        setText(text);
     }
 
-    QSize sizeHint() const override { return {fontMetrics().horizontalAdvance(text_) + 2, fontMetrics().height()}; }
+    QSize sizeHint() const override { return {fontMetrics().horizontalAdvance(text()) + 2, fontMetrics().height()}; }
     QSize minimumSizeHint() const override { return {0, fontMetrics().height()}; }
 
   protected:
-    void resizeEvent(QResizeEvent *event) override
+    void paintEvent(QPaintEvent *) override
     {
-        QLabel::resizeEvent(event);
-        updateText();
+        // 只在绘制时省略，保留完整的标签文本和提示。
+        const auto area = contentsRect();
+        const auto displayed = fontMetrics().elidedText(text(), Qt::ElideRight, area.width());
+        QPainter painter(this);
+        style()->drawItemText(&painter, area, alignment(), palette(), isEnabled(), displayed, foregroundRole());
     }
-
-  private:
-    void updateText()
-    {
-        const auto metrics = fontMetrics();
-        setText(width() >= metrics.horizontalAdvance(text_) ? text_
-                                                            : metrics.elidedText(text_, Qt::ElideRight, width()));
-    }
-    QString text_;
 };
 
 // 全屏模式下的灰色半透明悬浮球，支持拖动位置，点击弹出完整控制中心。
@@ -624,12 +625,93 @@ class QuickActionButton final : public QPushButton {
     bool dark_ = false;
 };
 
+class HeaderCapsLockButton final : public QPushButton {
+  public:
+    explicit HeaderCapsLockButton(QWidget *parent) : QPushButton(DesktopViewer::tr("大写"), parent)
+    {
+        setObjectName("headerCapsLockButton");
+        setAutoDefault(false);
+        setFocusPolicy(Qt::TabFocus);
+        setIconSize({14, 14});
+        setCursor(Qt::PointingHandCursor);
+        setLockState(std::nullopt);
+    }
+
+    void setLockState(std::optional<bool> enabled)
+    {
+        enabled_ = enabled;
+        if (!enabled) {
+            setProperty("capsLockState", QStringLiteral("unknown"));
+            setToolTip(DesktopViewer::tr("点击切换远端大写锁定"));
+            setAccessibleName(DesktopViewer::tr("切换远端大写锁定"));
+        } else if (*enabled) {
+            setProperty("capsLockState", QStringLiteral("on"));
+            setToolTip(DesktopViewer::tr("远端大写锁定已开启（点击关闭）"));
+            setAccessibleName(DesktopViewer::tr("远端大写锁定已开启"));
+        } else {
+            setProperty("capsLockState", QStringLiteral("off"));
+            setToolTip(DesktopViewer::tr("远端大写锁定已关闭（点击开启）"));
+            setAccessibleName(DesktopViewer::tr("远端大写锁定已关闭"));
+        }
+        style()->unpolish(this);
+        style()->polish(this);
+        updateIndicator();
+    }
+
+    void setDark(bool dark)
+    {
+        if (dark_ != dark) {
+            dark_ = dark;
+            updateIndicator();
+        }
+    }
+
+  private:
+    void updateIndicator()
+    {
+        const auto &theme = viewerTheme(dark_);
+        const QColor green(dark_ ? "#34C759" : "#2ECC71");
+        const QPointF center(7, 7);
+        QIcon icon;
+        for (int scale : {1, 2, 3}) {
+            QPixmap pixmap(14 * scale, 14 * scale);
+            pixmap.setDevicePixelRatio(scale);
+            pixmap.fill(Qt::transparent);
+            QPainter painter(&pixmap);
+            painter.setRenderHint(QPainter::Antialiasing);
+            if (enabled_.value_or(false)) {
+                // 高亮描边和半透明底色让亮灯在深浅主题下都清晰可见。
+                auto glow = green;
+                glow.setAlpha(52);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(glow);
+                painter.drawEllipse(center, 6, 6);
+                painter.setPen(QPen(QColor(dark_ ? "#82EBA1" : "#218747"), 1));
+                painter.setBrush(green);
+            } else if (enabled_) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(theme.disabled));
+            } else {
+                painter.setPen(QPen(QColor(theme.signalInactive), 1.25));
+            }
+            painter.drawEllipse(center, 3.5, 3.5);
+            painter.end();
+            icon.addPixmap(pixmap);
+        }
+        setIcon(icon);
+    }
+
+    std::optional<bool> enabled_;
+    bool dark_ = false;
+};
+
 class HeaderFullScreenButton final : public QPushButton {
   public:
     explicit HeaderFullScreenButton(QWidget *parent) : QPushButton(parent)
     {
         setObjectName("headerFullScreenButton");
         setAutoDefault(false);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         setIconSize({16, 16});
         setCursor(Qt::PointingHandCursor);
         setProperty("shortcutText", shortcut_);
@@ -648,8 +730,10 @@ class HeaderFullScreenButton final : public QPushButton {
         initStyleOption(&option);
         const auto label = labelSize();
         const auto keycap = keycapSize(shortcutFont());
-        const QSize contents(label.width() + shortcutGap + keycap.width(), qMax(label.height(), keycap.height()));
-        return style()->sizeFromContents(QStyle::CT_PushButton, &option, contents, this);
+        const QSize contents(label.width() + shortcutGap + keycap.width(), label.height());
+        auto hint = style()->sizeFromContents(QStyle::CT_PushButton, &option, contents, this);
+        hint.setHeight(QPushButton::sizeHint().height());
+        return hint;
     }
 
     QSize minimumSizeHint() const override { return sizeHint(); }
@@ -676,8 +760,9 @@ class HeaderFullScreenButton final : public QPushButton {
         option.rect = {left, area.y(), label.width(), area.height()};
         style()->drawControl(QStyle::CE_PushButtonLabel, &option, &painter, this);
 
-        const QRect keyRect(left + label.width() + shortcutGap, area.y() + (area.height() - keycap.height()) / 2,
-                            keycap.width(), keycap.height());
+        const int keycapHeight = qMin(keycap.height(), area.height());
+        const QRect keyRect(left + label.width() + shortcutGap, area.y() + (area.height() - keycapHeight) / 2,
+                            keycap.width(), keycapHeight);
         const auto &theme = viewerTheme(dark_);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(QColor(theme.border));
@@ -1767,11 +1852,12 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     auto *header = header_ = new QWidget(this);
     header->setObjectName("viewerHeader");
     header->setFixedHeight(40);
-    header->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    // 顶栏的最小宽度随按钮内容变化，空间不足时先收缩标签和可省略的文字。
+    header->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     header->setAttribute(Qt::WA_StyledBackground);
     auto *row = new QHBoxLayout(header);
     row->setContentsMargins(10, 0, 8, 0);
-    row->setSpacing(7);
+    row->setSpacing(6);
     auto *identity = new QHBoxLayout;
     identity->setSpacing(5);
     auto *appIcon = new QLabel(header);
@@ -1801,7 +1887,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     displayTabs_->setExpanding(false);
     displayTabs_->setUsesScrollButtons(true);
     displayTabs_->setElideMode(Qt::ElideRight);
-    displayTabs_->setMinimumWidth(64);
+    displayTabs_->setMinimumWidth(48);
     displayTabs_->setIconSize({16, 16});
     displayTabs_->setFocusPolicy(Qt::TabFocus);
     row->addWidget(displayTabs_, 1, Qt::AlignBottom);
@@ -1819,7 +1905,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     networkSignal_->setObjectName("networkSignal");
     networkSignal_->setFixedSize(16, 16);
     row->addWidget(networkSignal_, 0, Qt::AlignVCenter);
-    sessionTime_ = new QLabel(header);
+    sessionTime_ = new ElidedLabel(header);
     sessionTime_->setObjectName("sessionDuration");
     sessionTime_->setFont(numericFont());
     sessionTime_->setAccessibleName(tr("会话持续时间"));
@@ -1838,7 +1924,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         updateStatus();
     });
     connect(surface_, &InputWindow::firstPictureShown, this, &DesktopViewer::pictureShown);
-    // 顶部右侧按钮排布（从左到右）：快捷操作（仅交互控制） -> 全屏/退出全屏 -> 控制中心。
+    // 交互控制时，大写指示灯紧挨全屏按钮的左侧。
     if (interactive) {
         quickActions_ = new QPushButton(tr("快捷操作 ▾"), header);
         quickActions_->setObjectName("quickActionsButton");
@@ -1847,6 +1933,12 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         quickActions_->setIconSize({16, 16});
         quickActions_->setCursor(Qt::PointingHandCursor);
         row->addWidget(quickActions_);
+        capsLockButton_ = new HeaderCapsLockButton(header);
+        row->addWidget(capsLockButton_);
+        connect(capsLockButton_, &QPushButton::clicked, this, [this] {
+            emit capsLockToggleRequested();
+            focusVideo();
+        });
     }
     headerFullScreen_ = new HeaderFullScreenButton(header);
     row->addWidget(headerFullScreen_);
@@ -1857,6 +1949,11 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     controlCenter_->setIconSize({16, 16});
     controlCenter_->setCursor(Qt::PointingHandCursor);
     row->addWidget(controlCenter_);
+    // 这些按钮共用自绘边框和内边距，按控件矩形分配空间。
+    QPushButton *const headerButtons[]{quickActions_, capsLockButton_, headerFullScreen_, controlCenter_};
+    for (auto *button : headerButtons)
+        if (button)
+            button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     column_->insertWidget(0, header);
     connect(surface_, &InputWindow::keyboardReleaseRequested, this, [this] {
         if (isFullScreen())
@@ -2098,7 +2195,7 @@ void DesktopViewer::applyViewport()
 
 void DesktopViewer::captureWindowedGeometry()
 {
-    if (!peerKey_.isEmpty() && !isFullScreen() && !isMinimized())
+    if (!windowedGeometryLocked_ && !isFullScreen() && !isMinimized())
         windowedGeometry_ = saveGeometry();
 }
 
@@ -2112,12 +2209,44 @@ void DesktopViewer::saveViewState()
     if (!windowedGeometry_.isEmpty())
         settings.setValue("geometry", windowedGeometry_);
     settings.setValue("originalPixels", original_->isChecked());
+    settings.setValue("fullScreen", restoreFullScreen_ || isFullScreen());
+}
+
+void DesktopViewer::setViewerFullScreen(bool fullscreen)
+{
+    if (fullscreen == isFullScreen())
+        return;
+    if (fullscreen) {
+        waitingForCocoaFullScreenExit_ = false;
+        captureWindowedGeometry();
+    }
+    windowedGeometryLocked_ = true;
+    setWindowState(windowState().setFlag(Qt::WindowFullScreen, fullscreen));
+}
+
+void DesktopViewer::finishFullScreenTransition()
+{
+    if (waitingForCocoaFullScreenExit_) {
+        const auto *window = windowHandle();
+        waitingForCocoaFullScreenExit_ = window && window->windowStates().testFlag(Qt::WindowFullScreen);
+    }
+    if (!windowedGeometryLocked_ || isFullScreen() || isMinimized() ||
+        (waitingForCocoaFullScreenExit_ && isVisible()))
+        return;
+    // 恢复期间触发的移动和缩放也不能覆盖窗口模式的快照。
+    if (windowedGeometry_.isEmpty() || !restoreGeometry(windowedGeometry_))
+        resize(defaultViewerSize);
+    waitingForCocoaFullScreenExit_ = false;
+    windowedGeometryLocked_ = false;
+    saveViewState();
 }
 
 void DesktopViewer::toggleFullScreen()
 {
+    const bool enterFullScreen = !restoreFullScreen_ && !isFullScreen();
+    restoreFullScreen_ = false;
+    setViewerFullScreen(enterFullScreen);
     saveViewState();
-    setWindowState(windowState().setFlag(Qt::WindowFullScreen, !isFullScreen()));
     if (pages_->currentWidget() == picturePage_)
         focusVideo();
 }
@@ -2135,6 +2264,7 @@ void DesktopViewer::updateFullscreenButton()
     headerFullScreen_->setAccessibleName(tooltip);
     headerFullScreen_->setIcon(headerIcon(fullscreen ? HeaderIcon::ExitFullScreen : HeaderIcon::EnterFullScreen,
                                           viewerTheme(darkTheme_.value_or(false))));
+    headerFullScreen_->updateGeometry();
 }
 
 bool DesktopViewer::viewerIsActive() const
@@ -2193,6 +2323,28 @@ bool DesktopViewer::eventFilter(QObject *object, QEvent *event)
     if (!popup_)
         return QDialog::eventFilter(object, event);
     const auto type = event->type();
+    if (object == windowHandle()) {
+        if (type == QEvent::WindowStateChange && event->spontaneous()) {
+            const auto previous = static_cast<QWindowStateChangeEvent *>(event)->oldState();
+            const bool fullscreen = windowHandle()->windowStates().testFlag(Qt::WindowFullScreen);
+            if (!fullscreen && previous.testFlag(Qt::WindowFullScreen)) {
+                // Cocoa 退出动画结束后，再恢复窗口模式的几何。
+                QTimer::singleShot(0, this, [this] {
+                    waitingForCocoaFullScreenExit_ = false;
+                    finishFullScreenTransition();
+                });
+            } else if (fullscreen && waitingForCocoaFullScreenExit_) {
+                // 进入动画期间提交的退出请求可能要在原生全屏就绪后再提交一次。
+                QTimer::singleShot(0, this, [this] {
+                    if (waitingForCocoaFullScreenExit_ && isFullScreen()) {
+                        setViewerFullScreen(false);
+                        saveViewState();
+                    }
+                });
+            }
+        }
+        return QDialog::eventFilter(object, event);
+    }
     if (object == popup_ || object == quickActionsPopup_ || object == menu_) {
         if (type == QEvent::Show || type == QEvent::Hide) {
             const bool shown = type == QEvent::Show;
@@ -2282,7 +2434,17 @@ void DesktopViewer::resizeEvent(QResizeEvent *event)
 void DesktopViewer::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
-    captureWindowedGeometry();
+    if (usesCocoaFullScreen() && windowHandle())
+        windowHandle()->installEventFilter(this);
+    if (std::exchange(restoreFullScreen_, false)) {
+        if (windowedGeometry_.isEmpty())
+            captureWindowedGeometry();
+        windowedGeometryLocked_ = true;
+        setViewerFullScreen(true);
+        saveViewState();
+    } else {
+        captureWindowedGeometry();
+    }
     updateFullscreenBall();
     updateStatsOverlay();
 }
@@ -2308,15 +2470,32 @@ void DesktopViewer::changeEvent(QEvent *event)
         return;
     const bool fullscreen = isFullScreen();
     const auto old = static_cast<QWindowStateChangeEvent *>(event)->oldState();
-    if (fullscreen != old.testFlag(Qt::WindowFullScreen)) {
+    const bool wasFullScreen = old.testFlag(Qt::WindowFullScreen);
+    if (fullscreen != wasFullScreen) {
+        windowedGeometryLocked_ = true;
+        if (fullscreen && isVisible())
+            restoreFullScreen_ = false;
         popup_->hide();
         if (quickActionsPopup_)
             quickActionsPopup_->hide();
         // 全屏后保持顶部栏隐藏，不再因鼠标移到顶部边缘弹出。
-        header_->setVisible(!fullscreen);
         updateFullscreenButton();
+        header_->setVisible(!fullscreen);
         column_->activate();
+        if (!fullscreen) {
+            // 原生窗口仍处于全屏时，等 Cocoa 完成退出后再恢复几何。
+            const auto *window = windowHandle();
+            waitingForCocoaFullScreenExit_ = usesCocoaFullScreen() && isVisible() && !event->spontaneous() &&
+                                            window && window->windowStates().testFlag(Qt::WindowFullScreen);
+            saveViewState();
+            if (waitingForCocoaFullScreenExit_)
+                QTimer::singleShot(0, this, &DesktopViewer::finishFullScreenTransition);
+            else
+                finishFullScreenTransition();
+        }
     }
+    if (windowedGeometryLocked_ && !fullscreen && !isMinimized() && old.testFlag(Qt::WindowMinimized))
+        QTimer::singleShot(0, this, &DesktopViewer::finishFullScreenTransition);
     if (isMinimized()) {
         popup_->hide();
         if (quickActionsPopup_)
@@ -2575,22 +2754,37 @@ void DesktopViewer::setPeerIdentity(const QByteArray &key)
     if (peerKey_ == key)
         return;
     const bool replacingPeer = !peerKey_.isEmpty();
+    const bool restoringGeometry = windowedGeometryLocked_;
     saveViewState();
-    peerKey_ = key;
-    windowedGeometry_.clear();
-    if (peerKey_.isEmpty())
+    // 恢复几何期间可能触发窗口事件，等新设备的显示偏好就绪后再允许保存。
+    peerKey_.clear();
+    restoreFullScreen_ = false;
+    windowedGeometryLocked_ = false;
+    if (key.isEmpty())
         return;
 
     QSettings settings;
-    settings.beginGroup(peerViewSettings(peerKey_));
+    settings.beginGroup(peerViewSettings(key));
     const auto geometry = settings.value("geometry").toByteArray();
     const bool originalPixels = settings.value("originalPixels", false).toBool();
-    if (!geometry.isEmpty() && restoreGeometry(geometry))
+    const bool fullScreen = settings.value("fullScreen", false).toBool();
+    if (restoringGeometry) {
+        // 当前全屏或仍在切换时，留到退出全屏后恢复新设备的窗口几何。
         windowedGeometry_ = geometry;
-    else if (replacingPeer && !isFullScreen() && !isMaximized())
-        resize(defaultViewerSize);
+        windowedGeometryLocked_ = true;
+    } else {
+        if ((geometry.isEmpty() || !restoreGeometry(geometry)) && replacingPeer && !isMaximized())
+            resize(defaultViewerSize);
+        captureWindowedGeometry();
+    }
     (originalPixels ? original_ : fit_)->setChecked(true);
-    captureWindowedGeometry();
+    peerKey_ = key;
+    if (isVisible()) {
+        setViewerFullScreen(fullScreen);
+    } else {
+        setViewerFullScreen(false);
+        restoreFullScreen_ = fullScreen;
+    }
 }
 
 void DesktopViewer::setPeerOS(DesktopOS os)
@@ -2671,6 +2865,12 @@ void DesktopViewer::clearRemoteCursorShape()
     setLocalCursorVisible(localCursorVisible_);
 }
 
+void DesktopViewer::setRemoteCapsLock(std::optional<bool> enabled)
+{
+    if (capsLockButton_)
+        capsLockButton_->setLockState(enabled);
+}
+
 void DesktopViewer::focusVideo()
 {
     if (!isVisible() || pages_->currentWidget() != picturePage_ || popup_->isVisible() ||
@@ -2740,18 +2940,28 @@ void DesktopViewer::updateTheme()
         QLabel#sessionDuration, QLabel#viewerStatus { color: %5; }
     )").arg(theme.header, theme.border, theme.selected, theme.text, theme.secondary, theme.hover, theme.disabled) +
         QStringLiteral(R"(
-        QPushButton#quickActionsButton, QPushButton#headerFullScreenButton, QPushButton#controlCenterButton {
+        QPushButton#quickActionsButton, QPushButton#headerCapsLockButton,
+        QPushButton#headerFullScreenButton, QPushButton#controlCenterButton {
             background: %1; color: %2; border: 1px solid %3; border-radius: 7px; padding: 4px 8px;
         }
-        QPushButton#quickActionsButton:hover, QPushButton#headerFullScreenButton:hover,
-        QPushButton#controlCenterButton:hover { background: %4; }
-        QPushButton#quickActionsButton:focus, QPushButton#headerFullScreenButton:focus,
-        QPushButton#controlCenterButton:focus { border-color: %6; }
-        QPushButton#quickActionsButton:pressed, QPushButton#headerFullScreenButton:pressed,
-        QPushButton#controlCenterButton:pressed { background: %5; }
-    )").arg(theme.button, theme.text, theme.border, theme.selected, theme.pressed, theme.accent));
+        QPushButton#quickActionsButton:hover, QPushButton#headerCapsLockButton:hover,
+        QPushButton#headerFullScreenButton:hover, QPushButton#controlCenterButton:hover { background: %4; }
+        QPushButton#quickActionsButton:focus, QPushButton#headerCapsLockButton:focus,
+        QPushButton#headerFullScreenButton:focus, QPushButton#controlCenterButton:focus { border-color: %6; }
+        QPushButton#quickActionsButton:pressed, QPushButton#headerCapsLockButton:pressed,
+        QPushButton#headerFullScreenButton:pressed, QPushButton#controlCenterButton:pressed { background: %5; }
+    )").arg(theme.button, theme.text, theme.border, theme.selected, theme.pressed, theme.accent) +
+        QStringLiteral(R"(
+        QPushButton#headerCapsLockButton[capsLockState="on"] { border-color: %1; background: %2; }
+        QPushButton#headerCapsLockButton[capsLockState="on"]:hover { background: %3; }
+        QPushButton#headerCapsLockButton[capsLockState="on"]:pressed { background: %4; }
+        QPushButton#headerCapsLockButton[capsLockState="on"]:focus { border-color: %5; }
+    )").arg(dark ? "#59AC79" : "#62AC7A", dark ? "#253B30" : "#E6F5EB", dark ? "#2B4A38" : "#D8F1E1",
+            dark ? "#315541" : "#C9EBD5", dark ? "#8CE5A9" : "#2F8550"));
     if (quickActions_)
         quickActions_->setIcon(headerIcon(HeaderIcon::QuickActions, theme));
+    if (capsLockButton_)
+        capsLockButton_->setDark(dark);
     headerFullScreen_->setDark(dark);
     updateFullscreenButton();
     controlCenter_->setIcon(headerIcon(HeaderIcon::Sliders, theme));
@@ -2784,8 +2994,8 @@ void DesktopViewer::updateStatus()
 void DesktopViewer::updateSessionTime()
 {
     const auto seconds = sessionClock_.elapsed() / 1000;
-    sessionTime_->setText(QStringLiteral("%1:%2:%3").arg(seconds / 3600, 2, 10, u'0')
-                             .arg(seconds / 60 % 60, 2, 10, u'0').arg(seconds % 60, 2, 10, u'0'));
+    sessionTime_->setFullText(QStringLiteral("%1:%2:%3").arg(seconds / 3600, 2, 10, u'0')
+                                 .arg(seconds / 60 % 60, 2, 10, u'0').arg(seconds % 60, 2, 10, u'0'));
 }
 
 void DesktopViewer::setConnectionStats(const ConnectionStats &stats)

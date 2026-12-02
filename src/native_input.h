@@ -15,6 +15,7 @@ bool openSystemPermissionSettings(PermissionKind kind);
 
 bool allowRemoteInput(QString &reason);
 std::unique_ptr<InputSink> createInputSink(quint64 display = 0);
+bool systemCapsLockOn();
 std::optional<CursorShape> captureSystemCursor(quint64 &lastToken);
 InputFocus focusedInputKind();
 quint64 clipboardRevision();
