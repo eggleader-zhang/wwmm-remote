@@ -4231,6 +4231,9 @@ class DesktopTest final : public QObject
     {
         const auto capabilities = [] { return VideoCodecCapabilities{true, true, true, true}; };
         Node viewer(loop(), capabilities), host(loop(), capabilities);
+#ifdef Q_OS_WIN
+        DesktopTransportTest::windowsDesktopProbe(host.session, [] { return 0; });
+#endif
         viewer.probe.setReceiving(false);
         viewer.probe.setScope(NetworkScope::PrivateRouted);
         host.probe.setScope(NetworkScope::PrivateRouted);

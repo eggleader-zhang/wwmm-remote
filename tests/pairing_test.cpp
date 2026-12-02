@@ -433,6 +433,12 @@ struct DiscoveryTestAccess {
 };
 
 struct DesktopTransportTest {
+    static void useUnlockedDesktop(DesktopSession &session)
+    {
+        if (session.windowsSignInPort_)
+            session.windowsSignInPort_ = [] { return 0; };
+    }
+
     static void startUiSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
                                const QByteArray &peer, bool interactive = true, int controlVersion = 20)
     {
@@ -1112,6 +1118,7 @@ class PairTest : public QObject
         Discovery da(a.probe, a.store.publicKey(), a.name, [&](QObject *p) { return one = new FakeDns(p); });
         Discovery db(b.probe, b.store.publicKey(), b.name, [&](QObject *p) { return two = new FakeDns(p); });
         DesktopSession host(b.probe, b.store, {});
+        DesktopTransportTest::useUnlockedDesktop(host);
         DevicesPanel panel(a.probe, da, a.pairing, a.store);
         panel.show();
         const auto ad = two->advertisements.first();
@@ -2016,6 +2023,7 @@ class PairTest : public QObject
         Discovery da(a.probe, a.store.publicKey(), a.name, [&](QObject *p) { return one = new FakeDns(p); });
         Discovery db(b.probe, b.store.publicKey(), b.name, [&](QObject *p) { return two = new FakeDns(p); });
         DevicesPanel left(a.probe, da, a.pairing, a.store), right(b.probe, db, b.pairing, b.store);
+        DesktopTransportTest::useUnlockedDesktop(right.desktopSession());
         left.resize(560, 380);
         right.resize(560, 380);
         left.show();
