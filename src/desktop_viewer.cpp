@@ -2333,6 +2333,7 @@ bool DesktopViewer::event(QEvent *event)
         break;
     case QEvent::WindowActivate:
         updateFullscreenBall();
+        applyViewport();
         break;
     case QEvent::WindowDeactivate:
         saveViewState();
@@ -2350,6 +2351,8 @@ bool DesktopViewer::eventFilter(QObject *object, QEvent *event)
     if (!popup_)
         return QDialog::eventFilter(object, event);
     const auto type = event->type();
+    if (object == surface_ && type == QEvent::Expose && surface_->isExposed())
+        applyViewport();
     if (object == windowHandle()) {
         if (type == QEvent::WindowStateChange && event->spontaneous()) {
             const auto previous = static_cast<QWindowStateChangeEvent *>(event)->oldState();
@@ -2521,8 +2524,11 @@ void DesktopViewer::changeEvent(QEvent *event)
                 finishFullScreenTransition();
         }
     }
-    if (windowedGeometryLocked_ && !fullscreen && !isMinimized() && old.testFlag(Qt::WindowMinimized))
-        QTimer::singleShot(0, this, &DesktopViewer::finishFullScreenTransition);
+    if (!isMinimized() && old.testFlag(Qt::WindowMinimized)) {
+        applyViewport();
+        if (windowedGeometryLocked_ && !fullscreen)
+            QTimer::singleShot(0, this, &DesktopViewer::finishFullScreenTransition);
+    }
     if (isMinimized()) {
         popup_->hide();
         if (quickActionsPopup_)

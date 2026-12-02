@@ -65,6 +65,8 @@ public:
     virtual ~DesktopPlayer() = default;
     virtual void push(const QByteArray &annexB, quint32 timestamp) = 0;
     virtual void setViewport(VideoViewport viewport) = 0;
+    // 窗口最小化、隐藏或被系统遮挡时，播放器可以正常解码并跳过上屏。
+    virtual bool presentationOccluded() const { return false; }
     virtual bool setVideoFormat(VideoCodec, VideoChroma) { return false; }
     // 返回值表示当前显示表面能否继续用于新帧率。
     virtual bool setFrameRate(int) { return true; }

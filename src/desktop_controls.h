@@ -53,7 +53,8 @@ class DesktopControls final : public QWidget {
     void showMacKeyboardHint();
     void sendRemoteShortcut(RemoteShortcut shortcut);
     void switchDisplay(bool formatOnly);
-    void startPlayer();
+    void startPlayer(decltype(&playDesktop) createPlayer = playDesktop);
+    void checkPresentation(qint64 stalledMs);
     void retireMedia(bool keepInput = false);
     void updateSound();
     void closeSound();

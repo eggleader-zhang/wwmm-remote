@@ -425,6 +425,7 @@ struct DesktopControls::Callbacks {
     std::atomic<qint64> capturedStamp{-1}, lastMotionUs{0};
     bool captureFailed = false;
     std::atomic_bool captureActive{true}, clearCaptureFailures{false}, motionPending{false}, firstPicture{true};
+    std::atomic_bool awaitingFormatFrame{true};
     std::atomic_uint formatGeneration{0};
     int failedFrameRate = 0;
     QElapsedTimer presentationStall;
@@ -648,29 +649,7 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     frameTimer_.setInterval(1000);
     connect(&frameTimer_, &QTimer::timeout, this, [this] {
         const auto &gate = callbacks_;
-        if (!gate || !viewer_ || !gate->receivedStamp) {
-            frameTimer_.stop();
-            return;
-        }
-        const int count = gate->presented.exchange(0);
-        const bool outstanding = gate->firstPicture || *gate->receivedStamp != gate->displayedStamp.load();
-        if (!count && outstanding && !viewer_->isMinimized()) {
-            session_.refreshVideo();
-            if (session_.frameRate() > videoFps || session_.codecProtocol()) {
-                if (!gate->presentationStall.isValid())
-                    gate->presentationStall.start();
-                else if (gate->presentationStall.elapsed() > (session_.codec() == VideoCodec::HEVC ? 900 : 6500)) {
-                    gate->presentationStall.restart();
-                    session_.recoverVideo();
-                }
-            }
-        } else
-            gate->presentationStall.invalidate();
-        const auto elapsed = qMax<qint64>(1, frameClock_.restart());
-        presentedFps_ = qRound(double(count) * 1000 / double(elapsed));
-        updateConnectionStats();
-        if (!count && !outstanding)
-            frameTimer_.stop();
+        checkPresentation(gate && gate->presentationStall.isValid() ? gate->presentationStall.elapsed() : 0);
     });
     connect(&session, &DesktopSession::frame, this, [this](const QByteArray &frame, quint32 time) {
         if (player_ && viewer_) {
@@ -738,6 +717,43 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
 DesktopControls::~DesktopControls()
 {
     endMedia();
+}
+
+void DesktopControls::checkPresentation(qint64 stalledMs)
+{
+    const auto gate = callbacks_;
+    if (!gate || !viewer_ || !gate->receivedStamp) {
+        frameTimer_.stop();
+        return;
+    }
+    const int count = gate->presented.exchange(0);
+    const bool awaitingPicture = gate->firstPicture || gate->awaitingFormatFrame;
+    const bool outstanding = awaitingPicture || *gate->receivedStamp != gate->displayedStamp.load();
+    const auto *surface = viewer_->inputSurface();
+    const bool exposed = viewer_->isVisible() && !viewer_->isMinimized() &&
+                         (QGuiApplication::platformName() == QStringLiteral("offscreen") || surface->isExposed());
+    const bool occluded = player_ && player_->presentationOccluded();
+    if (exposed && !occluded && !count && outstanding) {
+        session_.refreshVideo();
+        if (session_.frameRate() > videoFps || session_.codecProtocol()) {
+            const int timeout = awaitingPicture && session_.codec() == VideoCodec::HEVC ? 900 : 6500;
+            if (!gate->presentationStall.isValid())
+                gate->presentationStall.start();
+            else if (stalledMs > timeout) {
+                gate->presentationStall.restart();
+                session_.recoverVideo();
+            }
+        }
+    } else {
+        gate->presentationStall.invalidate();
+        if (exposed && occluded)
+            player_->setViewport(surface->viewport());
+    }
+    const auto elapsed = qMax<qint64>(1, frameClock_.restart());
+    presentedFps_ = qRound(double(count) * 1000 / double(elapsed));
+    updateConnectionStats();
+    if (!count && !outstanding && !occluded)
+        frameTimer_.stop();
 }
 
 DesktopViewer *DesktopControls::viewer() const
@@ -1258,6 +1274,8 @@ void DesktopControls::switchDisplay(bool formatOnly)
                 playerCodec_ = session_.codec();
                 playerChroma_ = session_.chroma();
                 callbacks_->failedFrameRate = 0;
+                callbacks_->awaitingFormatFrame = true;
+                callbacks_->presented = 0;
                 callbacks_->receivedStamp.reset();
                 callbacks_->presentationStall.invalidate();
                 return;
@@ -1455,8 +1473,13 @@ void DesktopControls::openViewer()
     viewer_->setWindowTitle(title);
     connect(viewer_, &DesktopViewer::displayRequested, &session_, &DesktopSession::chooseDisplay);
     connect(viewer_, &DesktopViewer::viewportChanged, this, [this] {
-        if (player_)
-            player_->setViewport(viewer_->inputSurface()->viewport());
+        if (!player_)
+            return;
+        player_->setViewport(viewer_->inputSurface()->viewport());
+        if (callbacks_->receivedStamp && !frameTimer_.isActive()) {
+            frameClock_.start();
+            frameTimer_.start();
+        }
     });
     if (control) {
         auto *surface = viewer_->inputSurface();
@@ -1513,21 +1536,23 @@ void DesktopControls::sendRemoteShortcut(RemoteShortcut shortcut)
         session_.sendInput(event, false);
 }
 
-void DesktopControls::startPlayer()
+void DesktopControls::startPlayer(decltype(&playDesktop) createPlayer)
 {
     // 离屏平台的窗口 ID 无法交给原生播放器。
-    if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+    if (createPlayer == playDesktop && QGuiApplication::platformName() == QStringLiteral("offscreen"))
         return;
     playerQuality_ = session_.quality();
     playerCodec_ = session_.codec();
     playerChroma_ = session_.chroma();
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
-    player_ = playDesktop(
+    player_ = createPlayer(
         viewer_->videoView(),
         [gate](quint32 stamp) {
             gate->displayedStamp = stamp;
+            gate->awaitingFormatFrame = false;
+            const bool firstPicture = gate->firstPicture.exchange(false);
             ++gate->presented;
-            if (gate->firstPicture.exchange(false))
+            if (firstPicture)
                 Callbacks::post(gate, [](DesktopControls *ui) {
                     ui->session_.picturePresented();
                     if (ui->viewer_ && ui->session_.state() == DesktopSession::Viewing) {

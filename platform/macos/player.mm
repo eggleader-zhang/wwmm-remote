@@ -5,9 +5,20 @@
 #include <atomic>
 #include <mutex>
 
+static NSArray<NSNotificationName> *windowOcclusionNotifications()
+{
+    return @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidMiniaturizeNotification,
+             NSWindowDidDeminiaturizeNotification];
+}
+
 @interface WWMMMetalView : NSView
+- (BOOL)isPresentationOccluded;
+- (void)setOcclusionHandler:(std::function<void(bool)>)handler;
 @end
-@implementation WWMMMetalView
+@implementation WWMMMetalView {
+    __weak NSWindow *observedWindow_;
+    std::function<void(bool)> occlusionChanged_;
+}
 - (NSView *)hitTest:(NSPoint)point
 {
     return nil; // The hosting Qt window handles focused mouse, keyboard and IME events.
@@ -19,6 +30,62 @@
 - (CALayer *)makeBackingLayer
 {
     return [CAMetalLayer layer];
+}
+- (BOOL)isPresentationOccluded
+{
+    NSWindow *window = self.window;
+    return !window || !window.isVisible || window.isMiniaturized ||
+           !(window.occlusionState & NSWindowOcclusionStateVisible) || self.isHiddenOrHasHiddenAncestor;
+}
+- (void)updateOcclusion:(NSNotification *)notification
+{
+    if (occlusionChanged_)
+        occlusionChanged_([self isPresentationOccluded]);
+}
+- (void)setOcclusionHandler:(std::function<void(bool)>)handler
+{
+    occlusionChanged_ = std::move(handler);
+    [self updateOcclusion:nil];
+}
+- (void)stopObservingWindowOcclusion
+{
+    if (NSWindow *window = observedWindow_) {
+        for (NSNotificationName name in windowOcclusionNotifications())
+            [NSNotificationCenter.defaultCenter removeObserver:self name:name object:window];
+        observedWindow_ = nil;
+    }
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow
+{
+    [self stopObservingWindowOcclusion];
+    if (occlusionChanged_)
+        occlusionChanged_(true);
+    [super viewWillMoveToWindow:newWindow];
+}
+- (void)viewDidMoveToWindow
+{
+    [super viewDidMoveToWindow];
+    if (NSWindow *window = self.window) {
+        observedWindow_ = window;
+        for (NSNotificationName name in windowOcclusionNotifications())
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateOcclusion:)
+                                                       name:name object:window];
+    }
+    [self updateOcclusion:nil];
+}
+- (void)viewDidHide
+{
+    [super viewDidHide];
+    [self updateOcclusion:nil];
+}
+- (void)viewDidUnhide
+{
+    [super viewDidUnhide];
+    [self updateOcclusion:nil];
+}
+- (void)dealloc
+{
+    [self stopObservingWindowOcclusion];
 }
 - (void)renewGState
 {
@@ -57,16 +124,23 @@ struct Render {
     dispatch_queue_t queue = dispatch_queue_create("dev.wwmm.present", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t drawablesAvailable = dispatch_semaphore_create(3);
     std::atomic_bool stopped{false};
+    std::atomic_bool occluded{false};
     std::mutex callbackMutex;
     std::mutex pictureMutex;
     CVPixelBufferRef latest = nullptr;
     std::atomic_uint generation{0};
-    unsigned pictureGeneration = 0;
+    unsigned pictureGeneration = 0, visibilityGeneration = 0;
     quint32 stamp = 0;
     VideoViewport viewport;
     bool dirty = false, scheduled = false;
     PresentedFrame presented;
     MediaError failure;
+    void updateOcclusion(bool hidden)
+    {
+        // 持有 pictureMutex 时更新，防止旧的绘制结果覆盖新的窗口状态。
+        ++visibilityGeneration;
+        occluded.store(hidden, std::memory_order_relaxed);
+    }
     ~Render()
     {
         if (latest)
@@ -111,10 +185,10 @@ fragment float4 fsBgra(V v [[stage_in]],texture2d<float> image [[texture(0)]]) {
         return pipeline && bgraPipeline && commands;
     }
 };
-// Call with pictureMutex held. Enqueue at most one new draw of the latest decoded surface.
+// 持有 pictureMutex 时调用，最多为最近解码的画面排队一次绘制。
 void scheduleDisplay(std::shared_ptr<Render> r)
 {
-    if (!r->dirty || r->scheduled || !r->latest || r->stopped ||
+    if (!r->dirty || r->scheduled || !r->latest || r->stopped || r->occluded.load(std::memory_order_relaxed) ||
         dispatch_semaphore_wait(r->drawablesAvailable, DISPATCH_TIME_NOW))
         return;
     r->scheduled = true;
@@ -122,25 +196,41 @@ void scheduleDisplay(std::shared_ptr<Render> r)
       @autoreleasepool {
           CVPixelBufferRef image;
           quint32 stamp;
-          unsigned generation;
+          unsigned generation, visibilityGeneration;
           VideoViewport viewport;
           {
               std::lock_guard guard(r->pictureMutex);
+              r->scheduled = false;
+              if (r->stopped || r->occluded.load(std::memory_order_relaxed)) {
+                  dispatch_semaphore_signal(r->drawablesAvailable);
+                  return;
+              }
               image = CVPixelBufferRetain(r->latest);
               stamp = r->stamp;
               generation = r->pictureGeneration;
+              visibilityGeneration = r->visibilityGeneration;
               viewport = r->viewport;
-              r->dirty = r->scheduled = false;
+              r->dirty = false;
           }
-          id<CAMetalDrawable> dst = r->stopped ? nil : [r->layer nextDrawable];
+          id<CAMetalDrawable> dst = [r->layer nextDrawable];
+          if (!dst || r->stopped || r->occluded.load(std::memory_order_relaxed)) {
+              CVPixelBufferRelease(image);
+              dispatch_semaphore_signal(r->drawablesAvailable);
+              std::lock_guard guard(r->pictureMutex);
+              if (!dst && visibilityGeneration == r->visibilityGeneration)
+                  r->occluded.store(true, std::memory_order_relaxed);
+              r->dirty = true;
+              scheduleDisplay(r);
+              return;
+          }
           CVMetalTextureRef y = nullptr, uv = nullptr;
           const OSType pixel = CVPixelBufferGetPixelFormatType(image);
           const bool bgra = pixel == kCVPixelFormatType_32BGRA;
-          if (dst && bgra) {
+          if (bgra) {
               CVMetalTextureCacheCreateTextureFromImage(nullptr, r->textures, image, nullptr, MTLPixelFormatBGRA8Unorm,
                   CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image), 0, &y);
-          } else if (dst && (pixel == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                             pixel == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange)) {
+          } else if (pixel == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     pixel == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange) {
               CVMetalTextureCacheCreateTextureFromImage(
                   nullptr, r->textures, image, nullptr, MTLPixelFormatR8Unorm,
                   CVPixelBufferGetWidthOfPlane(image, 0), CVPixelBufferGetHeightOfPlane(image, 0), 0, &y);
@@ -175,9 +265,18 @@ void scheduleDisplay(std::shared_ptr<Render> r)
               [enc endEncoding];
               std::weak_ptr<Render> weak = r;
               [dst addPresentedHandler:^(id<MTLDrawable> d) {
+                if (d.presentedTime <= 0)
+                    return;
                 if (auto renderer = weak.lock()) {
+                    {
+                        std::lock_guard guard(renderer->pictureMutex);
+                        if (visibilityGeneration == renderer->visibilityGeneration &&
+                            generation == renderer->generation &&
+                            renderer->occluded.exchange(false, std::memory_order_relaxed))
+                            scheduleDisplay(renderer);
+                    }
                     std::lock_guard guard(renderer->callbackMutex);
-                    if (renderer->presented && d.presentedTime > 0 && generation == renderer->generation)
+                    if (renderer->presented && generation == renderer->generation)
                         renderer->presented(stamp);
                 }
               }];
@@ -195,7 +294,7 @@ void scheduleDisplay(std::shared_ptr<Render> r)
               [cb presentDrawable:dst];
               [cb commit];
           } else {
-              if (dst && !r->stopped && generation == r->generation)
+              if (!r->stopped && generation == r->generation)
                   r->failure(QStringLiteral("Metal 无法准备解码画面的渲染资源。"));
               if (y)
                   CFRelease(y);
@@ -254,6 +353,16 @@ class MacPlayer final : public DesktopPlayer
         view_ = [[WWMMMetalView alloc] initWithFrame:host.bounds];
         view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         view_.wantsLayer = YES;
+        [view_ setOcclusionHandler:[weak = std::weak_ptr<Render>(r)](bool hidden) {
+            if (auto renderer = weak.lock()) {
+                std::lock_guard guard(renderer->pictureMutex);
+                renderer->updateOcclusion(hidden);
+                if (!hidden) {
+                    renderer->dirty = true;
+                    scheduleDisplay(renderer);
+                }
+            }
+        }];
         [host addSubview:view_];
         r->layer = (CAMetalLayer *)view_.layer;
         r->layer.device = r->device;
@@ -266,11 +375,15 @@ class MacPlayer final : public DesktopPlayer
         [view_ updateDrawable];
         openDecoder();
     }
+    bool presentationOccluded() const override { return render_->occluded.load(std::memory_order_relaxed); }
     bool setVideoFormat(VideoCodec codec, VideoChroma chroma) override
     {
         if (!decoder_)
             return false;
-        ++render_->generation;
+        {
+            std::lock_guard guard(render_->callbackMutex);
+            ++render_->generation;
+        }
         decoder_.reset();
         codec_ = codec;
         chroma_ = chroma;
@@ -290,7 +403,10 @@ class MacPlayer final : public DesktopPlayer
 
     void setViewport(VideoViewport viewport) override
     {
+        const bool hidden = !view_ || [view_ isPresentationOccluded];
         std::lock_guard guard(render_->pictureMutex);
+        if (hidden || render_->occluded.load(std::memory_order_relaxed))
+            render_->updateOcclusion(hidden);
         render_->viewport = viewport;
         render_->dirty = true;
         scheduleDisplay(render_);

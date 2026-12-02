@@ -917,6 +917,7 @@ class WinPlayer final : public DesktopPlayer
     quint64 generation_ = 0;
     std::atomic_int fps_{videoFps};
     std::atomic_bool failed_{false};
+    std::atomic_bool occluded_{false};
     VideoViewport viewport_;
     std::thread thread_;
     void run()
@@ -960,11 +961,21 @@ class WinPlayer final : public DesktopPlayer
         ComPtr<IMFSample> latest;
         auto draw = [&](IMFSample *sample) {
             redraw = false;
+            RECT bounds{};
+            const auto root = GetAncestor(view_, GA_ROOT);
+            if ((root && IsIconic(root)) || !IsWindowVisible(view_) ||
+                !GetClientRect(view_, &bounds) || bounds.right < 1 || bounds.bottom < 1) {
+                occluded_.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (swap && occluded_.load(std::memory_order_relaxed)) {
+                const auto hr = swap->Present(0, DXGI_PRESENT_TEST);
+                if (hr == DXGI_STATUS_OCCLUDED || hr == DXGI_ERROR_WAS_STILL_DRAWING)
+                    return;
+                check(hr, "D3D11 显示中断");
+            }
             UINT slice = 0;
             auto tex = decodedTexture(sample, chroma, &slice);
-            RECT bounds{};
-            if (!GetClientRect(view_, &bounds) || bounds.right < 1 || bounds.bottom < 1)
-                return;
             QSize output(int(bounds.right), int(bounds.bottom));
             if (!swap) {
                 DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -987,12 +998,21 @@ class WinPlayer final : public DesktopPlayer
             gpu.blit(tex.Get(), slice, picture, surface.Get(), output, false, DXGI_MODE_ROTATION_IDENTITY, 0,
                      viewport, decoderFps);
             auto hr = swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-            if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED)
+            if (hr == DXGI_STATUS_OCCLUDED) {
+                occluded_.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
                 return;
             check(hr, "D3D11 显示中断");
+            occluded_.store(false, std::memory_order_relaxed);
             LONGLONG stamp = 0;
-            if (SUCCEEDED(sample->GetSampleTime(&stamp)))
-                presented_(quint32(stamp * 9 / 1000));
+            if (SUCCEEDED(sample->GetSampleTime(&stamp))) {
+                std::lock_guard lock(mutex_);
+                // 只用当前解码格式的画面确认呈现。
+                if (!stopped_ && generation == generation_)
+                    presented_(quint32(stamp * 9 / 1000));
+            }
         };
         auto decoded = [&](IMFSample *sample) {
             latest = sample;
@@ -1070,6 +1090,7 @@ class WinPlayer final : public DesktopPlayer
           })
     {
     }
+    bool presentationOccluded() const override { return occluded_.load(std::memory_order_relaxed); }
     bool setFrameRate(int fps) override
     {
         std::lock_guard lock(mutex_);

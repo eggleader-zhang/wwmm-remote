@@ -2,6 +2,7 @@
 #include "clipboard_images.h"
 #include "desktop_controls.h"
 #include "desktop_viewer.h"
+#include "input_window.h"
 #include <QMimeData>
 #include <cmath>
 #include "native_desktop.h"
@@ -290,6 +291,28 @@ int servePeer(QCoreApplication &app, const QString &path)
 } // namespace
 
 namespace wwmm {
+struct TestDesktopPlayer final : DesktopPlayer {
+    explicit TestDesktopPlayer(PresentedFrame presented) : presented(std::move(presented)) {}
+
+    PresentedFrame presented;
+    quint32 stamp = 0;
+    int received = 0, redraws = 0, formatChanges = 0;
+    bool occluded = false;
+
+    void push(const QByteArray &, quint32 timestamp) override
+    {
+        stamp = timestamp;
+        ++received;
+    }
+    void setViewport(VideoViewport) override { ++redraws; }
+    bool presentationOccluded() const override { return occluded; }
+    bool setVideoFormat(VideoCodec, VideoChroma) override
+    {
+        ++formatChanges;
+        return true;
+    }
+};
+
 struct DesktopTransportTest final : VideoLink {
     DesktopTransportTest(bool sender, QObject *parent = nullptr)
         : VideoLink(sender, parent, 65530), port(sender ? 10001 : 10002) {}
@@ -320,6 +343,28 @@ struct DesktopTransportTest final : VideoLink {
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
+    static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
+    static VideoQuality hardwareLimit(const DesktopSession &s) { return s.hardwareLimit_; }
+
+    static void startTestPlayer(DesktopControls &controls)
+    {
+        // 由测试向实际的超时处理函数传入经过时间，避免真实定时器同时运行。
+        controls.frameTimer_.setInterval(60000);
+        controls.startPlayer([](quintptr, PresentedFrame presented, MediaError, VideoCodec, VideoChroma)
+                                 -> std::unique_ptr<DesktopPlayer> {
+            return std::make_unique<TestDesktopPlayer>(std::move(presented));
+        });
+    }
+
+    static TestDesktopPlayer *testPlayer(const DesktopControls &controls)
+    {
+        return static_cast<TestDesktopPlayer *>(controls.player_.get());
+    }
+
+    static void checkPresentation(DesktopControls &controls, qint64 stalledMs)
+    {
+        controls.checkPresentation(stalledMs);
+    }
 
     static bool offscreenShareHasNoNativeResources(const DesktopControls &controls)
     {
@@ -487,6 +532,61 @@ struct SessionDataTestLink {
     }
 };
 } // wwmm 命名空间
+
+namespace {
+struct PresentationTestSession {
+    static VideoCodecCapabilities capabilities() { return {true, true}; }
+
+    QList<LanAddress> links = loop();
+    Node viewer{links, capabilities}, host{links, capabilities};
+    DesktopSession &view = viewer.session, &share = host.session;
+    Discovery discovery{viewer.probe, {}, QStringLiteral("查看端")};
+    QWidget window;
+    QMenu settings{&window};
+    DesktopControls controls{view, discovery, &settings, &window};
+
+    bool open(VideoCodec codec)
+    {
+        if (links.isEmpty())
+            return false;
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.initialMediaPrefs = true;
+        QSettings preferences;
+        preferences.beginGroup(peerViewSettings(peer.key));
+        preferences.setValue("quality", "1440p");
+        preferences.setValue("frameRate", 30);
+        preferences.setValue("videoFormat", codec == VideoCodec::HEVC ? "hevc" : "h264");
+        if (!DesktopTransportTest::startViewer(viewer, host, peer, 22, false, true) ||
+            !QTest::qWaitFor([&] { return share.state() == DesktopSession::Requested; }))
+            return false;
+        share.accept();
+        share.updateHostDisplays({{1, "Main", {2560, 1440}, true, "main"}});
+        if (!QTest::qWaitFor([&] { return view.displayId() == 1 && controls.viewer(); }))
+            return false;
+        DesktopTransportTest::startTestPlayer(controls);
+        return player() != nullptr;
+    }
+
+    TestDesktopPlayer *player() const { return DesktopTransportTest::testPlayer(controls); }
+
+    bool deliver(const QByteArray &frame)
+    {
+        if (!player())
+            return false;
+        const int before = player()->received;
+        share.sendFrame(frame, rtpTime(videoClockUs()), true);
+        return QTest::qWaitFor([&] {
+            const auto *active = player();
+            return active && active->received == before + 1;
+        });
+    }
+
+    void checkPresentation(qint64 stalledMs) { DesktopTransportTest::checkPresentation(controls, stalledMs); }
+};
+} // 命名空间
 
 class DesktopTest final : public QObject
 {
@@ -661,6 +761,129 @@ class DesktopTest final : public QObject
         QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
         QVERIFY(DesktopTransportTest::offscreenShareHasNoNativeResources(controls));
         QSettings().remove("desktop/virtualDisplayMode");
+    }
+
+    void presentationOcclusion_data()
+    {
+        QTest::addColumn<QWindow::Visibility>("visibility");
+        QTest::addColumn<VideoCodec>("codec");
+        QTest::newRow("hevc-minimized") << QWindow::Minimized << VideoCodec::HEVC;
+        QTest::newRow("hevc-hidden") << QWindow::Hidden << VideoCodec::HEVC;
+        QTest::newRow("hevc-occluded") << QWindow::Windowed << VideoCodec::HEVC;
+        QTest::newRow("h264-occluded") << QWindow::Windowed << VideoCodec::H264;
+    }
+
+    void presentationOcclusion()
+    {
+        if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+            QSKIP("此测试需要 Qt 离屏平台。");
+        QFETCH(QWindow::Visibility, visibility);
+        QFETCH(VideoCodec, codec);
+        PresentationTestSession session;
+        QVERIFY(session.open(codec));
+        auto *viewer = session.controls.viewer();
+        QVERIFY(viewer->isVisible());
+        QSignalSpy notices(&session.view, &DesktopSession::notice);
+        const auto frame = codec == VideoCodec::HEVC ? hevcKeyframe() : fixture();
+        const auto hardwareLimit = DesktopTransportTest::hardwareLimit(session.share);
+
+        QVERIFY(session.deliver(frame));
+        session.checkPresentation(0);
+        if (visibility == QWindow::Minimized) {
+            viewer->showMinimized();
+            QVERIFY(viewer->isMinimized());
+        } else if (visibility == QWindow::Hidden) {
+            viewer->hide();
+            QVERIFY(!viewer->isVisible());
+        } else {
+            session.player()->occluded = true;
+        }
+
+        for (int elapsed : {1000, 7000, 14000}) {
+            QVERIFY(session.deliver(frame));
+            const int redraws = session.player()->redraws;
+            session.checkPresentation(elapsed);
+            QVERIFY(notices.isEmpty());
+            QCOMPARE(session.player()->redraws - redraws, visibility == QWindow::Windowed ? 1 : 0);
+        }
+        for (auto *peer : {&session.view, &session.share}) {
+            QCOMPARE(peer->codec(), codec);
+            QCOMPARE(peer->quality(), VideoQuality::QHD);
+            QCOMPARE(peer->qualityLimit(), VideoQuality::QHD);
+            QCOMPARE(peer->frameRate(), 30);
+        }
+        QCOMPARE(DesktopTransportTest::hardwareLimit(session.share), hardwareLimit);
+
+        viewer->showNormal();
+        QVERIFY(viewer->isVisible() && !viewer->isMinimized());
+        session.player()->occluded = false;
+        session.checkPresentation(14000);
+        QVERIFY(notices.isEmpty());
+    }
+
+    void hevcPresentationTimeout_data()
+    {
+        QTest::addColumn<bool>("firstPresented");
+        QTest::addColumn<bool>("switchFormat");
+        QTest::newRow("first-frame") << false << false;
+        QTest::newRow("after-first-frame") << true << false;
+        QTest::newRow("after-format-switch") << true << true;
+    }
+
+    void hevcPresentationTimeout()
+    {
+        if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+            QSKIP("此测试需要 Qt 离屏平台。");
+        QFETCH(bool, firstPresented);
+        QFETCH(bool, switchFormat);
+        PresentationTestSession session;
+        const auto startingCodec = switchFormat ? VideoCodec::H264 : VideoCodec::HEVC;
+        QVERIFY(session.open(startingCodec));
+        const auto hevcFrame = hevcKeyframe();
+        if (firstPresented) {
+            QVERIFY(session.deliver(switchFormat ? fixture() : hevcFrame));
+            auto *player = session.player();
+            player->presented(player->stamp);
+            QTRY_VERIFY(DesktopTransportTest::displayReady(session.share));
+            session.checkPresentation(0);
+        }
+        if (switchFormat) {
+            session.view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+            QTRY_VERIFY(session.player() && session.player()->formatChanges == 1);
+        }
+        QVERIFY(session.controls.viewer()->isVisible());
+        QCOMPARE(session.view.codec(), VideoCodec::HEVC);
+        QVERIFY(session.deliver(hevcFrame));
+
+        QSignalSpy notices(&session.view, &DesktopSession::notice);
+        const int timeout = firstPresented && !switchFormat ? 6500 : 900;
+        session.checkPresentation(0);
+        session.checkPresentation(timeout);
+        QVERIFY(notices.isEmpty());
+        QCOMPARE(session.view.codec(), VideoCodec::HEVC);
+        QCOMPARE(session.view.quality(), VideoQuality::QHD);
+
+        session.checkPresentation(timeout + 1);
+        QCOMPARE(notices.size(), 1);
+        QTRY_COMPARE(session.view.codec(), VideoCodec::H264);
+        QCOMPARE(session.view.quality(), VideoQuality::QHD);
+    }
+
+    void viewerRedrawsAfterRestore()
+    {
+        DesktopViewer viewer;
+        viewer.show();
+        QTRY_VERIFY(viewer.inputSurface()->isExposed());
+        const QSize original = viewer.size();
+        viewer.showMinimized();
+        QVERIFY(viewer.isMinimized());
+        QCOMPARE(viewer.size(), original);
+
+        QSignalSpy viewport(&viewer, &DesktopViewer::viewportChanged);
+        viewer.showNormal();
+        QVERIFY(!viewer.isMinimized());
+        QCOMPARE(viewer.size(), original);
+        QVERIFY(!viewport.isEmpty());
     }
 
     void shortcutMapping_data()
