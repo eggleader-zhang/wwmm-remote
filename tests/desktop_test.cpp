@@ -13,6 +13,7 @@
 #include "../platform/windows/rdp_sign_in.h"
 #include <QAxObject>
 #include <QAxWidget>
+#include <QStackedWidget>
 #endif
 #ifdef Q_OS_MACOS
 #include "../platform/macos/video_encoder.h"
@@ -823,6 +824,83 @@ class DesktopTest final : public QObject
         viewer.session.sendInput(key);
         QTRY_VERIFY(!inputs.isEmpty() && inputs.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
         viewer.session.stop();
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
+    }
+
+    void windowsSignInSingleViewer_data()
+    {
+        QTest::addColumn<bool>("earlyLoginEvent");
+        QTest::newRow("login-event-before-video") << true;
+        QTest::newRow("video-before-login-event") << false;
+    }
+
+    void windowsSignInSingleViewer()
+    {
+        QFETCH(bool, earlyLoginEvent);
+        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
+        Node viewer(loop(), noCodecs), host(loop(), noCodecs);
+        viewer.trust(host);
+        host.trust(viewer);
+        std::optional<quint16> port = 3389;
+        DesktopTransportTest::windowsDesktopProbe(host.session, [&] { return port; });
+        Discovery discovery(viewer.probe, {}, "查看端");
+        QWidget center;
+        QMenu settings(&center);
+        DesktopControls controls(viewer.session, discovery, &settings, &center);
+        auto peer = host.target();
+        peer.windowsSignIn = peer.initialMediaPrefs = true;
+        viewer.session.view(peer, true);
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
+        QPointer<DesktopViewer> window = controls.viewer();
+        QVERIFY(window && window->isVisible());
+        const auto remoteWindows = [&] {
+            QList<QWidget *> result;
+            for (auto *widget : QApplication::topLevelWidgets())
+                if (widget->isVisible() && widget->windowTitle().contains(peer.name))
+                    result.append(widget);
+            return result;
+        };
+        QCOMPARE(remoteWindows(), QList<QWidget *>{window.data()});
+        QPointer<WindowsSignInPage> login = window->findChild<WindowsSignInPage *>();
+        QVERIFY(login && !login->isWindow() && login->window() == window);
+        auto *pages = qobject_cast<QStackedWidget *>(login->parentWidget());
+        QVERIFY(pages && pages->currentWidget() == login);
+        if (earlyLoginEvent)
+            QVERIFY(QMetaObject::invokeMethod(login, "loggedIn"));
+
+        port = 0;
+        QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
+        host.session.accept();
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        host.session.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(viewer.session.displayId(), 1u);
+        QCOMPARE(controls.viewer(), window.data());
+        QCOMPARE(pages->currentWidget(), login.data());
+        DesktopTransportTest::startTestPlayer(controls);
+        host.session.sendFrame(fixture(), rtpTime(videoClockUs()), true);
+        QTRY_VERIFY(DesktopTransportTest::testPlayer(controls)->received > 0);
+        QCOMPARE(pages->currentIndex(), 0);
+        QVERIFY(!login->isVisible());
+        if (!earlyLoginEvent)
+            QVERIFY(QMetaObject::invokeMethod(login, "loggedIn"));
+        QCOMPARE(pages->currentIndex(), 0);
+        QCOMPARE(controls.viewer(), window.data());
+        QCOMPARE(remoteWindows(), QList<QWidget *>{window.data()});
+        auto *player = DesktopTransportTest::testPlayer(controls);
+        player->presented(player->stamp);
+        QSignalSpy input(&host.session, &DesktopSession::inputReceived);
+        QTRY_VERIFY(DesktopTransportTest::displayReady(viewer.session));
+        viewer.session.sendInput(keyEvent(InputKind::KeyDown, 4, 0, 'A'));
+        QTRY_VERIFY(!input.isEmpty() && input.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
+        window->close();
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
+        QTRY_VERIFY(window.isNull() && login.isNull());
+
+        port = 3389;
+        viewer.session.view(peer, true);
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
+        QVERIFY(controls.viewer());
+        controls.viewer()->close();
         QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
     }
 

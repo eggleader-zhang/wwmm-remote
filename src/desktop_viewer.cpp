@@ -1,4 +1,7 @@
 #include "desktop_viewer.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/rdp_sign_in.h"
+#endif
 #include "cursor_shape.h"
 #include "desktop_session.h"
 #include "input_window.h"
@@ -2715,10 +2718,45 @@ void DesktopViewer::showVideoFormat(VideoCodec preferredCodec, VideoChroma prefe
     popup_->setVideoFormat(preferred, active, supported);
 }
 
+#ifdef Q_OS_WIN
+void DesktopViewer::beginWindowsSignIn(const QHostAddress &peer, quint16 port)
+{
+    if (windowsSignIn_)
+        return;
+    windowsSignIn_ = new WindowsSignInPage(peerName_, peer, port, pages_);
+    connect(windowsSignIn_, &WindowsSignInPage::signInConnectionLost, this, &DesktopViewer::windowsSignInConnectionLost);
+    pages_->addWidget(windowsSignIn_);
+    pages_->setCurrentWidget(windowsSignIn_);
+    windowsSignIn_->setFocus();
+}
+
+void DesktopViewer::revealWindowsDesktop()
+{
+    if (!windowsSignIn_ || pages_->currentWidget() != windowsSignIn_)
+        return;
+    windowsSignIn_->desktopReceived();
+    pages_->setCurrentWidget(picturePage_); // Keep the RDP connection alive in its hidden child page.
+    if (isActiveWindow())
+        focusVideo();
+}
+
+void DesktopViewer::endWindowsSignIn()
+{
+    if (auto *page = std::exchange(windowsSignIn_, nullptr)) {
+        page->disconnect(this);
+        pages_->removeWidget(page);
+        page->deleteLater();
+    }
+}
+#endif
+
 void DesktopViewer::showDesktop(bool rich, bool frameRateControl)
 {
     clearRemoteCursorShape();
-    pages_->setCurrentIndex(0);
+#ifdef Q_OS_WIN
+    if (!windowsSignIn_)
+#endif
+        pages_->setCurrentWidget(picturePage_);
     displayTabs_->setEnabled(true);
     quality_->menuAction()->setVisible(rich);
     monitoring_->setVisible(true);

@@ -21,7 +21,6 @@ class HostPrivacyBar;
 class ShareSleepGuard;
 class TransferBar;
 class VirtualDisplayController;
-class WindowsSignInDialog;
 enum class RemoteShortcut;
 
 QList<InputEvent> remoteShortcutEvents(RemoteShortcut shortcut, DesktopOS target);
@@ -76,9 +75,6 @@ class DesktopControls final : public QWidget {
     TransferBar *transfer_ = nullptr;
     QPushButton *yes_, *stop_, *rememberAccess_;
     QPointer<DesktopViewer> viewer_;
-#ifdef Q_OS_WIN
-    QPointer<WindowsSignInDialog> windowsSignIn_;
-#endif
     QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *macKeysAction_;
     std::unique_ptr<HostPrivacyBar> privacyBar_;
     std::unique_ptr<VirtualDisplayController> virtualDisplay_;

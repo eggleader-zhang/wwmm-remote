@@ -92,23 +92,23 @@ bool configureWindowsSignIn(QAxWidget &control, const QHostAddress &peer, quint1
     return true;
 }
 
-WindowsSignInDialog::WindowsSignInDialog(const QString &name, const QHostAddress &peer, quint16 port, QWidget *parent)
-    : QDialog(parent, Qt::Window), peer_(peer), port_(port)
+WindowsSignInPage::WindowsSignInPage(const QString &name, const QHostAddress &peer, quint16 port, QWidget *parent)
+    : QWidget(parent), peer_(peer), port_(port)
 {
-    setWindowTitle(tr("%1 · Windows 登录").arg(name));
     auto *layout = new QVBoxLayout(this);
+    layout->setAlignment(Qt::AlignTop);
     message_ = new QLabel(tr("使用在 %1 上运行 WWMM 的 Windows 账户登录。连接地址为 %2，端口 %3。")
                           .arg(name, peer.toString()).arg(port), this);
     message_->setTextFormat(Qt::PlainText);
     message_->setWordWrap(true);
     layout->addWidget(message_);
     start_ = new QPushButton(tr("使用 Windows 登录"), this);
-    layout->addWidget(start_);
-    connect(start_, &QPushButton::clicked, this, &WindowsSignInDialog::begin);
-    resize(520, 140);
+    layout->addWidget(start_, 0, Qt::AlignLeft);
+    setFocusProxy(start_);
+    connect(start_, &QPushButton::clicked, this, &WindowsSignInPage::begin);
 }
 
-void WindowsSignInDialog::begin()
+void WindowsSignInPage::begin()
 {
     if (control_)
         return;
@@ -124,8 +124,8 @@ void WindowsSignInDialog::begin()
     }
     connect(rdp, SIGNAL(OnLoginComplete()), this, SLOT(loggedIn()));
     connect(rdp, SIGNAL(OnDisconnected(int)), this, SLOT(disconnected(int)));
+    layout()->setAlignment({});
     static_cast<QVBoxLayout *>(layout())->addWidget(rdp, 1);
-    resize(980, 640);
     rdp->show();
     message_->setText(tr("请在 Windows 提示中确认主机身份并登录。"));
     const auto result = connectRemoteDesktop(*rdp);
@@ -139,31 +139,18 @@ void WindowsSignInDialog::begin()
     }
 }
 
-void WindowsSignInDialog::loggedIn()
+void WindowsSignInPage::loggedIn()
 {
-    loggedIn_ = true;
     message_->setText(tr("Windows 已登录。若被控端要求确认，请在下方桌面允许本次 WWMM 控制。"));
-    showDesktopIfReady();
 }
 
-void WindowsSignInDialog::desktopPresented()
+void WindowsSignInPage::desktopReceived()
 {
-    if (presented_)
-        return;
-    presented_ = true;
-    showDesktopIfReady();
+    // An external Windows login can also unlock the host while our page is open.
+    providingSession_ = control_ && control_->property("Connected").toInt() == 1;
 }
 
-void WindowsSignInDialog::showDesktopIfReady()
-{
-    // The host can also be unlocked locally while a Windows credential prompt is open.
-    if (presented_ && isVisible() && (loggedIn_ || !control_)) {
-        hide(); // Keep our authenticated RDP transport alive until the WWMM session ends.
-        emit desktopReady();
-    }
-}
-
-void WindowsSignInDialog::disconnected(int reason)
+void WindowsSignInPage::disconnected(int reason)
 {
     if (!control_ || sender() != control_)
         return;
@@ -173,20 +160,16 @@ void WindowsSignInDialog::disconnected(int reason)
     control_->hide();
     control_->deleteLater();
     control_ = nullptr;
-    if (presented_ && loggedIn_) {
+    if (providingSession_) {
         emit signInConnectionLost(text);
         return;
     }
-    loggedIn_ = false;
-    if (presented_) {
-        showDesktopIfReady();
-        return;
-    }
     message_->setText(text);
+    layout()->setAlignment(Qt::AlignTop);
     start_->show();
 }
 
-WindowsSignInDialog::~WindowsSignInDialog()
+WindowsSignInPage::~WindowsSignInPage()
 {
     if (control_) {
         control_->disconnect(this);

@@ -16,6 +16,7 @@ class QPushButton;
 class QStackedWidget;
 class QScrollBar;
 class QTabBar;
+class QHostAddress;
 class QAction;
 
 namespace wwmm {
@@ -34,6 +35,7 @@ class HeaderFullScreenButton;
 class InputWindow;
 class QuickActionsPopup;
 class StatsOverlay;
+class WindowsSignInPage;
 
 class DesktopViewer final : public QDialog {
     Q_OBJECT
@@ -46,6 +48,11 @@ class DesktopViewer final : public QDialog {
     InputWindow *inputSurface() const { return surface_; }
 
     void focusVideo();
+#ifdef Q_OS_WIN
+    void beginWindowsSignIn(const QHostAddress &peer, quint16 port);
+    void revealWindowsDesktop();
+    void endWindowsSignIn();
+#endif
     void setPeerName(const QString &name);
     void setPeerIdentity(const QByteArray &key);
     void setPeerOS(DesktopOS os);
@@ -73,6 +80,9 @@ class DesktopViewer final : public QDialog {
     void addTools(QWidget *tools);
     void allowFileDrops(bool allow);
   signals:
+#ifdef Q_OS_WIN
+    void windowsSignInConnectionLost(const QString &reason);
+#endif
     void switchRequested();
     void remoteShortcutRequested(wwmm::RemoteShortcut shortcut);
     void capsLockToggleRequested();
@@ -129,6 +139,9 @@ class DesktopViewer final : public QDialog {
     QWidget *picturePage_;
     QScrollBar *horizontal_, *vertical_;
     QStackedWidget *pages_;
+#ifdef Q_OS_WIN
+    WindowsSignInPage *windowsSignIn_ = nullptr;
+#endif
     QLabel *interrupted_;
     QPushButton *retry_;
     QWidget *header_ = nullptr;
