@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "virtual_display.h"
+#include "video_device.h"
 #include "vdd/vdd_protocol.h"
 #include <QDir>
 #include <QFileInfo>
@@ -194,16 +195,12 @@ void selectRenderAdapter(WwmmVddAttach &request)
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
         return;
-    for (UINT index = 0; ; ++index) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (FAILED(factory->EnumAdapters1(index, &adapter)))
-            return;
-        DXGI_ADAPTER_DESC1 description{};
-        if (SUCCEEDED(adapter->GetDesc1(&description)) && !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            request.adapterLuid = description.AdapterLuid;
-            request.hasAdapterLuid = 1;
-            return;
-        }
+    D3DVideoDevice renderer;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC description{};
+    if (SUCCEEDED(renderer.openHardware(factory.Get(), adapter)) && adapter && SUCCEEDED(adapter->GetDesc(&description))) {
+        request.adapterLuid = description.AdapterLuid;
+        request.hasAdapterLuid = 1;
     }
 }
 

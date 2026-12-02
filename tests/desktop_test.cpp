@@ -734,6 +734,43 @@ class DesktopTest final : public QObject
     }
 #endif
 
+#ifdef Q_OS_WIN
+    void windowsVirtualDisplayFirstFrame()
+    {
+        if (!qEnvironmentVariableIsSet("WWMM_TEST_WINDOWS_VIRTUAL_CAPTURE"))
+            QSKIP("Requires an interactive Windows desktop and the installed WWMM virtual display driver.");
+        auto monitor = createVirtualDisplayController();
+        QString error;
+        QVERIFY2(monitor->create({1280, 720, 60, false}, &error), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(monitor->displayId(), 6000);
+        const auto id = monitor->displayId();
+        const auto displays = desktopDisplays();
+        const auto screen = std::find_if(displays.begin(), displays.end(), [id](const auto &d) { return d.id == id; });
+        QVERIFY(screen != displays.end());
+        const auto expected = desktopSize(screen->pixels);
+
+        // Reopen WGC on a fresh capture thread, as happens when the viewer reconnects.
+        for (bool cursor : {true, false, false}) {
+            QSize picture;
+            QSemaphore ready;
+            auto capture = captureDesktop([&](QByteArray frame, quint32, bool key) {
+                if (key) {
+                    picture = videoPictureSize(frame, VideoCodec::H264);
+                    ready.release();
+                }
+            }, [&](QString failure) { error = std::move(failure); ready.release(); },
+                id, VideoQuality::FullHD, cursor, {}, 30);
+            QElapsedTimer deadline;
+            deadline.start();
+            while (!ready.tryAcquire(1, 100) && !deadline.hasExpired(5000))
+                capture->refresh();
+            capture.reset();
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(picture, expected);
+        }
+    }
+#endif
+
     void offscreenShareSkipsVirtualDisplay()
     {
         if (QGuiApplication::platformName() != QStringLiteral("offscreen"))

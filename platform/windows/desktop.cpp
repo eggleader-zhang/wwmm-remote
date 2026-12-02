@@ -1,6 +1,7 @@
 #include "native_desktop.h"
 #include "graphics_capture.h"
 #include "pointer.h"
+#include "video_device.h"
 #include "video_packets.h"
 #include <windows.h>
 #include <mmsystem.h>
@@ -16,6 +17,7 @@
 #include <codecapi.h>
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
+#include <QScopeGuard>
 #include <QtEndian>
 #include <algorithm>
 #include <array>
@@ -43,6 +45,7 @@ void check(HRESULT hr, const char *where)
         throw Failure{
             QStringLiteral("%1（0x%2）").arg(QString::fromUtf8(where)).arg(quint32(hr), 8, 16, QChar('0'))};
 }
+
 struct Runtime {
     bool initialized = false;
     Runtime()
@@ -141,14 +144,10 @@ struct BlitViews {
     SurfaceViews<ID3D11VideoProcessorOutputView> outputs;
 };
 
-struct Gpu {
+struct Gpu : D3DVideoDevice {
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGIOutput1> output;
     DXGI_OUTPUT_DESC screen{};
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    ComPtr<ID3D11VideoDevice> video;
-    ComPtr<ID3D11VideoContext> vctx;
     ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<ID3D11VideoProcessorEnumerator> modes;
     ComPtr<ID3D11VideoProcessor> processor;
@@ -158,11 +157,18 @@ struct Gpu {
     explicit Gpu(bool capturing, quint64 display = 0)
     {
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI 初始化失败");
-        constexpr UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         ComPtr<IDXGIAdapter> selected;
         if (capturing) {
             const auto monitor = display ? reinterpret_cast<HMONITOR>(quintptr(display))
                                          : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            if (!GetMonitorInfoW(monitor, &info))
+                throw Failure{QStringLiteral("所选显示器已断开。")};
+            screen.Monitor = monitor;
+            screen.DesktopCoordinates = info.rcMonitor;
+            lstrcpynW(screen.DeviceName, info.szDevice, ARRAYSIZE(screen.DeviceName));
+            screen.Rotation = DXGI_MODE_ROTATION_IDENTITY;
             for (UINT a = 0; !selected; ++a) {
                 ComPtr<IDXGIAdapter1> adapter;
                 auto hr = factory->EnumAdapters1(a, &adapter);
@@ -172,58 +178,26 @@ struct Gpu {
                 for (UINT i = 0;; ++i) {
                     ComPtr<IDXGIOutput> candidate;
                     hr = adapter->EnumOutputs(i, &candidate);
-                    if (hr == DXGI_ERROR_NOT_FOUND)
+                    if (FAILED(hr))
                         break;
-                    check(hr, "枚举显示输出失败");
-                    DXGI_OUTPUT_DESC info{};
-                    if (SUCCEEDED(candidate->GetDesc(&info)) && info.AttachedToDesktop &&
-                        info.Monitor == monitor) {
-                        check(candidate.As(&output), "所选显示器不支持 DXGI 桌面复制");
+                    DXGI_OUTPUT_DESC desc{};
+                    if (SUCCEEDED(candidate->GetDesc(&desc)) && desc.AttachedToDesktop &&
+                        desc.Monitor == monitor) {
                         selected = adapter;
-                        screen = info;
+                        screen = desc;
+                        // Desktop Duplication requires a video device on the output's own adapter.
+                        if (SUCCEEDED(openOn(adapter.Get())))
+                            candidate.As(&output);
                         break;
                     }
                 }
             }
-            if (!selected)
-                throw Failure{QStringLiteral("所选显示器已断开。")};
-        } else {
-            for (UINT a = 0;; ++a) {
-                ComPtr<IDXGIAdapter1> adapter;
-                if (FAILED(factory->EnumAdapters1(a, &adapter)))
-                    break;
-                DXGI_ADAPTER_DESC1 desc{};
-                if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-                    continue;
-                ComPtr<ID3D11Device> candidateDevice;
-                ComPtr<ID3D11DeviceContext> candidateContext;
-                ComPtr<ID3D11VideoDevice> candidateVideo;
-                ComPtr<ID3D11VideoContext> candidateVideoContext;
-                if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, deviceFlags,
-                                             nullptr, 0, D3D11_SDK_VERSION, &candidateDevice, nullptr, &candidateContext)) ||
-                    FAILED(candidateDevice.As(&candidateVideo)) || FAILED(candidateContext.As(&candidateVideoContext)))
-                    continue;
-                selected = adapter;
-                device = std::move(candidateDevice);
-                context = std::move(candidateContext);
-                video = std::move(candidateVideo);
-                vctx = std::move(candidateVideoContext);
-                break;
-            }
         }
-        if (!device) {
-            check(D3D11CreateDevice(selected.Get(), selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-                                    nullptr, deviceFlags, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context),
-                  "创建 D3D11 视频设备失败");
-            check(device.As(&video), "系统不支持 D3D11 视频处理");
-            check(context.As(&vctx), "系统不支持 D3D11 视频上下文");
-        }
+        // Indirect displays can have a valid HMONITOR on a display-only adapter.
+        // WGC captures that monitor using textures on a separate rendering GPU.
+        if (!device)
+            check(openHardware(factory.Get(), selected), "没有可用的 D3D11 硬件视频设备，请检查显卡驱动");
         if (!capturing) {
-            if (!selected) {
-                ComPtr<IDXGIDevice> dxgiDevice;
-                if (SUCCEEDED(device.As(&dxgiDevice)))
-                    dxgiDevice->GetAdapter(&selected);
-            }
             ComPtr<IDXGIFactory2> adapterFactory;
             if (selected && SUCCEEDED(selected->GetParent(IID_PPV_ARGS(&adapterFactory))))
                 factory = std::move(adapterFactory);
@@ -644,29 +618,39 @@ class WinCapture final : public DesktopCapture
                                                   .arg(mode.dmDisplayFrequency));
         }
         ComPtr<IDXGIOutputDuplication> dup;
-        CursorlessCapture cursorless;
+        GraphicsCapture wgc;
         ComPtr<ID3D11Texture2D> desktop;
         QSize inputSize;
-        if (showCursor_) {
-            check(gpu.output->DuplicateOutput(gpu.device.Get(), &dup), "无法复制当前用户的桌面");
-        } else {
+        if (showCursor_ && gpu.output) {
+            const auto hr = gpu.output->DuplicateOutput(gpu.device.Get(), &dup);
+            if (hr != DXGI_ERROR_UNSUPPORTED && hr != E_NOTIMPL)
+                check(hr, "无法复制当前用户的桌面");
+        }
+        if (!dup) {
             SIZE source{};
-            const auto hr = cursorless.start(gpu.device.Get(), gpu.screen.Monitor, source);
-            if (cursorUnavailable_ && (hr == E_NOTIMPL || hr == E_NOINTERFACE || hr == REGDB_E_CLASSNOTREG ||
-                                       hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
+            const auto hr = wgc.start(gpu.device.Get(), gpu.screen.Monitor, showCursor_, source);
+            if (!showCursor_ && cursorUnavailable_ && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
+                    hr == REGDB_E_CLASSNOTREG || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
                 cursorUnavailable_();
                 return;
             }
-            check(hr, "无法采集无指针桌面");
+            check(hr, showCursor_ ? "无法使用 Windows 图形捕获采集所选显示器" : "无法采集无指针桌面");
             inputSize = {int(source.cx), int(source.cy)};
             desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
         }
         auto rect = gpu.screen.DesktopCoordinates;
-        auto size = desktopSize({int(rect.right - rect.left), int(rect.bottom - rect.top)}, quality_);
+        const auto sourceSize = dup ? QSize(int(rect.right - rect.left), int(rect.bottom - rect.top)) : inputSize;
+        const auto size = desktopSize(sourceSize, quality_);
         DesktopPointer pointer(gpu.device.Get(), gpu.context.Get(), gpu.screen.Rotation);
         const int bitrateLimit = qualityBitrate(quality_, actualFps, codec_, chroma_);
         auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, codec_, chroma_);
         auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, chroma_);
+        // Let the encoder discard queued samples while their D3D11 allocator is still alive.
+        auto endStreaming = qScopeGuard([&] {
+            encoder->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            encoder->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            encoder.reset();
+        });
         BlitViews views;
         int lengthSize = 0;
         QByteArray params;
@@ -714,13 +698,13 @@ class WinCapture final : public DesktopCapture
             const DWORD timeout = responding || (!idle && actualFps > videoFps) ? 1 : (idle ? 32 : 4);
             DXGI_OUTDUPL_FRAME_INFO info{};
             ComPtr<IDXGIResource> resource;
-            auto hr = showCursor_ ? dup->AcquireNextFrame(timeout, &info, &resource)
-                                  : cursorless.copyNext(gpu.context.Get(), desktop.Get(), timeout);
+            auto hr = dup ? dup->AcquireNextFrame(timeout, &info, &resource)
+                          : wgc.copyNext(gpu.context.Get(), desktop.Get(), timeout);
             if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
                 check(hr, "当前桌面或显示器已改变，请重新共享");
                 dirty = havePicture = true;
             }
-            if (hr == S_OK && showCursor_) {
+            if (hr == S_OK && dup) {
                 struct ReleaseFrame {
                     IDXGIOutputDuplication *dup;
                     ~ReleaseFrame() { dup->ReleaseFrame(); }
@@ -761,11 +745,11 @@ class WinCapture final : public DesktopCapture
                     throw Failure{QStringLiteral("编码纹理池未提供 AYUV 全色度表面。")};
             }
             check(dx->GetSubresourceIndex(&slice), "读取编码纹理层失败");
-            if (showCursor_)
+            if (dup)
                 check(pointer.draw(desktop.Get()), "绘制桌面指针失败");
-            const auto rotation = showCursor_ ? gpu.screen.Rotation : DXGI_MODE_ROTATION_IDENTITY;
+            const auto rotation = dup ? gpu.screen.Rotation : DXGI_MODE_ROTATION_IDENTITY;
             gpu.blit(views, desktop.Get(), 0, inputSize, raw.Get(), size, true, rotation, slice, {}, actualFps);
-            if (showCursor_)
+            if (dup)
                 pointer.restore(desktop.Get());
             const auto pixels = DWORD(size.width() * size.height());
             check(buf->SetCurrentLength(chroma_ == VideoChroma::YUV444 ? pixels * 4 : pixels * 3 / 2),
@@ -1205,6 +1189,10 @@ BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
     if (GetMonitorInfoW(monitor, &info)) {
+        // A disconnected RDP session exposes WinDisc even when no desktop output is attached.
+        // Skip it before counting screens so a headless host can create its virtual display.
+        if (lstrcmpiW(info.szDevice, L"WinDisc") == 0 || lstrcmpiW(info.szDevice, LR"(\\.\WinDisc)") == 0)
+            return TRUE;
         DISPLAY_DEVICEW device{};
         device.cb = sizeof(device);
         auto name = QString::fromWCharArray(info.szDevice);

@@ -9,12 +9,12 @@
 #include <memory>
 
 namespace wwmm {
-// Desktop Duplication can return frames with the pointer already drawn by the driver.
-class CursorlessCapture {
+// Captures an HMONITOR into textures on the caller's rendering device.
+class GraphicsCapture {
   public:
-    CursorlessCapture();
-    ~CursorlessCapture();
-    HRESULT start(ID3D11Device *device, HMONITOR monitor, SIZE &size);
+    GraphicsCapture();
+    ~GraphicsCapture();
+    HRESULT start(ID3D11Device *device, HMONITOR monitor, bool showCursor, SIZE &size);
     HRESULT copyNext(ID3D11DeviceContext *context, ID3D11Texture2D *target, DWORD timeout);
 
   private:

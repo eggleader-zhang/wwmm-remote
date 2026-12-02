@@ -16,6 +16,17 @@ namespace wwmm {
 namespace capture = winrt::Windows::Graphics::Capture;
 namespace directx = winrt::Windows::Graphics::DirectX;
 
+// Capture workers can tear down the last WinRT apartment between sessions.
+// Acquire each factory for this session so a restart never reuses its old COM pointer.
+template <typename Class, typename Interface> static auto captureFactory()
+{
+    winrt::hresult_error error;
+    auto factory = winrt::try_get_activation_factory<Class, Interface>(error);
+    if (!factory)
+        throw error;
+    return factory;
+}
+
 template <typename T> static void closeCaptureObject(const T &object) noexcept
 {
     if (object) {
@@ -27,7 +38,7 @@ template <typename T> static void closeCaptureObject(const T &object) noexcept
     }
 }
 
-struct CursorlessCapture::State {
+struct GraphicsCapture::State {
     struct Wake {
         winrt::handle ready;
         std::atomic_bool closed{false};
@@ -49,7 +60,7 @@ struct CursorlessCapture::State {
     }
 };
 
-HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &size)
+HRESULT GraphicsCapture::start(ID3D11Device *device, HMONITOR monitor, bool showCursor, SIZE &size)
 {
     state_.reset();
     size = {};
@@ -61,7 +72,7 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
         s.wake->ready.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!s.wake->ready)
             return HRESULT_FROM_WIN32(GetLastError());
-        auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        auto factory = captureFactory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         winrt::check_hresult(factory->CreateForMonitor(monitor, winrt::guid_of<capture::GraphicsCaptureItem>(),
                                                        winrt::put_abi(s.item)));
         s.dimensions = s.item.Size();
@@ -71,14 +82,16 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
         winrt::check_hresult(device->QueryInterface(IID_PPV_ARGS(dxgi.put())));
         winrt::com_ptr<IInspectable> wrapped;
         winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), wrapped.put()));
-        s.pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+        auto pools = captureFactory<capture::Direct3D11CaptureFramePool, capture::IDirect3D11CaptureFramePoolStatics2>();
+        s.pool = pools.CreateFreeThreaded(
             wrapped.as<directx::Direct3D11::IDirect3DDevice>(), directx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2, s.dimensions);
         s.session = s.pool.CreateCaptureSession(s.item);
         auto cursorSettings = s.session.try_as<capture::IGraphicsCaptureSession2>();
-        if (!cursorSettings)
+        if (cursorSettings)
+            cursorSettings.IsCursorCaptureEnabled(showCursor);
+        else if (!showCursor)
             return E_NOINTERFACE;
-        cursorSettings.IsCursorCaptureEnabled(false);
         s.frameArrived = s.pool.FrameArrived([wake = s.wake](auto const &, auto const &) {
             SetEvent(wake->ready.get());
         });
@@ -95,7 +108,7 @@ HRESULT CursorlessCapture::start(ID3D11Device *device, HMONITOR monitor, SIZE &s
     }
 }
 
-HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2D *target, DWORD timeout)
+HRESULT GraphicsCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2D *target, DWORD timeout)
 {
     if (!state_)
         return DXGI_ERROR_INVALID_CALL;
@@ -136,18 +149,18 @@ HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *context, ID3D11Texture2
 }
 #else
 namespace wwmm {
-struct CursorlessCapture::State {};
-HRESULT CursorlessCapture::start(ID3D11Device *, HMONITOR, SIZE &size)
+struct GraphicsCapture::State {};
+HRESULT GraphicsCapture::start(ID3D11Device *, HMONITOR, bool, SIZE &size)
 {
     size = {};
     return E_NOTIMPL;
 }
-HRESULT CursorlessCapture::copyNext(ID3D11DeviceContext *, ID3D11Texture2D *, DWORD)
+HRESULT GraphicsCapture::copyNext(ID3D11DeviceContext *, ID3D11Texture2D *, DWORD)
 {
     return E_NOTIMPL;
 }
 #endif
 
-CursorlessCapture::CursorlessCapture() = default;
-CursorlessCapture::~CursorlessCapture() = default;
+GraphicsCapture::GraphicsCapture() = default;
+GraphicsCapture::~GraphicsCapture() = default;
 } // namespace wwmm
