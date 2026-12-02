@@ -2880,6 +2880,26 @@ class PairTest : public QObject
         DesktopControls controls(view, discovery, &menu, &window);
         auto *action = controls.findChild<QAction *>("dynamicCursor");
         QVERIFY(action && menu.actions().contains(action) && action->isChecked());
+        QCOMPARE(view.state(), DesktopSession::Idle);
+        QAction *localCursorAction = nullptr;
+        QAction *remoteCursorAction = nullptr;
+        for (auto *menuAction : menu.actions()) {
+            if (menuAction->text() == QStringLiteral("是否显示本机鼠标"))
+                localCursorAction = menuAction;
+            else if (menuAction->text() == QStringLiteral("是否显示远程鼠标"))
+                remoteCursorAction = menuAction;
+        }
+        QVERIFY(localCursorAction && remoteCursorAction);
+        QVERIFY(!localCursorAction->isEnabled() && !remoteCursorAction->isEnabled());
+        QVERIFY(localCursorAction->toolTip().contains(QStringLiteral("动态同步远端光标")));
+        QVERIFY(remoteCursorAction->toolTip().contains(QStringLiteral("动态同步远端光标")));
+        action->trigger();
+        QVERIFY(!action->isChecked());
+        QVERIFY(localCursorAction->isEnabled() && remoteCursorAction->isEnabled());
+        action->trigger();
+        QVERIFY(action->isChecked());
+        QVERIFY(!localCursorAction->isEnabled() && !remoteCursorAction->isEnabled());
+
         DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         share.accept();

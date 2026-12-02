@@ -868,26 +868,29 @@ void DesktopControls::updateCursorAction()
     const bool viewing = session_.state() == DesktopSession::Viewing;
     const bool available = !viewing || session_.canSetRemoteCursor();
     const bool supported = viewing && session_.interactive() && session_.canSyncCursorShape();
-    const bool dynamic = dynamicCursorActive();
+    const bool dynamicEnabled = supported || (!viewing && !viewer_);
+    const bool dynamicActive = dynamicCursorActive();
+    // 空闲时也按会话中的接管规则置灰手动光标选项。
+    const bool dynamicManaged = dynamicActive || (dynamicEnabled && dynamicCursor_->isChecked());
     const auto managed = tr("已由“动态同步远端光标”接管");
     dynamicCursor_->setVisible(!viewing || session_.interactive());
-    dynamicCursor_->setEnabled(supported || (!viewing && !viewer_));
+    dynamicCursor_->setEnabled(dynamicEnabled);
     dynamicCursor_->setToolTip(viewing && !supported ? tr("当前会话无法同步远端光标")
                                                     : tr("用本机指针显示远端系统光标的样式"));
-    localCursor_->setEnabled(!dynamic);
-    localCursor_->setToolTip(dynamic ? managed : tr("在远控画面中显示这台电脑的指针"));
+    localCursor_->setEnabled(!dynamicManaged);
+    localCursor_->setToolTip(dynamicManaged ? managed : tr("在远控画面中显示这台电脑的指针"));
     remoteCursor_->setChecked(!available || session_.prefersRemoteCursor());
-    remoteCursor_->setEnabled(available && !dynamic);
-    remoteCursor_->setToolTip(dynamic ? managed : available ? tr("在远程画面中显示共享端的系统指针")
-                                                           : tr("当前共享端不支持隐藏鼠标指针"));
+    remoteCursor_->setEnabled(available && !dynamicManaged);
+    remoteCursor_->setToolTip(dynamicManaged ? managed : available ? tr("在远程画面中显示共享端的系统指针")
+                                                                  : tr("当前共享端不支持隐藏鼠标指针"));
     if (viewer_) {
-        if (!dynamic)
+        if (!dynamicActive)
             viewer_->clearRemoteCursorShape();
         else if (viewerCursorShape_)
             viewer_->setRemoteCursorShape(*viewerCursorShape_);
     }
     if (viewing) {
-        const bool capture = !dynamic && session_.prefersRemoteCursor();
+        const bool capture = !dynamicActive && session_.prefersRemoteCursor();
         if (capture)
             viewerCursorShape_.reset();
         session_.setRemoteCursorVisible(capture, false);
