@@ -121,6 +121,8 @@ class DesktopSession final : public QObject {
     void stop(const QString &reason = {});
     void interrupt(const QString &reason);
     void sendFrame(QByteArray annexB, quint32 timestamp, bool keyframe);
+    // 在会话线程获取，返回的回调可在编码线程调用，重启采集或结束共享后失效。
+    EncodedFrame directFrameSender();
     void refreshVideo();
   signals:
     void changed();
@@ -177,6 +179,7 @@ class DesktopSession final : public QObject {
     void startSharing(bool rememberDevice);
     void setState(State state);
     void check();
+    void checkStillFrame();
     void finishSession(const QString &reason, bool transportLost);
     void receiveInput(const InputEvent &event);
     LanProbe &probe_;

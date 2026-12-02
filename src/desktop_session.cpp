@@ -12,6 +12,9 @@
 
 namespace wwmm {
 namespace {
+constexpr int stillFrameMs = 140;
+constexpr int pendingSendLimit = 3;
+
 QByteArray portMessage(char op, quint16 port)
 {
     QByteArray msg(3, op);
@@ -40,12 +43,88 @@ int desktopVersion(const NearbyDevice &peer)
 } // namespace
 
 struct DesktopSession::Network {
+    struct Frames {
+        QMutex mutex;
+        DesktopSession *const session;
+        VideoLink *const link;
+        bool active = true;
+        quint64 generation = 0;
+        int pendingSend = 0;
+        bool sendNeedsIdr = false, idrNoticePending = false, stillFramePending = false;
+        quint32 lastSent = 0;
+        qint64 lastSentAtUs = 0;
+
+        Frames(DesktopSession *session, VideoLink *link) : session(session), link(link) {}
+
+        bool isCurrent(std::optional<quint64> expected) const
+        {
+            return active && (!expected || *expected == generation);
+        }
+
+        // 锁内只更新状态和投递事件，返回值表示是否因积压需要请求关键帧。
+        static bool enqueue(const std::shared_ptr<Frames> &frames, std::optional<quint64> generation,
+                            VideoCodec codec, QByteArray frame, quint32 stamp, bool key)
+        {
+            QMutexLocker guard(&frames->mutex);
+            if (!frames->isCurrent(generation))
+                return false;
+
+            // 保留最后一个编码时间戳，包括被背压丢弃的尾帧，供接收端发现缺帧。
+            frames->lastSent = stamp;
+            frames->lastSentAtUs = videoClockUs();
+            auto *session = frames->session;
+            if (!generation) {
+                frames->stillFramePending = true;
+            } else if (!frames->stillFramePending) {
+                frames->stillFramePending = QMetaObject::invokeMethod(session, [session, frames] {
+                    if (session->network_ && session->network_->frames == frames && !session->stillFrame_.isActive())
+                        session->checkStillFrame();
+                }, Qt::QueuedConnection);
+            }
+            if (frames->pendingSend >= pendingSendLimit) {
+                frames->sendNeedsIdr = true;
+                if (generation && !frames->idrNoticePending) {
+                    frames->idrNoticePending = QMetaObject::invokeMethod(session, [session, frames, generation] {
+                        {
+                            QMutexLocker lock(&frames->mutex);
+                            if (!frames->isCurrent(generation))
+                                return;
+                            frames->idrNoticePending = false;
+                        }
+                        emit session->keyframeNeeded();
+                    }, Qt::QueuedConnection);
+                }
+                return true;
+            }
+            if (frames->sendNeedsIdr && !key)
+                return false;
+
+            ++frames->pendingSend;
+            auto *link = frames->link;
+            // 网络线程停止处理事件后才销毁 link，停用时也会先持锁阻止新的投递。
+            if (QMetaObject::invokeMethod(link, [frames, link, generation, frame = std::move(frame), stamp, codec] {
+                    {
+                        QMutexLocker lock(&frames->mutex);
+                        --frames->pendingSend;
+                        if (!frames->isCurrent(generation))
+                            return;
+                    }
+                    link->submit(frame, stamp, codec);
+                }, Qt::QueuedConnection))
+                frames->sendNeedsIdr = false;
+            else
+                --frames->pendingSend;
+            return false;
+        }
+    };
+
     QThread thread;
     QObject *worker = new QObject;
     VideoLink *link = nullptr;
     quint16 port = 0;
-    std::atomic_int pendingSend{0}, pendingReceive{0};
-    bool sendNeedsIdr = false, receiveNeedsIdr = false;
+    std::shared_ptr<Frames> frames;
+    std::atomic_int pendingReceive{0};
+    bool receiveNeedsIdr = false;
     QMutex pointerMutex;
     QByteArray pendingPointer;
 
@@ -63,7 +142,7 @@ struct DesktopSession::Network {
         return std::exchange(pendingPointer, {});
     }
 
-    Network(bool host, const LanAddress &local, NetworkScope scope, const MediaFactory &create)
+    Network(DesktopSession *session, bool host, const LanAddress &local, NetworkScope scope, const MediaFactory &create)
     {
         worker->moveToThread(&thread);
         QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
@@ -76,10 +155,27 @@ struct DesktopSession::Network {
                 port = link->bind(local, scope);
             },
             Qt::BlockingQueuedConnection);
+        frames = std::make_shared<Frames>(session, link);
+    }
+
+    void deactivateFrames()
+    {
+        QMutexLocker guard(&frames->mutex);
+        frames->active = false;
+    }
+
+    void restartFrames(bool displayChanged)
+    {
+        QMutexLocker guard(&frames->mutex);
+        ++frames->generation;
+        frames->idrNoticePending = false;
+        if (displayChanged)
+            frames->stillFramePending = false;
     }
 
     ~Network()
     {
+        deactivateFrames();
         thread.quit();
         thread.wait();
     }
@@ -126,9 +222,15 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     cursorSendTimer_.setInterval(5);
     connect(&cursorSendTimer_, &QTimer::timeout, this, &DesktopSession::flushCursorShape);
     connect(this, &DesktopSession::displaySwitched, this, [this](bool formatOnly) {
+        if (state_ == Sharing && network_)
+            network_->restartFrames(true);
         if (!formatOnly)
             resetCursorShapes();
         retryDisplayFrameRate(formatOnly);
+    });
+    connect(this, &DesktopSession::captureCursorChanged, this, [this] {
+        if (network_)
+            network_->restartFrames(false);
     });
     firstVideoFrame_.setSingleShot(true);
     firstVideoFrame_.setInterval(900);
@@ -158,15 +260,8 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
             recoverVideo();
     });
     stillFrame_.setSingleShot(true);
-    stillFrame_.setInterval(140);
-    connect(&stillFrame_, &QTimer::timeout, this, [this] {
-        if (state_ == Sharing && lastSent_) {
-            QByteArray frame(5, 'F');
-            qToBigEndian(*lastSent_, frame.data() + 1);
-            if (!control_->send(frame))
-                interrupt(tr("桌面连接已断开。"));
-        }
-    });
+    stillFrame_.setTimerType(Qt::PreciseTimer);
+    connect(&stillFrame_, &QTimer::timeout, this, &DesktopSession::checkStillFrame);
     timer_.setInterval(1000);
     connect(&timer_, &QTimer::timeout, this, &DesktopSession::check);
     connect(&rttTimer_, &QTimer::timeout, this, [this] {
@@ -185,6 +280,8 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
 
 DesktopSession::~DesktopSession()
 {
+    if (network_)
+        network_->deactivateFrames();
     data_.disconnect();
     data_.reset();
     if (control_)
@@ -391,7 +488,7 @@ bool DesktopSession::prepareNetwork()
 {
     if (!probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
         return false;
-    network_ = std::make_unique<Network>(host_, link_, probe_.scope(), mediaFactory_);
+    network_ = std::make_unique<Network>(this, host_, link_, probe_.scope(), mediaFactory_);
     if (!network_->port)
         return false;
     auto *n = network_.get();
@@ -802,27 +899,51 @@ void DesktopSession::reportFocus(InputFocus focus)
 
 void DesktopSession::sendFrame(QByteArray frame, quint32 stamp, bool key)
 {
-    if (state_ != Sharing || !network_)
+    if (state_ != Sharing || !network_ || !control_)
         return;
     lastSent_ = stamp;
-    stillFrame_.start();
-    auto *n = network_.get();
-    if (n->pendingSend.load() >= 3) {
-        n->sendNeedsIdr = true;
+    stillFrame_.start(stillFrameMs);
+    if (Network::Frames::enqueue(network_->frames, std::nullopt, codec(), std::move(frame), stamp, key))
         emit keyframeNeeded();
+}
+
+EncodedFrame DesktopSession::directFrameSender()
+{
+    if (state_ != Sharing || !network_ || !control_)
+        return {};
+    const auto &frames = network_->frames;
+    QMutexLocker guard(&frames->mutex);
+    return [weak = std::weak_ptr(frames), generation = frames->generation, codec = codec()]
+           (QByteArray frame, quint32 stamp, bool key) {
+        if (auto frames = weak.lock())
+            Network::Frames::enqueue(frames, generation, codec, std::move(frame), stamp, key);
+    };
+}
+
+void DesktopSession::checkStillFrame()
+{
+    if (state_ != Sharing || !network_ || !control_)
+        return;
+    qint64 remaining;
+    {
+        auto &frames = *network_->frames;
+        QMutexLocker guard(&frames.mutex);
+        if (!frames.active || !frames.stillFramePending)
+            return;
+        remaining = stillFrameMs - (videoClockUs() - frames.lastSentAtUs) / 1000;
+        if (remaining <= 0) {
+            lastSent_ = frames.lastSent;
+            frames.stillFramePending = false;
+        }
+    }
+    if (remaining > 0) {
+        stillFrame_.start(int(remaining));
         return;
     }
-    if (n->sendNeedsIdr && !key)
-        return;
-    n->sendNeedsIdr = false;
-    ++n->pendingSend;
-    QMetaObject::invokeMethod(
-        n->link,
-        [n, frame = std::move(frame), stamp, codec = codec()] {
-            --n->pendingSend;
-            n->link->submit(frame, stamp, codec);
-        },
-        Qt::QueuedConnection);
+    QByteArray frame(5, 'F');
+    qToBigEndian(*lastSent_, frame.data() + 1);
+    if (!control_->send(frame))
+        interrupt(tr("桌面连接已断开。"));
 }
 
 void DesktopSession::attachSound()
@@ -937,6 +1058,9 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
 {
     if (!control_ && (state_ != Interrupted || transportLost))
         return;
+    if (network_)
+        network_->deactivateFrames();
+    stillFrame_.stop();
     const bool resume = transportLost && !host_ && (state_ == Viewing || retrying_) &&
                         store_.peers().contains(selected_);
     const bool targetUnreachable = transportLost && !host_ && state_ == Connecting;
@@ -950,7 +1074,6 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     usingDirectAccess_ = false;
     timer_.stop();
     pasteTimer_.stop();
-    stillFrame_.stop();
     firstVideoFrame_.stop();
     retryVideo_.stop();
     retryVideoDelay_ = 350;

@@ -31,31 +31,31 @@ bool MacVideoEncoder::open(QSize size, int bitrate, int fps)
         return false;
     NSMutableDictionary *spec = [NSMutableDictionary dictionary];
     spec[(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
-    if (!hevc)
-        spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    auto *lowLatencyKey = (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl;
+    spec[lowLatencyKey] = @YES;
     CFStringRef profile = hevc ? (fullChroma ? CFSTR("HEVC_Main444_AutoLevel") : kVTProfileLevel_HEVC_Main_AutoLevel)
                                : kVTProfileLevel_H264_Main_AutoLevel;
     NSDictionary *source = fullChroma
         ? @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)} : nil;
-    OSStatus status = VTCompressionSessionCreate(nullptr, size.width(), size.height(),
-                                                 hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-                                                 (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)source, nullptr, encoded,
-                                                 this, &encoder_);
-    if (!status) {
-        NSDictionary *properties = @{
-            (__bridge NSString *)kVTCompressionPropertyKey_RealTime : @YES,
-            (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering : @NO,
-            (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate : @(fps),
-            (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @(bitrate),
-            (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval : @(fps),
-            (__bridge NSString *)
-            kVTCompressionPropertyKey_ProfileLevel : (__bridge NSString *)profile,
-            (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries :
-                (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
-            (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix :
-                (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
-        };
-        status = VTSessionSetProperties(encoder_, (__bridge CFDictionaryRef)properties);
+    NSDictionary *properties = @{
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime : @YES,
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering : @NO,
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate : @(fps),
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @(bitrate),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval : @(fps * 10),
+        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel : (__bridge NSString *)profile,
+        (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries :
+            (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+        (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix :
+            (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+    };
+    const auto openSession = [&] {
+        auto status = VTCompressionSessionCreate(nullptr, size.width(), size.height(),
+                                                  hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                                                  (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)source,
+                                                  nullptr, encoded, this, &encoder_);
+        if (!status)
+            status = VTSessionSetProperties(encoder_, (__bridge CFDictionaryRef)properties);
         if (!status) {
             if (hevc)
                 VTSessionSetProperty(encoder_, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef) @0);
@@ -63,15 +63,21 @@ bool MacVideoEncoder::open(QSize size, int bitrate, int fps)
                                  (__bridge CFNumberRef) @1);
             status = VTCompressionSessionPrepareToEncodeFrames(encoder_);
         }
-    }
-    if (status) {
-        if (encoder_) {
+        if (status && encoder_) {
             VTCompressionSessionInvalidate(encoder_);
             CFRelease(encoder_);
             encoder_ = nullptr;
         }
-        failure_(QStringLiteral("无法启动 VideoToolbox 硬件编码（%1）。").arg(status));
+        return status;
+    };
+    auto status = openSession();
+    if (status && hevc) {
+        // 驱动可能在创建会话或配置编码格式时拒绝低延迟码控。
+        [spec removeObjectForKey:lowLatencyKey];
+        status = openSession();
     }
+    if (status)
+        failure_(QStringLiteral("无法启动 VideoToolbox 硬件编码（%1）。").arg(status));
     return !status;
 }
 void MacVideoEncoder::setBitrate(int rate)

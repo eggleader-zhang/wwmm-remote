@@ -3,6 +3,7 @@
 #include "pointer.h"
 #include "video_packets.h"
 #include <windows.h>
+#include <mmsystem.h>
 #include <roapi.h>
 #include <d3d11_1.h>
 #include <d3d10.h>
@@ -61,6 +62,20 @@ struct Runtime {
         MFShutdown();
         if (initialized)
             RoUninitialize();
+    }
+};
+class HighResTimerGuard
+{
+    const bool enabled_ = timeBeginPeriod(1) == TIMERR_NOERROR;
+
+public:
+    HighResTimerGuard() = default;
+    HighResTimerGuard(const HighResTimerGuard &) = delete;
+    HighResTimerGuard &operator=(const HighResTimerGuard &) = delete;
+    ~HighResTimerGuard()
+    {
+        if (enabled_)
+            timeEndPeriod(1);
     }
 };
 ComPtr<IMFMediaType> videoType(GUID subtype, QSize size, int fps = videoFps)
@@ -531,7 +546,7 @@ std::unique_ptr<Transform> hardwareEncoder(Gpu &gpu, QSize size, int bitrate, in
         check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, profile), "设置编码配置失败");
         auto raw = videoType(input.guidSubtype, size, fps);
         codecValue(t.mft.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        codecValue(t.mft.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps));
+        codecValue(t.mft.Get(), CODECAPI_AVEncMPVGOPSize, ULONG(fps * 10));
         check(t.mft->SetOutputType(t.outID, compressed.Get(), 0), "硬件编码输出格式不可用");
         check(t.mft->SetInputType(t.inID, raw.Get(), 0), "硬件编码输入格式不可用");
     });
@@ -570,6 +585,7 @@ class WinCapture final : public DesktopCapture
     std::thread thread_;
     void run()
     {
+        HighResTimerGuard timer;
         Runtime runtime;
         Gpu gpu(true, display_);
         int actualFps = fps_;
@@ -905,6 +921,7 @@ class WinPlayer final : public DesktopPlayer
     std::thread thread_;
     void run()
     {
+        HighResTimerGuard timer;
         Runtime runtime;
         Gpu gpu(false);
         QSize display;
@@ -987,7 +1004,7 @@ class WinPlayer final : public DesktopPlayer
                 std::unique_lock lock(mutex_);
                 if (!pending && queue_.empty() && !stopped_ && !repaint_ && generation == generation_) {
                     if (decoder && decoder->events)
-                        available_.wait_for(lock, std::chrono::milliseconds(3));
+                        available_.wait_for(lock, std::chrono::milliseconds(1));
                     else
                         available_.wait(lock, [&] { return stopped_ || !queue_.empty() || repaint_ || generation != generation_; });
                 }
@@ -1011,7 +1028,7 @@ class WinPlayer final : public DesktopPlayer
                 continue;
             if (decoder && !decoder->inputReady()) {
                 std::unique_lock lock(mutex_);
-                available_.wait_for(lock, std::chrono::milliseconds(2), [&] { return stopped_; });
+                available_.wait_for(lock, std::chrono::milliseconds(1), [&] { return stopped_; });
                 continue;
             }
             auto size = videoPictureSize(pending->data, codec);

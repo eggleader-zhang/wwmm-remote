@@ -11,7 +11,6 @@
 #ifdef Q_OS_MACOS
 #include "../platform/macos/video_encoder.h"
 #include "../platform/macos/video_decoder.h"
-#include <QScopeGuard>
 #endif
 #include <QApplication>
 #include <QCoreApplication>
@@ -19,8 +18,11 @@
 #include <QDir>
 #include <QMenu>
 #include <QNetworkDatagram>
+#include <QPointer>
 #include <QProcess>
 #include <QSaveFile>
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QTcpServer>
 #include <QUdpSocket>
 #include <QtEndian>
@@ -37,6 +39,7 @@
 #include <filesystem>
 #include <map>
 #include <random>
+#include <thread>
 #ifdef Q_OS_UNIX
 #include <QSocketNotifier>
 #include <sys/socket.h>
@@ -315,6 +318,7 @@ struct DesktopTransportTest final : VideoLink {
     }
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
+    static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
 
     static bool offscreenShareHasNoNativeResources(const DesktopControls &controls)
     {
@@ -496,8 +500,10 @@ class DesktopTest final : public QObject
         QCOMPARE(virtualDisplayMode(), VirtualDisplayMode::AutoWhenEmpty);
         settings.remove("desktop/virtualDisplayMode");
 
-        for (const auto size : {QSize(1280, 720), QSize(2560, 1440), QSize(3840, 2160)}) {
+        for (const auto size : {QSize(1280, 720), QSize(2560, 1440), QSize(3840, 2160),
+                                QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)}) {
             setVirtualDisplayPreferredSize(size);
+            settings.sync();
             QCOMPARE(virtualDisplayPreferredSize(), size);
             QCOMPARE(settings.value("desktop/virtualDisplayPreferredSize").toSize(), size);
         }
@@ -1411,6 +1417,118 @@ class DesktopTest final : public QObject
                 DesktopTransportTest::factory(*session, {});
             }
         }
+    }
+
+    void directFrameSender()
+    {
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        QSemaphore written, paused, resume;
+        QList<quint32> stamps;
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, capabilities);
+        auto host = std::make_unique<Node>(links, capabilities);
+        viewer.trust(*host);
+        host->trust(viewer);
+        auto &share = host->session;
+        auto &view = viewer.session;
+        const auto listener = host->probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host->store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.extendedDesktop = true;
+        QVERIFY(!share.directFrameSender());
+        QVERIFY(DesktopTransportTest::startViewer(viewer, *host, peer, 12, false));
+        DesktopTransportTest *link = nullptr;
+        DesktopTransportTest::factory(share, [&](bool sending, QObject *parent) {
+            link = new DesktopTransportTest(sending, parent);
+            link->send = [&](const QByteArray &wire) {
+                if (wire.size() >= 12 && quint8(wire[1]) == (0x80 | 96)) {
+                    stamps << qFromBigEndian<quint32>(wire.constData() + 4);
+                    written.release();
+                }
+                return true;
+            };
+            return link;
+        });
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        share.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(view.displayId(), 1u);
+        QVERIFY(link);
+        QPointer<VideoLink> media(link);
+        QCOMPARE(link->thread()->objectName(), QStringLiteral("wwmm-video-net"));
+        QSignalSpy requests(&share, &DesktopSession::keyframeNeeded);
+        QSignalSpy controlFrames(DesktopTransportTest::control(view), &TrustedChannel::message);
+        const auto key = fixture();
+        QVERIFY(!key.isEmpty());
+        const auto delta = QByteArray::fromHex("00000001419a202e818c");
+        const auto send = share.directFrameSender();
+        QVERIFY(send);
+        const auto stamp = rtpTime(videoClockUs());
+        auto sentStamps = [&] {
+            QList<quint32> snapshot;
+            QMetaObject::invokeMethod(link, [&] { snapshot = stamps; }, Qt::BlockingQueuedConnection);
+            return snapshot;
+        };
+
+        // 等到网络线程实际发包，期间主线程不处理任何 Qt 事件。
+        std::thread([&] { send(key, stamp, true); }).join();
+        QVERIFY(written.tryAcquire(1, 3000));
+        QTRY_VERIFY(DesktopTransportTest::stillFrameActive(share));
+
+        {
+            const auto unblock = qScopeGuard([&] { resume.release(); });
+            QVERIFY(QMetaObject::invokeMethod(link, [&] {
+                paused.release();
+                resume.acquire();
+            }, Qt::QueuedConnection));
+            QVERIFY(paused.tryAcquire(1, 3000));
+            std::thread([&] {
+                for (quint32 offset = 1; offset <= 5; ++offset)
+                    send(delta, stamp + offset, false);
+            }).join();
+            QCOMPARE(requests.size(), 0);
+        }
+        QVERIFY(written.tryAcquire(3, 3000));
+        QTRY_COMPARE(requests.size(), 1);
+        QCOMPARE(sentStamps(), (QList{stamp, stamp + 1, stamp + 2, stamp + 3}));
+
+        QByteArray still(5, 'F');
+        qToBigEndian(stamp + 5, still.data() + 1);
+        QTRY_VERIFY(std::any_of(controlFrames.cbegin(), controlFrames.cend(), [&](const auto &args) {
+            return args.first().toByteArray() == still;
+        }));
+        QVERIFY(!DesktopTransportTest::stillFrameActive(share));
+        std::thread([&] {
+            send(delta, stamp + 6, false);
+            send(key, stamp + 7, true);
+        }).join();
+        QVERIFY(written.tryAcquire(1, 3000));
+        QCOMPARE(sentStamps(), (QList{stamp, stamp + 1, stamp + 2, stamp + 3, stamp + 7}));
+
+        QCoreApplication::sendPostedEvents(&share, QEvent::MetaCall);
+        QVERIFY(DesktopTransportTest::stillFrameActive(share));
+        share.updateHostDisplays({{2, "副屏", {1680, 1050}, true, "side"}});
+        QVERIFY(!DesktopTransportTest::stillFrameActive(share));
+        std::thread([&] { send(key, stamp + 8, true); }).join();
+        QVERIFY(!written.tryAcquire(1, 50));
+        QCoreApplication::sendPostedEvents(&share, QEvent::MetaCall);
+        QVERIFY(!DesktopTransportTest::stillFrameActive(share));
+
+        const auto nextSender = share.directFrameSender();
+        QVERIFY(nextSender);
+        std::thread([&] { nextSender(key, stamp + 9, true); }).join();
+        QVERIFY(written.tryAcquire(1, 3000));
+        QCOMPARE(sentStamps().last(), stamp + 9);
+        // 关闭时仍有静止帧通知排在主线程队列中，旧回调仍可由编码线程持有。
+        share.stop();
+        std::thread([&] { nextSender(key, stamp + 10, true); }).join();
+        QTRY_COMPARE(view.state(), DesktopSession::Idle);
+        QVERIFY(DesktopTransportTest::stopped(share));
+        QVERIFY(media.isNull());
+        QCOMPARE(requests.size(), 1);
+        host.reset();
+        std::thread([&] { nextSender(key, stamp + 11, true); }).join();
+        QVERIFY(!written.tryAcquire());
     }
 
     void videoBacklogKeepsRtpSequence_data()

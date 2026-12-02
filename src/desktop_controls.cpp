@@ -42,6 +42,7 @@ constexpr auto videoFormatSetting = "desktop/videoFormat";
 constexpr auto virtualDisplayStartedEmpty = "startedWithoutDisplays";
 constexpr int virtualDisplayWaitLimit = 25;
 constexpr int captureFailureLimit = 10;
+constexpr int settleMotionMs = 180;
 
 struct VideoFormatPreference {
     VideoCodec codec;
@@ -314,11 +315,12 @@ bool applyRemoteInput(HostInput &input, InputSink &sink, const InputEvent &event
 struct DesktopControls::Callbacks {
     QMutex mutex;
     DesktopControls *target;
-    std::atomic_int queued{0}, presented{0};
+    std::atomic_int presented{0};
     std::atomic<quint32> displayedStamp{0};
-    std::optional<quint32> receivedStamp, capturedStamp;
+    std::optional<quint32> receivedStamp;
+    std::atomic<qint64> capturedStamp{-1}, lastMotionUs{0};
     bool captureFailed = false;
-    std::atomic_bool needsIdr{false}, firstPicture{true};
+    std::atomic_bool captureActive{true}, clearCaptureFailures{false}, motionPending{false}, firstPicture{true};
     std::atomic_uint formatGeneration{0};
     int failedFrameRate = 0;
     QElapsedTimer presentationStall;
@@ -511,9 +513,19 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         updateHostDisplays();
     });
     settleMotion_.setSingleShot(true);
-    settleMotion_.setInterval(180);
     connect(&settleMotion_, &QTimer::timeout, this, [this] {
-        if (capture_ && (!lastPolish_.isValid() || lastPolish_.elapsed() > 600)) {
+        if (!capture_)
+            return;
+        const auto &gate = callbacks_;
+        gate->motionPending = false;
+        const auto motion = gate->lastMotionUs.load();
+        const auto remaining = settleMotionMs - (videoClockUs() - motion) / 1000;
+        if (motion && remaining > 0) {
+            gate->motionPending = true;
+            settleMotion_.start(int(remaining));
+            return;
+        }
+        if (!lastPolish_.isValid() || lastPolish_.elapsed() > 600) {
             lastPolish_.start();
             capture_->refresh();
         }
@@ -580,7 +592,7 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             dragging_ = true;
         if (event.kind == InputKind::Wheel || (dragging_ && event.kind == InputKind::Move) ||
             event.kind == InputKind::ButtonUp)
-            settleMotion_.start();
+            settleMotion_.start(settleMotionMs);
         if (event.kind == InputKind::ButtonUp || event.kind == InputKind::Reset)
             dragging_ = false;
         if (event.kind == InputKind::ButtonUp || event.kind == InputKind::SwitchApp)
@@ -621,6 +633,7 @@ void DesktopControls::retireMedia(bool keepInput)
     focusPending_ = false;
     captureError_.reset();
     if (callbacks_) {
+        callbacks_->captureActive = false;
         QMutexLocker lock(&callbacks_->mutex);
         callbacks_->target = nullptr;
     }
@@ -1019,7 +1032,10 @@ void DesktopControls::updateHostDisplays()
     session_.updateHostDisplays(std::move(displays), restart);
     if (captureError_) {
         const auto error = *std::exchange(captureError_, std::nullopt);
-        if (++captureFailures_ >= captureFailureLimit || !session_.recoverVideo(error))
+        ++captureFailures_;
+        if (callbacks_)
+            callbacks_->clearCaptureFailures = true;
+        if (captureFailures_ >= captureFailureLimit || !session_.recoverVideo(error))
             session_.stop(error);
     }
     if (privacyBar_)
@@ -1100,33 +1116,34 @@ void DesktopControls::refreshInputFocus()
 
 void DesktopControls::startCapture()
 {
+    auto send = session_.directFrameSender();
+    if (!send)
+        return;
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
+    gate->clearCaptureFailures = captureFailures_ > 0;
+    const bool trackMotion = session_.quality() != VideoQuality::FullHD;
     capture_ = captureDesktop(
-        [gate](QByteArray data, quint32 stamp, bool key) {
-            if (gate->queued.fetch_add(1) >= 3) {
-                --gate->queued;
-                if (!gate->needsIdr.exchange(true))
-                    Callbacks::post(gate, [](DesktopControls *ui) {
-                        if (ui->capture_)
-                            ui->capture_->refresh();
-                    });
+        [gate, send = std::move(send), trackMotion](QByteArray data, quint32 stamp, bool key) {
+            if (!gate->captureActive)
                 return;
+            send(std::move(data), stamp, key);
+            const bool clearFailures = gate->clearCaptureFailures && gate->clearCaptureFailures.exchange(false);
+            bool startMotionTimer = false;
+            if (trackMotion) {
+                const auto previous = gate->capturedStamp.exchange(stamp);
+                if (previous >= 0 && quint32(stamp - quint32(previous)) < 9000) {
+                    gate->lastMotionUs = videoClockUs();
+                    // 静止计时已在等待时，只更新时间戳，无需再通知界面。
+                    startMotionTimer = !gate->motionPending && !gate->motionPending.exchange(true);
+                }
             }
-            if (gate->needsIdr && !key) {
-                --gate->queued;
-                return;
-            }
-            if (key)
-                gate->needsIdr = false;
-            Callbacks::post(gate, [gate, data = std::move(data), stamp, key](DesktopControls *ui) mutable {
-                --gate->queued;
-                ui->captureFailures_ = 0;
-                if (ui->session_.quality() != VideoQuality::FullHD && gate->capturedStamp &&
-                    quint32(stamp - *gate->capturedStamp) < 9000)
-                    ui->settleMotion_.start();
-                gate->capturedStamp = stamp;
-                ui->session_.sendFrame(std::move(data), stamp, key);
-            });
+            if (clearFailures || startMotionTimer)
+                Callbacks::post(gate, [clearFailures, startMotionTimer](DesktopControls *ui) {
+                    if (clearFailures)
+                        ui->captureFailures_ = 0;
+                    if (startMotionTimer && !ui->settleMotion_.isActive())
+                        ui->settleMotion_.start(settleMotionMs);
+                });
         },
         [gate](QString error) {
             Callbacks::post(gate, [gate, error](DesktopControls *ui) {

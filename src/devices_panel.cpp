@@ -83,12 +83,17 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 
     auto *resolution = menu->addMenu(QObject::tr("虚拟屏分辨率"));
     auto *sizes = new QActionGroup(resolution);
-    for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900)}) {
+    const auto addSize = [resolution, sizes](QSize size) {
         auto *action = resolution->addAction(QStringLiteral("%1 × %2").arg(size.width()).arg(size.height()));
         action->setCheckable(true);
         action->setData(size);
         sizes->addAction(action);
-    }
+    };
+    for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900)})
+        addSize(size);
+    resolution->addSeparator();
+    for (const auto size : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)})
+        addSize(size);
     QObject::connect(sizes, &QActionGroup::triggered, resolution,
                      [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
 
