@@ -1714,7 +1714,9 @@ struct DesktopViewer::RemoteCursorCache {
 
 DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const QList<QAction *> &cursorActions,
                              QAction *macKeysAction)
-    : QDialog(parent, Qt::Window), surface_(new InputWindow(interactive)),
+    : QDialog(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+                          Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
+      surface_(new InputWindow(interactive)),
       remoteCursors_(std::make_unique<RemoteCursorCache>())
 {
     column_ = new QVBoxLayout(this);
@@ -1774,6 +1776,8 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     identity->setSpacing(5);
     auto *appIcon = new QLabel(header);
     const QIcon icon(":/icons/wwmm.png");
+    const auto applicationIcon = QApplication::windowIcon();
+    setWindowIcon(applicationIcon.isNull() ? icon : applicationIcon);
     appIcon->setPixmap(icon.pixmap(QSize(18, 18), 2));
     appIcon->setFixedSize(18, 18);
     identity->addWidget(appIcon, 0, Qt::AlignVCenter);

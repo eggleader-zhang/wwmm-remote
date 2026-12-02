@@ -9,15 +9,17 @@ class QFrame;
 class QHideEvent;
 class QLabel;
 class QLineEdit;
-class QListWidget;
+class QMenu;
+class QMenuBar;
 class QProgressBar;
 class QPushButton;
 
 namespace wwmm
 {
-QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store);
+QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMenuBar = nullptr);
 void showAboutDialog(QWidget *parent);
 class DesktopSession;
+class DeviceList;
 
 class DevicesPanel final : public QWidget
 {
@@ -25,6 +27,8 @@ class DevicesPanel final : public QWidget
   public:
     DevicesPanel(LanProbe &, Discovery &, Pairing &, DeviceStore &, QWidget *parent = nullptr);
     DesktopSession &desktopSession() const { return *desktop_; }
+    QMenu *settingsMenu() const { return settingsMenu_; }
+    QMenu *aboutMenu() const { return aboutMenu_; }
     void openLastDevice();
 
   protected:
@@ -34,7 +38,8 @@ class DevicesPanel final : public QWidget
     void refreshList();
     void updateActions();
     void updateOffer();
-    void connectSelectedDevice();
+    bool canStartConnection() const;
+    void connectSelectedDevice(bool explicitRequest = false);
     void requestDesktop(bool control);
     void rememberTarget(const QByteArray &key, bool control);
     void tryAutoConnect(bool timerDue = false);
@@ -47,18 +52,18 @@ class DevicesPanel final : public QWidget
     Pairing &pairing_;
     DeviceStore &store_;
     DesktopSession *desktop_;
-    QListWidget *list_;
+    QMenu *settingsMenu_, *aboutMenu_;
+    DeviceList *list_;
     QFrame *pairCodeCard_;
     QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_;
     QLineEdit *code_;
     QCheckBox *pairAccess_;
     QProgressBar *pairCountdownBar_;
-    QPushButton *offer_, *copyCode_, *pair_, *primary_;
-    QPushButton *more_;
+    QPushButton *offer_, *copyCode_, *pair_;
     QAction *view_, *control_, *directAccess_, *repair_, *forget_, *autoConnect_;
     QTimer refresh_, countdown_, copyFeedback_, autoDial_;
     QByteArray actionKey_, repairKey_, pendingPeer_;
     int retryDelayMs_ = 0;
-    bool primaryControl_ = false, pendingControl_ = false, asleep_ = false;
+    bool pendingControl_ = false, asleep_ = false;
 };
 } // namespace wwmm

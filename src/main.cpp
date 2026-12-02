@@ -5,9 +5,6 @@
 #include <QJsonDocument>
 #include <QFile>
 #include <QSysInfo>
-#ifdef Q_OS_WIN
-#include <windows.h>
-#endif
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QDebug>
@@ -23,6 +20,10 @@
 #include <QAction>
 #include <QMenu>
 #include <QMenuBar>
+#endif
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <shobjidl.h>
 #endif
 #include <cstring>
 #include <memory>
@@ -41,6 +42,11 @@ int main(int argc, char **argv)
         // Cocoa 平台插件在 QApplication 构造期间读取此环境变量，必须提前设置。
         qputenv("QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM", "1");
     }
+#endif
+#ifdef Q_OS_WIN
+    // 让各个独立窗口使用同一个任务栏分组标识。
+    if (FAILED(SetCurrentProcessExplicitAppUserModelID(L"dev.wwmm.remote")))
+        qWarning("无法设置 WWMM Remote 的 Windows 应用标识。");
 #endif
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("WWMM"));
@@ -63,7 +69,7 @@ int main(int argc, char **argv)
         if (instanceLock.error() == QLockFile::LockFailedError) {
             if (startInBackground)
                 return 0;
-            // The first launch may still be between acquiring the lock and starting its listener.
+            // 首个实例可能已取得锁，但尚未开始监听。
             for (int attempt = 0; attempt < 12; ++attempt) {
                 QLocalSocket existing;
                 existing.connectToServer(socketName);
@@ -76,12 +82,12 @@ int main(int argc, char **argv)
             qWarning() << QObject::tr("无法获取 WWMM Remote 实例锁。") << instanceLock.error();
         else
             QMessageBox::warning(nullptr, app.applicationName(),
-                                 QObject::tr("无法打开设备窗口。可从菜单栏或系统托盘打开已运行的应用。"));
+                                 QObject::tr("无法打开控制中心。可从菜单栏或系统托盘打开已运行的应用。"));
         return 1;
     }
     QLocalServer launcher;
 #ifdef Q_OS_WIN
-    // The per-user installer detects this mutex and asks for a graceful tray exit.
+    // 用户级安装程序通过此互斥量检测运行状态，并请求应用正常退出。
     const auto runningMutex = CreateMutexW(nullptr, FALSE, L"Local\\WWMMRemote-Desktop");
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [runningMutex] {
         if (runningMutex) CloseHandle(runningMutex);
@@ -100,23 +106,31 @@ int main(int argc, char **argv)
     wwmm::LanProbe probe;
     probe.setReceiving(settings.value(QStringLiteral("diagnostics/receive"), true).toBool());
     wwmm::DeviceStore store(directory, wwmm::systemVault(directory));
-    std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store));
-    window->setWindowTitle(QStringLiteral("WWMM Remote"));
-    window->resize(500, 340);
 #ifdef Q_OS_MACOS
     QMenuBar appMenu;
-    auto *applicationMenu = new QMenu(app.applicationName(), &appMenu);
+    appMenu.setNativeMenuBar(true);
+    auto *applicationMenu = appMenu.addMenu(app.applicationName());
+    auto *controlCenter = applicationMenu->addAction(QObject::tr("控制中心"));
+    controlCenter->setMenuRole(QAction::ApplicationSpecificRole);
     auto *aboutRole = applicationMenu->addAction(QObject::tr("关于 WWMM Remote"));
     aboutRole->setMenuRole(QAction::AboutRole);
-    QObject::connect(aboutRole, &QAction::triggered, window.get(), [owner = window.get()] {
-        wwmm::showAboutDialog(owner);
-    });
     // 禁用原生退出项，防止远控时误按 Command-Q 退出应用。
     auto *quitRole = applicationMenu->addAction(QObject::tr("退出"));
     quitRole->setMenuRole(QAction::QuitRole);
     quitRole->setEnabled(false);
-    appMenu.addMenu(applicationMenu);
+    std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store, &appMenu));
+    QObject::connect(controlCenter, &QAction::triggered, window.get(), [owner = window.get()] {
+        wwmm::openDevicesWindow(*owner);
+    });
+    QObject::connect(aboutRole, &QAction::triggered, window.get(), [owner = window.get()] {
+        wwmm::showAboutDialog(owner);
+    });
+#else
+    std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store));
 #endif
+    window->setWindowTitle(QObject::tr("控制中心"));
+    window->setMinimumSize(420, 260);
+    window->resize(560, 380);
     QObject::connect(&launcher, &QLocalServer::newConnection, window.get(), [&] {
         while (auto *socket = launcher.nextPendingConnection())
             socket->deleteLater();
@@ -128,10 +142,10 @@ int main(int argc, char **argv)
     if (!startInBackground)
         wwmm::showDevicesWindow(*window);
 #ifdef Q_OS_MACOS
-    // 响应应用激活和程序坞重开，后台启动时也可打开设备窗口。
+    // 当应用没有可见窗口时，程序坞重新激活应用可打开控制中心。
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, window.get(),
                      [devices = window.get()](Qt::ApplicationState state) {
-        if (state != Qt::ApplicationActive || QApplication::activeModalWidget() || wwmm::hasVisibleAppWindow())
+        if (state != Qt::ApplicationActive || !wwmm::shouldShowDevicesOnActivate())
             return;
         wwmm::showDevicesWindow(*devices);
     });

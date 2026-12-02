@@ -11,14 +11,17 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QFrame>
 #include <QFutureWatcher>
 #include <QGridLayout>
+#include <QHelpEvent>
 #include <QHideEvent>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -26,9 +29,12 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
@@ -41,28 +47,44 @@
 #include <QStyledItemDelegate>
 #include <QSysInfo>
 #include <QTimer>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
+#include <QtMath>
 #include <algorithm>
+#include <array>
+#include <functional>
+#include <utility>
 
 namespace wwmm
 {
 namespace
 {
-constexpr int detailRole = Qt::UserRole + 1;
+constexpr int statusRole = Qt::UserRole + 1;
 constexpr int osRole = Qt::UserRole + 2;
 constexpr int onlineRole = Qt::UserRole + 3;
 constexpr int accessBadgeRole = Qt::UserRole + 4;
+constexpr int pairedRole = Qt::UserRole + 5;
+constexpr int connectionRole = Qt::UserRole + 6;
 constexpr int pairCodeLength = 8;
 constexpr int pairCodeLifetime = 120;
 constexpr auto directPairingSetting = "pairing/allowDirectAccess";
+constexpr auto viewModeSetting = "ui/controlCenterViewMode";
+
+QAction *addMenuAction(QMenu *menu, const QString &text)
+{
+    auto *action = menu->addAction(text);
+    action->setMenuRole(QAction::NoRole);
+    return action;
+}
 
 void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 {
     auto *menu = settings->addMenu(QObject::tr("虚拟显示器"));
+    menu->menuAction()->setMenuRole(QAction::NoRole);
     auto *modes = new QActionGroup(menu);
     const auto addMode = [menu, modes](const QString &text, VirtualDisplayMode mode) {
-        auto *action = menu->addAction(text);
+        auto *action = addMenuAction(menu, text);
         action->setCheckable(true);
         action->setData(int(mode));
         modes->addAction(action);
@@ -82,23 +104,24 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
                      [](const QAction *action) { setVirtualDisplayMode(VirtualDisplayMode(action->data().toInt())); });
 
     auto *resolution = menu->addMenu(QObject::tr("虚拟屏分辨率"));
+    resolution->menuAction()->setMenuRole(QAction::NoRole);
     auto *sizes = new QActionGroup(resolution);
     const auto addSize = [resolution, sizes](QSize size) {
-        auto *action = resolution->addAction(QStringLiteral("%1 × %2").arg(size.width()).arg(size.height()));
+        auto *action = addMenuAction(resolution, QStringLiteral("%1 × %2").arg(size.width()).arg(size.height()));
         action->setCheckable(true);
         action->setData(size);
         sizes->addAction(action);
     };
     for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900)})
         addSize(size);
-    resolution->addSeparator();
+    resolution->addSeparator()->setMenuRole(QAction::NoRole);
     for (const auto size : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)})
         addSize(size);
     QObject::connect(sizes, &QActionGroup::triggered, resolution,
                      [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
 
-    menu->addSeparator();
-    auto *status = menu->addAction(QString{});
+    menu->addSeparator()->setMenuRole(QAction::NoRole);
+    auto *status = addMenuAction(menu, QString{});
     status->setEnabled(false);
     const auto refreshStatus = [status] {
         status->setText(QObject::tr("状态：%1").arg(virtualDisplayDriverStatus().detail));
@@ -118,7 +141,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 #ifdef Q_OS_WIN
     const auto addDriverAction = [menu, owner, refreshStatus](const QString &text, const QString &success,
                                                               bool (*run)(QString *)) {
-        auto *action = menu->addAction(text);
+        auto *action = addMenuAction(menu, text);
         QObject::connect(action, &QAction::triggered, menu, [owner, text, success, run, refreshStatus] {
             QString error;
             const bool done = run(&error);
@@ -139,9 +162,9 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
     if (!laptop)
         return;
 #ifdef Q_OS_MACOS
-    auto *clamshell = menu->addAction(QObject::tr("允许合盖时保持运行（MacBook）"));
+    auto *clamshell = addMenuAction(menu, QObject::tr("允许合盖时保持运行（MacBook）"));
 #else
-    auto *clamshell = menu->addAction(QObject::tr("接通电源时合盖保持运行"));
+    auto *clamshell = addMenuAction(menu, QObject::tr("接通电源时合盖保持运行"));
 #endif
     clamshell->setCheckable(true);
     QObject::connect(menu, &QMenu::aboutToShow, clamshell,
@@ -196,115 +219,358 @@ QLabel *label(QWidget *parent)
     return view;
 }
 
-// 保留系统样式绘制的选中和焦点，图标、状态及徽章由委托绘制。
+bool darkPalette(const QPalette &palette)
+{
+    return qGray(palette.color(QPalette::Window).rgb()) < 128;
+}
+
+class ToolbarButton final : public QPushButton {
+  public:
+    enum class Icon { Cards, List, Add, Text };
+
+    ToolbarButton(Icon icon, QWidget *parent) : QPushButton(parent), icon_(icon)
+    {
+        setFixedHeight(30);
+        if (icon_ != Icon::Text)
+            setFixedWidth(32);
+        setAutoDefault(false);
+        setAttribute(Qt::WA_Hover);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+    QSize sizeHint() const override
+    {
+        return {icon_ == Icon::Text ? fontMetrics().horizontalAdvance(text()) + 20 : 32, 30};
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const bool dark = darkPalette(palette());
+        const bool highlighted = isChecked() || isDown();
+        if (highlighted || underMouse() || hasFocus()) {
+            const auto fill = highlighted ? QColor(dark ? "#394D68" : "#DCE7F6")
+                                          : QColor(dark ? "#333944" : "#E2E7EF");
+            painter.setBrush(isEnabled() ? QBrush(fill) : Qt::NoBrush);
+            painter.setPen(hasFocus() ? QPen(palette().color(QPalette::Highlight)) : Qt::NoPen);
+            painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+        }
+        const auto color = palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::WindowText);
+        painter.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        if (icon_ == Icon::Text) {
+            painter.drawText(rect(), Qt::AlignCenter, text());
+            return;
+        }
+        painter.translate(QRectF(rect()).center());
+        switch (icon_) {
+        case Icon::Cards:
+            painter.drawRoundedRect(QRectF(-7, -6.5, 14, 5), 1.5, 1.5);
+            painter.drawRoundedRect(QRectF(-7, 1.5, 14, 5), 1.5, 1.5);
+            break;
+        case Icon::List:
+            for (const int y : {-5, 0, 5}) {
+                painter.drawPoint(QPointF(-7, y));
+                painter.drawLine(QPointF(-3, y), QPointF(7, y));
+            }
+            break;
+        case Icon::Add:
+            painter.drawLine(QPointF(-6, 0), QPointF(6, 0));
+            if (!isChecked())
+                painter.drawLine(QPointF(0, -6), QPointF(0, 6));
+            break;
+        case Icon::Text:
+            break;
+        }
+    }
+
+  private:
+    Icon icon_;
+};
+
+enum class DeviceConnection { Unavailable, View, Control };
+enum class DeviceButton { NoButton, Power, Gear };
+
+struct DeviceCardGeometry {
+    QRect card, preview, identity, power, gear;
+};
+
+DeviceCardGeometry deviceCardGeometry(const QRect &row, bool compact, bool paired)
+{
+    constexpr int previewWidth = 124;
+    constexpr int buttonSize = 32;
+    constexpr int inset = 12;
+    DeviceCardGeometry geometry;
+    geometry.card = row.adjusted(1, 2, -1, -2);
+    const auto &card = geometry.card;
+    const int left = card.left() + inset + (compact ? 0 : previewWidth);
+    const int right = card.x() + card.width() - inset;
+    const int buttonY = compact ? card.y() + (card.height() - buttonSize) / 2 : card.bottom() - buttonSize - 7;
+    if (paired)
+        geometry.gear = {right - buttonSize, buttonY, buttonSize, buttonSize};
+    if (compact) {
+        const int powerX = right - buttonSize - (paired ? buttonSize + 4 : 0);
+        geometry.power = {powerX, buttonY, buttonSize, buttonSize};
+        geometry.identity = {left, card.y(), qMax(0, powerX - left - 6), card.height()};
+    } else {
+        geometry.preview = {card.left(), card.top(), previewWidth, card.height()};
+        geometry.power = {left, buttonY, buttonSize, buttonSize};
+        geometry.identity = {left, card.top() + 10, qMax(0, right - left), 28};
+    }
+    return geometry;
+}
+
+DeviceButton deviceButtonAt(const DeviceCardGeometry &geometry, const QPoint &pos)
+{
+    const auto contains = [&pos](const QRect &rect) {
+        if (rect.isEmpty())
+            return false;
+        const auto delta = QPointF(pos) - QRectF(rect).center();
+        const qreal radius = rect.width() / 2.0;
+        return QPointF::dotProduct(delta, delta) <= radius * radius;
+    };
+    if (contains(geometry.power))
+        return DeviceButton::Power;
+    if (contains(geometry.gear))
+        return DeviceButton::Gear;
+    return DeviceButton::NoButton;
+}
+
+void paintSystemIcon(QPainter &painter, const QRect &rect, int os, const QColor &color)
+{
+    painter.save();
+    painter.translate(rect.topLeft());
+    painter.scale(rect.width() / 16.0, rect.height() / 16.0);
+    if (os == int(DesktopOS::windows)) {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(color);
+        for (const int y : {1, 9})
+            for (const int x : {1, 9})
+                painter.drawRect(QRectF(x, y, 6, 6));
+    } else {
+        painter.setPen(QPen(color, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        if (os == int(DesktopOS::macOS)) {
+            painter.drawRoundedRect(QRectF(1, 1, 14, 14), 3, 3);
+            QPainterPath face;
+            face.moveTo(8.5, 1.5);
+            face.lineTo(6.5, 8);
+            face.lineTo(9, 8);
+            face.lineTo(9, 14.5);
+            face.moveTo(4, 10);
+            face.quadTo(8, 13.5, 12, 10);
+            painter.drawPath(face);
+            painter.drawPoint(QPointF(4.5, 5.5));
+            painter.drawPoint(QPointF(11.5, 5.5));
+        } else {
+            painter.drawRoundedRect(QRectF(1, 1.5, 14, 10.5), 2, 2);
+            painter.drawLine(QPointF(8, 12), QPointF(8, 14.5));
+            painter.drawLine(QPointF(5.5, 14.5), QPointF(10.5, 14.5));
+        }
+    }
+    painter.restore();
+}
+
+void paintDeviceButton(QPainter &painter, const QRect &rect, DeviceButton button, bool hovered, bool enabled,
+                       bool compact, bool dark)
+{
+    if (rect.isEmpty())
+        return;
+    painter.save();
+    painter.setPen(Qt::NoPen);
+    if (hovered && enabled) {
+        painter.setBrush(QColor(dark ? "#465671" : "#CADBF0"));
+        painter.drawEllipse(QRectF(rect));
+    }
+    painter.translate(QRectF(rect).center());
+    if (compact)
+        painter.scale(0.85, 0.85);
+    const auto color = !enabled ? QColor(dark ? "#8691A3" : "#788596")
+                       : button == DeviceButton::Power ? QColor(dark ? "#B5D2FF" : "#2C5B95")
+                                                       : QColor(dark ? "#D0DAE8" : "#455468");
+    painter.setPen(QPen(color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.setBrush(Qt::NoBrush);
+    if (button == DeviceButton::Power) {
+        painter.drawArc(QRectF(-8, -8, 16, 16), 128 * 16, 284 * 16);
+        painter.drawLine(QPointF(0, -10), QPointF(0, -2));
+    } else {
+        static const QPainterPath gear = [] {
+            QPainterPath path;
+            constexpr std::array radii{6.3, 8.5, 8.5, 6.3};
+            for (int tooth = 0; tooth < 8; ++tooth) {
+                for (std::size_t edge = 0; edge < radii.size(); ++edge) {
+                    const auto angle = qDegreesToRadians(45.0 * tooth - 22.5 + 11.25 * double(edge));
+                    const QPointF point(radii[edge] * qCos(angle), radii[edge] * qSin(angle));
+                    if (!tooth && !edge)
+                        path.moveTo(point);
+                    else
+                        path.lineTo(point);
+                }
+            }
+            path.closeSubpath();
+            return path;
+        }();
+        painter.drawPath(gear);
+        painter.drawEllipse(QPointF{}, 2.8, 2.8);
+    }
+    painter.restore();
+}
+
 class DeviceDelegate final : public QStyledItemDelegate {
-public:
+  public:
     using QStyledItemDelegate::QStyledItemDelegate;
+
+    void setCompact(bool compact) { compact_ = compact; }
+    void setHoverPosition(const QPoint &position) { hoverPosition_ = position; }
+
+    DeviceCardGeometry geometry(const QRect &row, const QModelIndex &index) const
+    {
+        return deviceCardGeometry(row, compact_, index.data(pairedRole).toBool());
+    }
+
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
-        auto size = QStyledItemDelegate::sizeHint(option, index);
-        size.setHeight(qMax(44, size.height() + 12));
-        return size;
+        return {QStyledItemDelegate::sizeHint(option, index).width(), compact_ ? 50 : 92};
     }
+
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
-        const QString name = opt.text, detail = index.data(detailRole).toString();
-        const auto badge = index.data(accessBadgeRole).toString();
-        opt.text.clear();
-        opt.rect.adjust(1, 2, -1, -2);
-        auto *style = opt.widget ? opt.widget->style() : QApplication::style();
+        const auto layout = geometry(opt.rect, index);
         const bool selected = opt.state.testFlag(QStyle::State_Selected);
-        const auto group = !opt.state.testFlag(QStyle::State_Enabled) ? QPalette::Disabled
-                         : opt.state.testFlag(QStyle::State_Active) ? QPalette::Active : QPalette::Inactive;
-        const auto textColor = opt.palette.color(group, selected ? QPalette::HighlightedText : QPalette::Text);
-        const auto detailColor = opt.palette.color(group, selected ? QPalette::HighlightedText : QPalette::PlaceholderText);
+        const bool focused = opt.state.testFlag(QStyle::State_HasFocus);
+        const bool dark = darkPalette(opt.palette);
+        const auto fill = selected ? QColor(dark ? "#2B3B54" : "#DCE7F6") : QColor(dark ? "#282D36" : "#F8F9FB");
+        const auto border = focused ? opt.palette.color(QPalette::Highlight)
+                            : selected ? QColor(dark ? "#617A9C" : "#9FB8D8")
+                                       : QColor(dark ? "#454D5C" : "#D9DFE7");
+        const int os = index.data(osRole).toInt();
+        const bool online = index.data(onlineRole).toBool();
+        const auto dot = online ? QColor(dark || !compact_ ? "#79DDA4" : "#27854E")
+                                : QColor(dark || !compact_ ? "#A5AFBE" : "#758092");
+
         QPainterPath card;
-        card.addRoundedRect(opt.rect, 8, 8);
+        card.addRoundedRect(QRectF(layout.card).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9);
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->fillPath(card, opt.palette.brush(group, QPalette::AlternateBase));
+        painter->fillPath(card, fill);
+        painter->save();
         painter->setClipPath(card, Qt::IntersectClip);
-        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
-
-        const auto rect = opt.rect.adjusted(10, 0, -10, 0);
-        const int y = rect.center().y();
-        paintSystemIcon(*painter, QPoint(rect.left(), y - 8), index.data(osRole).toInt(), textColor);
-        const auto surface = opt.palette.color(group, selected ? QPalette::Highlight : QPalette::AlternateBase);
-        const bool dark = qGray(surface.rgb()) < 128;
-        const auto dot = index.data(onlineRole).toBool() ? QColor(dark ? "#6CD497" : "#237B49")
-                                                       : QColor(dark ? "#A1AAB6" : "#7C8795");
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(dot);
-        painter->drawEllipse(QPointF(rect.left() + 23, y), 3.5, 3.5);
-
-        const auto &fm = opt.fontMetrics;
-        const int right = qMin(fm.horizontalAdvance(detail), qMax(0, rect.width() / 2));
-        const auto nameRect = rect.adjusted(34, 0, -right - 10, 0);
-        auto badgeFont = opt.font;
-        badgeFont.setWeight(QFont::DemiBold);
-        if (badgeFont.pointSizeF() > 8)
-            badgeFont.setPointSizeF(badgeFont.pointSizeF() - 1);
-        const QFontMetrics badgeMetrics(badgeFont);
-        const int badgeWidth = badgeMetrics.horizontalAdvance(badge) + 12;
-        const bool showBadge = !badge.isEmpty() && nameRect.width() >= badgeWidth + 6 + fm.horizontalAdvance(u'…');
-        const auto shownName = fm.elidedText(name, Qt::ElideRight, qMax(0, nameRect.width() - (showBadge ? badgeWidth + 6 : 0)));
-        painter->setFont(opt.font);
-        painter->setPen(textColor);
-        painter->drawText(nameRect, Qt::AlignVCenter | Qt::AlignLeft, shownName);
-        painter->setPen(detailColor);
-        painter->drawText(rect, Qt::AlignVCenter | Qt::AlignRight, fm.elidedText(detail, Qt::ElideRight, right));
-        if (showBadge) {
-            const int height = badgeMetrics.height() + 4;
-            const QRect badgeRect(nameRect.left() + fm.horizontalAdvance(shownName) + 6, y - height / 2, badgeWidth, height);
-            auto fill = textColor;
-            fill.setAlpha(30);
-            painter->setBrush(fill);
+        if (!compact_) {
+            QLinearGradient preview(layout.preview.topLeft(), layout.preview.bottomRight());
+            preview.setColorAt(0, QColor("#313845"));
+            preview.setColorAt(0.65, QColor("#232730"));
+            preview.setColorAt(1, QColor("#1D2129"));
+            painter->fillRect(layout.preview, preview);
+            const QPoint center = layout.preview.center();
+            paintSystemIcon(*painter, QRect(center - QPoint(18, 18), QSize(36, 36)), os,
+                            QColor(os == int(DesktopOS::windows) ? "#C2DAFF" : "#E5EBF4"));
             painter->setPen(Qt::NoPen);
-            painter->drawRoundedRect(badgeRect, 5, 5);
-            painter->setFont(badgeFont);
-            painter->setPen(textColor);
-            painter->drawText(badgeRect, Qt::AlignCenter, badge);
+            painter->setBrush(dot);
+            painter->drawEllipse(QPointF(layout.preview.left() + 14, layout.preview.bottom() - 13), 4.5, 4.5);
         }
+        paintIdentity(*painter, layout.identity, opt, index, os, dark, dot);
+        const auto hovered = deviceButtonAt(layout, hoverPosition_);
+        paintDeviceButton(*painter, layout.power, DeviceButton::Power, hovered == DeviceButton::Power,
+                          index.data(connectionRole).toInt() != int(DeviceConnection::Unavailable), compact_, dark);
+        paintDeviceButton(*painter, layout.gear, DeviceButton::Gear, hovered == DeviceButton::Gear, true, compact_, dark);
+        painter->restore();
+        painter->setPen(border);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(card);
         painter->restore();
     }
 
-private:
-    static void paintSystemIcon(QPainter &painter, const QPoint &origin, int os, const QColor &color)
+    bool helpEvent(QHelpEvent *event, QAbstractItemView *view, const QStyleOptionViewItem &option,
+                   const QModelIndex &index) override
     {
-        painter.save();
-        painter.translate(origin);
-        if (os == int(DesktopOS::windows)) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(color);
-            painter.drawRect(QRectF(1, 1, 6, 6));
-            painter.drawRect(QRectF(9, 1, 6, 6));
-            painter.drawRect(QRectF(1, 9, 6, 6));
-            painter.drawRect(QRectF(9, 9, 6, 6));
-        } else {
-            painter.setPen(QPen(color, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter.setBrush(Qt::NoBrush);
-            if (os == int(DesktopOS::macOS)) {
-                painter.drawRoundedRect(QRectF(1, 1, 14, 14), 3, 3);
-                QPainterPath face;
-                face.moveTo(8.5, 1.5);
-                face.lineTo(6.5, 8);
-                face.lineTo(9, 8);
-                face.lineTo(9, 14.5);
-                face.moveTo(4, 10);
-                face.quadTo(8, 13.5, 12, 10);
-                painter.drawPath(face);
-                painter.drawPoint(QPointF(4.5, 5.5));
-                painter.drawPoint(QPointF(11.5, 5.5));
-            } else {
-                painter.drawRoundedRect(QRectF(1, 1.5, 14, 10.5), 2, 2);
-                painter.drawLine(QPointF(8, 12), QPointF(8, 14.5));
-                painter.drawLine(QPointF(5.5, 14.5), QPointF(10.5, 14.5));
+        if (event && view && event->type() == QEvent::ToolTip) {
+            const auto layout = geometry(option.rect, index);
+            const auto button = deviceButtonAt(layout, event->pos());
+            const auto connection = DeviceConnection(index.data(connectionRole).toInt());
+            if (button == DeviceButton::Gear || (button == DeviceButton::Power && connection != DeviceConnection::Unavailable)) {
+                const bool gear = button == DeviceButton::Gear;
+                const auto tip = gear ? DevicesPanel::tr("设备操作")
+                                      : connection == DeviceConnection::Control ? DevicesPanel::tr("连接并控制")
+                                                                                : DevicesPanel::tr("连接并查看");
+                QToolTip::showText(event->globalPos(), tip, view->viewport(), gear ? layout.gear : layout.power);
+                return true;
             }
         }
-        painter.restore();
+        return QStyledItemDelegate::helpEvent(event, view, option, index);
     }
+
+  private:
+    void paintIdentity(QPainter &painter, const QRect &line, const QStyleOptionViewItem &opt, const QModelIndex &index,
+                       int os, bool dark, const QColor &dot) const
+    {
+        const auto text = QColor(dark ? "#EDF1F7" : "#253247");
+        const int iconSize = compact_ ? 18 : 16;
+        const int y = line.center().y();
+        paintSystemIcon(painter, QRect(line.left(), y - iconSize / 2, iconSize, iconSize), os, text);
+        if (compact_) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(dot);
+            painter.drawEllipse(QPointF(line.left() + 26, y), 3.5, 3.5);
+        }
+
+        auto nameFont = opt.font;
+        nameFont.setWeight(QFont::DemiBold);
+        if (!compact_) {
+            if (nameFont.pointSizeF() > 0)
+                nameFont.setPointSizeF(nameFont.pointSizeF() + 2);
+            else
+                nameFont.setPixelSize(nameFont.pixelSize() + 3);
+        }
+        auto badgeFont = opt.font;
+        badgeFont.setWeight(QFont::Medium);
+        if (badgeFont.pointSizeF() > 8)
+            badgeFont.setPointSizeF(badgeFont.pointSizeF() - 1);
+
+        const int left = line.left() + (compact_ ? 37 : 23);
+        const QFontMetrics nameMetrics(nameFont), badgeMetrics(badgeFont);
+        const auto state = index.data(statusRole).toString();
+        const auto access = index.data(accessBadgeRole).toString();
+        constexpr int gap = 6;
+        const int stateWidth = badgeMetrics.horizontalAdvance(state) + 14;
+        const int accessWidth = badgeMetrics.horizontalAdvance(access) + 14;
+        int nameWidth = line.right() - left + 1;
+        const int minimumName = nameMetrics.horizontalAdvance(u'…');
+        const bool showState = !state.isEmpty() && nameWidth >= minimumName + gap + stateWidth;
+        if (showState)
+            nameWidth -= gap + stateWidth;
+        const bool showAccess = !access.isEmpty() && nameWidth >= minimumName + gap + accessWidth;
+        if (showAccess)
+            nameWidth -= gap + accessWidth;
+
+        const auto shown = nameMetrics.elidedText(opt.text, Qt::ElideRight, qMax(0, nameWidth));
+        painter.setFont(nameFont);
+        painter.setPen(text);
+        painter.drawText(QRect(left, line.y(), qMax(0, nameWidth), line.height()), Qt::AlignVCenter | Qt::AlignLeft, shown);
+
+        painter.setFont(badgeFont);
+        int next = left + nameMetrics.horizontalAdvance(shown) + gap;
+        const int height = badgeMetrics.height() + 4;
+        const auto paintBadge = [&](const QString &label, int width, const QColor &fill, const QColor &color) {
+            const QRect badge(next, y - height / 2, width, height);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(badge, height / 2.0, height / 2.0);
+            painter.setPen(color);
+            painter.drawText(badge, Qt::AlignCenter, label);
+            next += width + gap;
+        };
+        if (showState)
+            paintBadge(state, stateWidth, QColor(dark ? "#3B485C" : "#E6ECF4"), text);
+        if (showAccess)
+            paintBadge(access, accessWidth, QColor(dark ? "#30463E" : "#DFEEE6"), QColor(dark ? "#B9E7D0" : "#285840"));
+    }
+
+    bool compact_ = false;
+    QPoint hoverPosition_{-1, -1};
 };
 
 void showDiagnostics(LanProbe &probe, QWidget *owner)
@@ -398,13 +664,130 @@ void showPermissions(QWidget *owner)
     dialog->activateWindow();
 }
 
-QPushButton *menuButton(const QString &title, QWidget *parent)
-{
-    auto *button = new QPushButton(title, parent);
-    button->setMenu(new QMenu(button));
-    return button;
-}
-} // namespace
+} // 匿名命名空间
+
+class DeviceList final : public QListWidget {
+  public:
+    DeviceList(QWidget *parent, QMenu *menu, std::function<void()> requestConnection)
+        : QListWidget(parent), delegate_(new DeviceDelegate(this)), menu_(menu),
+          requestConnection_(std::move(requestConnection))
+    {
+        setItemDelegate(delegate_);
+        setUniformItemSizes(true);
+        setResizeMode(QListView::Adjust);
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        setMouseTracking(true);
+        viewport()->setBackgroundRole(QPalette::Window);
+        connect(verticalScrollBar(), &QScrollBar::valueChanged, viewport(), qOverload<>(&QWidget::update));
+    }
+
+    void setCompact(bool compact)
+    {
+        delegate_->setCompact(compact);
+        doItemsLayout();
+        if (currentIndex().isValid())
+            scrollTo(currentIndex());
+        viewport()->update();
+    }
+
+  protected:
+    bool viewportEvent(QEvent *event) override
+    {
+        if (event->type() == QEvent::Leave)
+            updateHover(QPoint(-1, -1));
+        return QListWidget::viewportEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        updateHover(event->position().toPoint());
+        QListWidget::mouseMoveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            const auto pos = event->position().toPoint();
+            const auto index = indexAt(pos);
+            pressedButton_ = buttonAt(index, pos);
+            if (pressedButton_ != DeviceButton::NoButton) {
+                pressedIndex_ = index;
+                setCurrentIndex(index);
+                setFocus(Qt::MouseFocusReason);
+                event->accept();
+                return;
+            }
+        }
+        QListWidget::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && pressedButton_ != DeviceButton::NoButton) {
+            const auto pressed = std::exchange(pressedButton_, DeviceButton::NoButton);
+            const auto index = std::exchange(pressedIndex_, QPersistentModelIndex{});
+            const auto pos = event->position().toPoint();
+            if (index.isValid() && index == currentIndex() && index == indexAt(pos) &&
+                pressed == buttonAt(index, pos)) {
+                if (pressed == DeviceButton::Power) {
+                    requestConnection_();
+                } else {
+                    const auto gear = delegate_->geometry(visualRect(index), index).gear;
+                    const QPoint anchor(gear.right() + 1 - menu_->sizeHint().width(), gear.bottom() + 2);
+                    menu_->popup(viewport()->mapToGlobal(anchor));
+                }
+            }
+            event->accept();
+            return;
+        }
+        QListWidget::mouseReleaseEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        const auto pos = event->position().toPoint();
+        if (event->button() == Qt::LeftButton && buttonAt(indexAt(pos), pos) != DeviceButton::NoButton) {
+            event->accept();
+            return;
+        }
+        QListWidget::mouseDoubleClickEvent(event);
+    }
+
+    void contextMenuEvent(QContextMenuEvent *event) override
+    {
+        const bool keyboard = event->reason() == QContextMenuEvent::Keyboard;
+        const auto index = keyboard ? currentIndex() : indexAt(event->pos());
+        if (index.data(pairedRole).toBool()) {
+            setCurrentIndex(index);
+            const auto position = keyboard ? viewport()->mapToGlobal(visualRect(index).center()) : event->globalPos();
+            menu_->popup(position);
+            event->accept();
+            return;
+        }
+        QListWidget::contextMenuEvent(event);
+    }
+
+  private:
+    DeviceButton buttonAt(const QModelIndex &index, const QPoint &pos) const
+    {
+        return index.isValid() ? deviceButtonAt(delegate_->geometry(visualRect(index), index), pos)
+                               : DeviceButton::NoButton;
+    }
+
+    void updateHover(const QPoint &pos)
+    {
+        delegate_->setHoverPosition(pos);
+        viewport()->update();
+    }
+
+    DeviceDelegate *delegate_;
+    QMenu *menu_;
+    std::function<void()> requestConnection_;
+    QPersistentModelIndex pressedIndex_;
+    DeviceButton pressedButton_ = DeviceButton::NoButton;
+};
 
 void showAboutDialog(QWidget *parent)
 {
@@ -483,7 +866,7 @@ void showAboutDialog(QWidget *parent)
     about->activateWindow();
 }
 
-QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store)
+QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMenuBar)
 {
     auto *page = new QWidget;
     auto *tray = new DesktopTray(*page);
@@ -514,12 +897,14 @@ QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store)
         store.openAsync();
     };
     QObject::connect(retry, &QPushButton::clicked, loading, readIdentity);
+    const QPointer<QMenuBar> menuBar(appMenuBar);
     QObject::connect(&store, &DeviceStore::openFinished, loading, [=, &probe, &store](const QString &error) {
         if (!error.isEmpty()) {
             status->setText(error);
             retry->show();
             return;
         }
+        QObject::disconnect(&store, &DeviceStore::openFinished, loading, nullptr);
         const auto name = localDeviceName();
         auto *discovery = new Discovery(probe, store.publicKey(), name);
         auto *pairing = new Pairing(probe, store, name);
@@ -528,6 +913,15 @@ QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store)
         discovery->setParent(panel);
         pairing->setParent(panel);
         layout->addWidget(panel);
+        if (menuBar) {
+            for (auto *menu : {panel->settingsMenu(), panel->aboutMenu()}) {
+                const QPointer<QAction> action(menuBar->addMenu(menu));
+                QObject::connect(panel, &QObject::destroyed, menuBar, [menuBar, action] {
+                    if (menuBar && action)
+                        menuBar->removeAction(action);
+                });
+            }
+        }
         loading->hide();
         loading->deleteLater();
         QTimer::singleShot(0, panel, &DevicesPanel::openLastDevice);
@@ -545,58 +939,81 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
                            QWidget *parent)
     : QWidget(parent), recentSetting_(QStringLiteral("desktop/recent/") + store.publicKey().toHex()),
       probe_(probe), discovery_(discovery), pairing_(pairing), store_(store),
-      desktop_(new DesktopSession(probe, store, allowRemoteInput, this))
+      desktop_(new DesktopSession(probe, store, allowRemoteInput, this)),
+      settingsMenu_(new QMenu(tr("设置"), this)), aboutMenu_(new QMenu(tr("关于"), this))
 {
-    recent_ = QSettings().value(recentSetting_).toStringList().mid(0, 5);
+    const QSettings preferences;
+    recent_ = preferences.value(recentSetting_).toStringList().mid(0, 5);
+    const bool compact = preferences.value(viewModeSetting).toString() == QStringLiteral("list");
     auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(18, 16, 18, 14);
-    layout->setSpacing(8);
-    auto *header = new QHBoxLayout;
-    auto *title = new QLabel(tr("设备"), this);
-    auto font = title->font();
-    font.setPointSizeF(font.pointSizeF() + 4);
-    font.setWeight(QFont::DemiBold);
-    title->setFont(font);
-    header->addWidget(title);
-    const auto version = QStringLiteral(WWMM_VERSION_STRING);
-    const auto architecture = QSysInfo::buildCpuArchitecture();
-    const auto versionInfo = tr("当前版本：v%1 (%2)").arg(version, architecture);
-    auto *versionBadge = new QLabel(QStringLiteral("v%1").arg(version), this);
-    versionBadge->setObjectName("appVersionBadge");
-    versionBadge->setToolTip(tr("WWMM Remote v%1 (%2)").arg(version, architecture));
-    versionBadge->setAccessibleName(versionInfo);
-    auto badgeFont = versionBadge->font();
-    if (badgeFont.pointSizeF() > 8)
-        badgeFont.setPointSizeF(badgeFont.pointSizeF() - 1);
-    versionBadge->setFont(badgeFont);
-    versionBadge->setStyleSheet(QStringLiteral(R"(
-        QLabel#appVersionBadge {
-            color: palette(placeholder-text); background-color: palette(alternate-base);
-            border-radius: 5px; padding: 2px 6px;
-        }
-    )"));
-    header->addWidget(versionBadge, 0, Qt::AlignVCenter);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    auto *toolbar = new QWidget(this);
+    auto *header = new QHBoxLayout(toolbar);
+    header->setContentsMargins(12, 6, 12, 6);
+    header->setSpacing(8);
     header->addStretch();
-    offer_ = new QPushButton(this);
+    layout->addWidget(toolbar);
+    auto *divider = new QFrame(this);
+    divider->setFixedHeight(1);
+    divider->setStyleSheet(QStringLiteral("background-color: palette(midlight); border: none;"));
+    layout->addWidget(divider);
+
+    auto *viewButtons = new QHBoxLayout;
+    viewButtons->setSpacing(2);
+    auto *viewModes = new QButtonGroup(toolbar);
+    const auto addViewButton = [&](ToolbarButton::Icon icon, const char *name, const QString &description, bool listMode) {
+        auto *button = new ToolbarButton(icon, toolbar);
+        button->setObjectName(QLatin1StringView(name));
+        button->setAccessibleName(description);
+        button->setToolTip(description);
+        button->setCheckable(true);
+        viewModes->addButton(button);
+        button->setChecked(compact == listMode);
+        viewButtons->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, listMode] {
+            list_->setCompact(listMode);
+            QSettings().setValue(viewModeSetting, listMode ? QStringLiteral("list") : QStringLiteral("card"));
+        });
+    };
+    addViewButton(ToolbarButton::Icon::Cards, "cardViewButton", tr("卡片视图"), false);
+    addViewButton(ToolbarButton::Icon::List, "listViewButton", tr("紧凑列表视图"), true);
+    header->addLayout(viewButtons);
+    offer_ = new ToolbarButton(ToolbarButton::Icon::Add, toolbar);
     offer_->setObjectName("offerCode");
+    offer_->setCheckable(true);
     header->addWidget(offer_);
-    auto *local = menuButton(tr("本机"), this);
-    header->addWidget(local);
-    layout->addLayout(header);
-    local->menu()->addAction(localDeviceName())->setEnabled(false);
-    auto *receive = local->menu()->addAction(tr("允许局域网发现本机"));
+
+    settingsMenu_->setObjectName("settingsMenu");
+    settingsMenu_->menuAction()->setMenuRole(QAction::NoRole);
+    settingsMenu_->setToolTipsVisible(true);
+    aboutMenu_->setObjectName("aboutMenu");
+    aboutMenu_->menuAction()->setMenuRole(QAction::NoRole);
+#ifndef Q_OS_MACOS
+    const auto addMenuButton = [&](QMenu *menu, const char *name) {
+        auto *button = new ToolbarButton(ToolbarButton::Icon::Text, toolbar);
+        button->setObjectName(QLatin1StringView(name));
+        button->setText(menu->title());
+        button->setMenu(menu);
+        header->addWidget(button);
+    };
+    addMenuButton(settingsMenu_, "settingsMenuButton");
+    addMenuButton(aboutMenu_, "aboutMenuButton");
+#endif
+
+    addMenuAction(settingsMenu_, localDeviceName())->setEnabled(false);
+    auto *receive = addMenuAction(settingsMenu_, tr("允许局域网发现本机"));
     receive->setCheckable(true);
     receive->setChecked(probe.receiving());
     connect(receive, &QAction::toggled, &probe, &LanProbe::setReceiving);
     connect(&probe, &LanProbe::receivingChanged, receive, &QAction::setChecked);
-    auto *settings = local->menu()->addMenu(tr("设置"));
-    settings->setToolTipsVisible(true);
-    auto *autoStart = settings->addAction(tr("开机自动启动"));
+    settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
+    auto *autoStart = addMenuAction(settingsMenu_, tr("开机自动启动"));
     autoStart->setObjectName("autoStartSetting");
     autoStart->setToolTip(tr("登录系统后自动在后台启动 WWMM Remote"));
     autoStart->setCheckable(true);
     autoStart->setChecked(isAutoStartEnabled());
-    connect(settings, &QMenu::aboutToShow, autoStart, [autoStart] {
+    connect(settingsMenu_, &QMenu::aboutToShow, autoStart, [autoStart] {
         const QSignalBlocker block(autoStart);
         autoStart->setChecked(isAutoStartEnabled());
     });
@@ -610,51 +1027,58 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         }
         QMessageBox::warning(this, autoStart->text(), error);
     });
-    autoConnect_ = settings->addAction(tr("自动连接上次的设备"));
+    autoConnect_ = addMenuAction(settingsMenu_, tr("自动连接上次的设备"));
     autoConnect_->setObjectName("autoConnectSetting");
     autoConnect_->setCheckable(true);
     // 首次安装默认关闭，避免打开应用后在未操作时主动发起远程连接。
-    autoConnect_->setChecked(QSettings().value("desktop/autoConnect", false).toBool());
+    autoConnect_->setChecked(preferences.value("desktop/autoConnect", false).toBool());
     autoConnect_->setToolTip(tr("打开应用时连接上次的设备，意外断线后自动重连"));
-    auto *autoClipboard = settings->addAction(tr("连接时自动开启剪贴板同步"));
+    auto *autoClipboard = addMenuAction(settingsMenu_, tr("连接时自动开启剪贴板同步"));
     autoClipboard->setObjectName("autoClipboardSetting");
     autoClipboard->setCheckable(true);
     autoClipboard->setChecked(TransferBar::autoClipboardSync());
-    connect(settings, &QMenu::aboutToShow, autoClipboard, [autoClipboard] {
+    connect(settingsMenu_, &QMenu::aboutToShow, autoClipboard, [autoClipboard] {
         const QSignalBlocker block(autoClipboard);
         autoClipboard->setChecked(TransferBar::autoClipboardSync());
     });
     connect(autoClipboard, &QAction::toggled, this, &TransferBar::setAutoClipboardSync);
-    addVirtualDisplayMenu(settings, this);
+    addVirtualDisplayMenu(settingsMenu_, this);
 #ifdef Q_OS_WIN
-    auto *macKeys = settings->addAction(tr("自动映射 Mac 按键关系"));
+    auto *macKeys = addMenuAction(settingsMenu_, tr("自动映射 Mac 按键关系"));
     macKeys->setObjectName("autoMapMacKeys");
     macKeys->setCheckable(true);
     macKeys->setToolTip(tr("Windows 控制 Mac 时，Alt 对应 ⌘，Win 对应 ⌥。Ctrl+Alt+Shift+F12 释放键盘。"));
-    constexpr auto preference = "keyboard/autoMapMacKeys";
-    macKeys->setChecked(QSettings().value(preference, true).toBool());
+    static constexpr auto preference = "keyboard/autoMapMacKeys";
+    macKeys->setChecked(preferences.value(preference, true).toBool());
     desktop_->setAutoMacKeys(macKeys->isChecked());
-    connect(macKeys, &QAction::toggled, this, [this, preference](bool enabled) {
+    connect(macKeys, &QAction::toggled, this, [this](bool enabled) {
         QSettings().setValue(preference, enabled);
         desktop_->setAutoMacKeys(enabled);
     });
+#else
+    QAction *macKeys = nullptr;
 #endif
-    auto *permissions = local->menu()->addAction(tr("权限检查…"));
+    auto *content = new QVBoxLayout;
+    content->setContentsMargins(12, 10, 12, 12);
+    content->setSpacing(8);
+    layout->addLayout(content, 1);
+    content->addWidget(new DesktopControls(*desktop_, discovery, settingsMenu_, this, macKeys));
+    settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
+    auto *permissions = addMenuAction(settingsMenu_, tr("权限检查…"));
     permissions->setObjectName("openPermissions");
     connect(permissions, &QAction::triggered, this, [this] { showPermissions(this); });
-    auto *diagnostics = local->menu()->addAction(tr("连接检测…"));
+    auto *diagnostics = addMenuAction(settingsMenu_, tr("连接检测…"));
+    diagnostics->setObjectName("openDiagnosticsAction");
     connect(diagnostics, &QAction::triggered, this, [this] { showDiagnostics(probe_, this); });
-    local->menu()->addSeparator();
-    auto *localVersion = local->menu()->addAction(versionInfo);
+    auto *localVersion = addMenuAction(aboutMenu_, tr("当前版本：v%1 (%2)")
+                                           .arg(QStringLiteral(WWMM_VERSION_STRING), QSysInfo::buildCpuArchitecture()));
     localVersion->setObjectName("localMenuVersion");
     localVersion->setEnabled(false);
-    auto *check = local->menu()->addAction(tr("检查更新…"));
+    auto *check = addMenuAction(aboutMenu_, tr("检查更新…"));
     check->setObjectName("localMenuCheckUpdate");
-    check->setMenuRole(QAction::NoRole);
     connect(check, &QAction::triggered, this, [this] { triggerCheckForUpdates(this); });
-    auto *about = local->menu()->addAction(tr("关于 WWMM Remote…"));
+    auto *about = addMenuAction(aboutMenu_, tr("关于 WWMM Remote…"));
     about->setObjectName("openAboutDialog");
-    about->setMenuRole(QAction::NoRole);
     connect(about, &QAction::triggered, this, [this] { showAboutDialog(this); });
 
     pairCodeCard_ = new QFrame(this);
@@ -701,7 +1125,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     card->addWidget(pairCountdownBar_);
     pairAccess_ = new QCheckBox(tr("允许持此配对码的设备以后直接查看和控制本机"), pairCodeCard_);
     card->addWidget(pairAccess_);
-    layout->addWidget(pairCodeCard_);
+    content->addWidget(pairCodeCard_);
     copyFeedback_.setSingleShot(true);
     copyFeedback_.setInterval(1500);
     connect(&copyFeedback_, &QTimer::timeout, this, [this] { copyCode_->setText(tr("复制配对码")); });
@@ -718,19 +1142,26 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         pairing_.setOfferDirectAccess(allow);
     });
 
-#ifdef Q_OS_WIN
-    layout->addWidget(new DesktopControls(*desktop_, discovery, settings, this, macKeys));
-#else
-    layout->addWidget(new DesktopControls(*desktop_, discovery, settings, this));
-#endif
-    list_ = new QListWidget(this);
+    auto *deviceMenu = new QMenu(this);
+    deviceMenu->setObjectName("deviceActionsMenu");
+    view_ = addMenuAction(deviceMenu, tr("查看桌面"));
+    view_->setObjectName("viewDesktop");
+    control_ = addMenuAction(deviceMenu, tr("控制桌面"));
+    control_->setObjectName("controlDesktop");
+    deviceMenu->addSeparator();
+    directAccess_ = addMenuAction(deviceMenu, tr("允许此设备免确认查看和控制本机"));
+    directAccess_->setObjectName("directAccess");
+    directAccess_->setCheckable(true);
+    repair_ = addMenuAction(deviceMenu, tr("重新配对…"));
+    repair_->setObjectName("repairDevice");
+    forget_ = addMenuAction(deviceMenu, tr("撤销本机信任"));
+    forget_->setObjectName("forgetDevice");
+
+    list_ = new DeviceList(this, deviceMenu, [this] { connectSelectedDevice(true); });
     list_->setObjectName("deviceList");
     list_->setAccessibleName(tr("局域网设备"));
-    list_->setFrameShape(QFrame::NoFrame);
-    list_->setItemDelegate(new DeviceDelegate(list_));
-    list_->setUniformItemSizes(true);
-    list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    layout->addWidget(list_, 1);
+    list_->setCompact(compact);
+    content->addWidget(list_, 1);
     empty_ = label(this);
     empty_->setAlignment(Qt::AlignCenter);
 #ifdef Q_OS_MACOS
@@ -738,10 +1169,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 #else
     empty_->setText(tr("等待局域网设备…\n请在同一网络的另一台电脑打开 WWMM Remote。"));
 #endif
-    layout->addWidget(empty_, 1);
+    content->addWidget(empty_, 1);
     issue_ = label(this);
     issue_->setObjectName("connectionHint");
-    layout->addWidget(issue_);
+    content->addWidget(issue_);
 
     auto *actions = new QHBoxLayout;
     code_ = new QLineEdit(this);
@@ -749,32 +1180,14 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     code_->setAccessibleName(tr("对方的配对码"));
     code_->setPlaceholderText(tr("对方的 8 位配对码"));
     actions->addWidget(code_, 1);
-    actions->addStretch();
-    more_ = menuButton(tr("更多"), this);
-    more_->setAccessibleName(tr("设备操作"));
-    actions->addWidget(more_);
-    view_ = more_->menu()->addAction(tr("查看桌面"));
-    view_->setObjectName("viewDesktop");
-    control_ = more_->menu()->addAction(tr("控制桌面"));
-    control_->setObjectName("controlDesktop");
-    more_->menu()->addSeparator();
-    directAccess_ = more_->menu()->addAction(tr("允许此设备免确认查看和控制本机"));
-    directAccess_->setObjectName("directAccess");
-    directAccess_->setCheckable(true);
-    repair_ = more_->menu()->addAction(tr("重新配对…"));
-    forget_ = more_->menu()->addAction(tr("撤销本机信任"));
-    forget_->setObjectName("forgetDevice");
-    primary_ = new QPushButton(this);
-    primary_->setObjectName("connectDesktop");
-    actions->addWidget(primary_);
     pair_ = new QPushButton(this);
     pair_->setObjectName("pairButton");
     actions->addWidget(pair_);
-    layout->addLayout(actions);
+    content->addLayout(actions);
     status_ = label(this);
     status_->setObjectName("pairStatus");
     status_->hide();
-    layout->addWidget(status_);
+    content->addWidget(status_);
 
     refresh_.setSingleShot(true);
     auto schedule = [this] {
@@ -801,7 +1214,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connectShortcut->setKeys({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
     connectShortcut->setContext(Qt::WidgetShortcut);
     connectShortcut->setAutoRepeat(false);
-    connect(connectShortcut, &QShortcut::activated, this, &DevicesPanel::connectSelectedDevice);
+    connect(connectShortcut, &QShortcut::activated, this, [this] { connectSelectedDevice(); });
     connect(code_, &QLineEdit::textChanged, this, [this](const QString &text) {
         QString clean;
         clean.reserve(pairCodeLength);
@@ -823,7 +1236,6 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         updateActions();
     });
     connect(code_, &QLineEdit::returnPressed, pair_, &QPushButton::click);
-    connect(primary_, &QPushButton::clicked, this, [this] { requestDesktop(primaryControl_); });
     connect(view_, &QAction::triggered, this, [this] { requestDesktop(false); });
     connect(control_, &QAction::triggered, this, [this] { requestDesktop(true); });
     connect(directAccess_, &QAction::triggered, this, [this](bool allow) {
@@ -870,6 +1282,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             pairing_.offer(allow);
         } else
             pairing_.cancelOffer();
+        updateOffer();
     });
     countdown_.setInterval(1000);
     countdown_.setTimerType(Qt::PreciseTimer);
@@ -972,21 +1385,20 @@ void DevicesPanel::refreshList()
         }))
         QSettings().setValue(recentSetting_, recent_);
 
-    struct Row { QByteArray key; QString name, detail; int group; qsizetype recency; };
+    struct Row { QByteArray key; QString name, status; int group; qsizetype recency; };
     QList<Row> rows;
     QHash<QString, int> names;
-    auto append = [&](const QByteArray &key, const QString &name, const QString &detail, int group) {
+    auto append = [&](const QByteArray &key, const QString &name, const QString &status, int group) {
         const auto hex = key.toHex();
         const auto rank = recent_.indexOf(QStringLiteral("c") + hex);
         const auto recent = rank < 0 ? recent_.indexOf(QStringLiteral("v") + hex) : rank;
-        rows.append({key, name, detail, group, recent < 0 ? 5 : recent});
+        rows.append({key, name, status, group, recent < 0 ? 5 : recent});
         ++names[name];
     };
     for (const auto &peer : online) {
         const auto saved = trusted.constFind(peer.key);
         const bool paired = saved != trusted.cend();
-        append(peer.key, paired ? *saved : peer.name,
-               tr("%1 · %2").arg(osName(peer.os), paired ? tr("已配对") : tr("待配对")), paired ? 0 : 1);
+        append(peer.key, paired ? *saved : peer.name, paired ? tr("已配对") : tr("待配对"), paired ? 0 : 1);
     }
     for (auto it = trusted.cbegin(); it != trusted.cend(); ++it)
         if (!online.contains(it.key()))
@@ -1031,10 +1443,14 @@ void DevicesPanel::refreshList()
             item->setData(osRole, static_cast<int>(peer->os));
         const auto badge = store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
         item->setText(name);
-        item->setData(detailRole, row.detail);
+        item->setData(statusRole, row.status);
         item->setData(onlineRole, present);
         item->setData(accessBadgeRole, badge);
-        auto accessible = name + QStringLiteral(" · ") + row.detail;
+        item->setData(pairedRole, trusted.contains(row.key));
+        auto accessible = name;
+        if (present)
+            accessible += QStringLiteral(" · ") + osName(peer->os);
+        accessible += QStringLiteral(" · ") + row.status;
         if (!badge.isEmpty())
             accessible += QStringLiteral(" · ") + badge;
         item->setData(Qt::AccessibleTextRole, accessible);
@@ -1069,21 +1485,29 @@ void DevicesPanel::updateActions()
     const bool canView = trusted && present && peer->canRequestDesktop(false);
     const bool canControl = canView && peer->canRequestDesktop(true);
     const bool idle = desktop_->state() == DesktopSession::Idle;
-    primaryControl_ = canControl && !recent_.contains(QStringLiteral("v") + key.toHex());
-    primary_->setText(!canView ? tr("连接") : primaryControl_ ? tr("连接并控制") : tr("连接并查看"));
-    primary_->setVisible(trusted && !busy && !repairing);
-    primary_->setEnabled(idle && canView);
-    more_->setVisible(trusted && !busy);
-    view_->setVisible(primaryControl_);
-    view_->setEnabled(canView && idle);
-    control_->setVisible(canControl && !primaryControl_);
-    control_->setEnabled(canControl && idle);
+    const bool ready = canStartConnection();
+    for (int row = 0; row < list_->count(); ++row) {
+        auto *item = list_->item(row);
+        const auto target = item->data(Qt::UserRole).toByteArray();
+        const auto device = online.constFind(target);
+        auto connection = DeviceConnection::Unavailable;
+        if (ready && target != repairKey_ && item->data(pairedRole).toBool() &&
+            device != online.cend() && device->canRequestDesktop(false)) {
+            const bool preferControl = device->canRequestDesktop(true) &&
+                                       !recent_.contains(QStringLiteral("v") + target.toHex());
+            connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
+        }
+        item->setData(connectionRole, int(connection));
+    }
+    view_->setEnabled(ready && canView && !repairing);
+    control_->setEnabled(ready && canControl && !repairing);
     repair_->setVisible(trusted && present);
+    repair_->setEnabled(trusted && !busy);
     repair_->setText(repairing ? tr("取消重新配对") : tr("重新配对…"));
-    forget_->setEnabled(trusted);
+    forget_->setEnabled(trusted && !busy);
     directAccess_->setChecked(store_.allowsDirectAccess(key));
     const bool beingControlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
-    directAccess_->setEnabled(trusted && (!beingControlled || directAccess_->isChecked()));
+    directAccess_->setEnabled(trusted && !busy && (!beingControlled || directAccess_->isChecked()));
     code_->setVisible(pairable && !busy);
     pair_->setVisible(pairable || busy);
     pair_->setText(busy ? tr("取消配对") : autoConnect_->isChecked() ? tr("配对并连接") : tr("配对"));
@@ -1107,11 +1531,13 @@ void DevicesPanel::updateOffer()
     const auto code = pairing_.code();
     const int seconds = pairing_.secondsLeft();
     const bool active = !code.isEmpty() && seconds > 0;
-    offer_->setText(pairing_.preparing() ? tr("正在生成…") : code.isEmpty() ? tr("本机配对码") : tr("取消配对码"));
+    const auto label = active ? tr("取消配对码") : pairing_.preparing() ? tr("正在生成配对码…") : tr("生成本机配对码");
+    offer_->setChecked(active);
+    offer_->setAccessibleName(label);
     const bool controlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
-    offer_->setEnabled(!store_.publicKey().isEmpty() && !pairing_.preparing() && probe_.receiving() &&
-                       !probe_.endpoints().isEmpty());
-    offer_->setToolTip(!probe_.receiving() ? tr("在「本机」菜单中开启局域网发现") : QString{});
+    offer_->setEnabled(active || (!store_.publicKey().isEmpty() && !pairing_.preparing() && probe_.receiving() &&
+                                  !probe_.endpoints().isEmpty()));
+    offer_->setToolTip(!active && !probe_.receiving() ? tr("在「设置」菜单中开启局域网发现") : label);
     pairCodeCard_->setVisible(active);
     pairAccess_->setEnabled(!controlled);
     if (!active) {
@@ -1130,24 +1556,28 @@ void DevicesPanel::updateOffer()
         countdown_.start();
 }
 
-void DevicesPanel::connectSelectedDevice()
+bool DevicesPanel::canStartConnection() const
 {
-    if (desktop_->state() != DesktopSession::Idle || pairing_.busy() || pairing_.preparing() || !pairing_.code().isEmpty())
+    return desktop_->state() == DesktopSession::Idle && !pairing_.busy();
+}
+
+void DevicesPanel::connectSelectedDevice(bool explicitRequest)
+{
+    // 展示本机配对码期间，忽略卡片双击和回车，仍允许通过电源按钮主动连接。
+    if (!explicitRequest && (pairing_.preparing() || !pairing_.code().isEmpty()))
         return;
-    const auto key = selectedKey();
-    const auto &online = discovery_.devicesByKey();
-    const auto peer = online.constFind(key);
-    if (key != repairKey_ && store_.peers().contains(key) && peer != online.cend() && peer->canRequestDesktop(primaryControl_))
-        requestDesktop(primaryControl_);
+    const auto connection = DeviceConnection(list_->currentIndex().data(connectionRole).toInt());
+    if (connection != DeviceConnection::Unavailable)
+        requestDesktop(connection == DeviceConnection::Control);
 }
 
 void DevicesPanel::requestDesktop(bool control)
 {
-    if (desktop_->state() != DesktopSession::Idle)
+    const auto key = selectedKey();
+    if (!canStartConnection() || key == repairKey_ || !store_.peers().contains(key))
         return;
     pendingPeer_.clear();
     autoDial_.stop();
-    const auto key = selectedKey();
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
     if (peer == online.cend()) {
@@ -1212,13 +1642,13 @@ void DevicesPanel::tryAutoConnect(bool timerDue)
     }
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
-    // An interrupted viewer keeps its original input mode.
+    // 会话中断后重连时保留原有控制模式。
     if (peer == online.cend() || !peer->canRequestDesktop(resuming && desktop_->interactive())) {
         autoDial_.stop();
         return;
     }
     if (!timerDue) {
-        // Stagger simultaneous opens of a pair that has connected in both directions.
+        // 错开两台已配对设备同时发起自动连接的时间。
         const int stagger = store_.publicKey() < key ? 0 : 350;
         if (!autoDial_.isActive())
             autoDial_.start((resuming ? qMax(900, retryDelayMs_) : retryDelayMs_) + stagger);

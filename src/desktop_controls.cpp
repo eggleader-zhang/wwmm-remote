@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+
 #include "desktop_controls.h"
 #include "desktop_viewer.h"
 #include "desktop_tray.h"
@@ -15,6 +24,7 @@
 #include <QMouseEvent>
 #include <QMutex>
 #include <QPainter>
+#include <QPlatformSurfaceEvent>
 #include <QPointer>
 #include <QPushButton>
 #include <QScreen>
@@ -32,6 +42,7 @@
 #include <CoreGraphics/CGDirectDisplay.h>
 #include <CoreGraphics/CGDisplayConfiguration.h>
 #elif defined(Q_OS_WIN)
+#include <windows.h>
 #include <QtGui/qscreen_platform.h>
 #endif
 
@@ -140,6 +151,8 @@ class HostPrivacyBar final : public QWidget {
             button->setAutoDefault(false);
             button->setCursor(Qt::PointingHandCursor);
             row->addWidget(button);
+            connect(button, &QPushButton::pressed, this, &HostPrivacyBar::updateInteraction);
+            connect(button, &QPushButton::released, this, &HostPrivacyBar::updateInteraction);
         }
         connect(sound_, &QPushButton::clicked, &session, &DesktopSession::enableSound);
         connect(stop_, &QPushButton::clicked, &session, [&session] { session.stop(); });
@@ -166,8 +179,11 @@ class HostPrivacyBar final : public QWidget {
         if (screen_ != screen) {
             screen_ = screen;
             offset_ = 0;
-            if (screen)
+            if (screen) {
                 setScreen(screen);
+                if (isVisible())
+                    ensureNonActivating();
+            }
         }
         layout()->activate();
         if (screen_) {
@@ -177,6 +193,46 @@ class HostPrivacyBar final : public QWidget {
     }
 
   protected:
+    bool event(QEvent *event) override
+    {
+        const bool handled = QWidget::event(event);
+        if (event->type() == QEvent::WinIdChange ||
+            (event->type() == QEvent::PlatformSurface &&
+             static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() !=
+                 QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed))
+            ensureNonActivating();
+        return handled;
+    }
+
+    void showEvent(QShowEvent *event) override
+    {
+        QWidget::showEvent(event);
+        ensureNonActivating();
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        dragOrigin_.reset();
+        for (auto *button : {sound_, stop_, collapse_})
+            button->setDown(false);
+        updateInteraction();
+        QWidget::hideEvent(event);
+    }
+
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override
+    {
+        if (message && result && (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG")) {
+            if (static_cast<const MSG *>(message)->message == WM_MOUSEACTIVATE) {
+                // 保留鼠标事件，防止点击或拖动被控栏时激活窗口或抢占焦点。
+                *result = MA_NOACTIVATE;
+                return true;
+            }
+        }
+        return QWidget::nativeEvent(eventType, message, result);
+    }
+#endif
+
     void paintEvent(QPaintEvent *) override
     {
         QPainter painter(this);
@@ -196,6 +252,7 @@ class HostPrivacyBar final : public QWidget {
     {
         if (event->button() == Qt::LeftButton) {
             dragOrigin_ = event->globalPosition().toPoint().x() - x();
+            updateInteraction();
             event->accept();
         } else
             QWidget::mousePressEvent(event);
@@ -212,14 +269,49 @@ class HostPrivacyBar final : public QWidget {
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton && dragOrigin_) {
+        if (event->button() == Qt::LeftButton) {
+            const bool dragging = dragOrigin_.has_value();
             dragOrigin_.reset();
-            event->accept();
-        } else
-            QWidget::mouseReleaseEvent(event);
+            // 按钮在区域外松开时可能不会发出 released 信号。
+            updateInteraction();
+            if (dragging) {
+                event->accept();
+                return;
+            }
+        }
+        QWidget::mouseReleaseEvent(event);
     }
 
   private:
+    void ensureNonActivating()
+    {
+#ifdef Q_OS_MACOS
+        if (testAttribute(Qt::WA_WState_Created) && windowHandle())
+            setMacNonActivatingPanel(windowHandle());
+#elif defined(Q_OS_WIN)
+        if (!testAttribute(Qt::WA_WState_Created) || QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            return;
+        const auto hwnd = reinterpret_cast<HWND>(internalWinId());
+        if (!hwnd)
+            return;
+        const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // 补齐原生窗口的非激活样式，防止操作被控栏时激活应用。
+        if (!(style & WS_EX_NOACTIVATE))
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE);
+#endif
+    }
+
+    void updateInteraction()
+    {
+        bool interacting = dragOrigin_.has_value();
+        for (auto *button : {sound_, stop_, collapse_}) {
+            if (button->isHidden())
+                button->setDown(false);
+            interacting |= button->isDown();
+        }
+        setProperty("wwmmToolInteracting", interacting);
+    }
+
     void placeHorizontally(int requested)
     {
         if (!screen_)
@@ -240,6 +332,7 @@ class HostPrivacyBar final : public QWidget {
         collapse_->setText(collapsed ? QStringLiteral("▾") : QStringLiteral("▴"));
         collapse_->setToolTip(collapsed ? tr("展开共享状态") : tr("折叠共享状态"));
         collapse_->setAccessibleName(collapse_->toolTip());
+        updateInteraction();
         placeOnScreen(screen_);
     }
 
@@ -366,8 +459,10 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             session_.chooseVideoFormat(format.codec, format.chroma);
             break;
         }
+    settings->addSeparator()->setMenuRole(QAction::NoRole);
     auto cursorAction = [this, settings](const QString &label, const QString &key) {
         auto *action = new QAction(label, this);
+        action->setMenuRole(QAction::NoRole);
         action->setCheckable(true);
         action->setChecked(QSettings().value(key, true).toBool());
         settings->addAction(action);
@@ -412,8 +507,16 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     cursorTimer_.setInterval(25);
     cursorTimer_.setTimerType(Qt::PreciseTimer);
     connect(&cursorTimer_, &QTimer::timeout, this, &DesktopControls::refreshCursorShape);
+    setObjectName("desktopSessionStatus");
+    setAttribute(Qt::WA_StyledBackground);
+    setStyleSheet(QStringLiteral(R"(
+        QWidget#desktopSessionStatus {
+            background-color: palette(base); border: 1px solid palette(midlight); border-radius: 8px;
+        }
+    )"));
     column_ = new QVBoxLayout(this);
-    column_->setContentsMargins(0, 0, 0, 0);
+    column_->setContentsMargins(9, 6, 9, 6);
+    column_->setSpacing(6);
     auto *row = new QHBoxLayout;
     column_->addLayout(row);
     label_ = new QLabel(this);
@@ -558,7 +661,7 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
             frameTimer_.stop();
     });
     connect(&session, &DesktopSession::frame, this, [this](const QByteArray &frame, quint32 time) {
-        if (player_) {
+        if (player_ && viewer_) {
             if (!callbacks_->receivedStamp)
                 callbacks_->presentationStall.start();
             if (!callbacks_->receivedStamp || !viewer_->inputSurface()->hasPictureSize())
@@ -616,6 +719,11 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
 DesktopControls::~DesktopControls()
 {
     endMedia();
+}
+
+DesktopViewer *DesktopControls::viewer() const
+{
+    return viewer_.data();
 }
 
 void DesktopControls::retireMedia(bool keepInput)
@@ -727,11 +835,12 @@ void DesktopControls::endMedia(bool keepViewer)
             viewer_->inputSurface()->setInputFocus(InputFocus::Raw);
             return;
         }
-        viewer_->disconnect(this);
-        viewer_->inputSurface()->disconnect(this);
-        viewer_->hide();
-        viewer_->deleteLater();
-        viewer_ = nullptr;
+        auto *window = viewer_.data();
+        viewer_.clear();
+        window->disconnect(this);
+        window->inputSurface()->disconnect(this);
+        window->hide();
+        window->deleteLater();
     }
 }
 
@@ -910,12 +1019,13 @@ void DesktopControls::addTransferBar()
     if (transfer_)
         return;
     auto &data = session_.dataLink();
-    transfer_ = new TransferBar(data, viewer_ ? static_cast<QWidget *>(viewer_) : this, viewer_);
-    if (viewer_) {
-        viewer_->addTools(transfer_);
-        connect(viewer_, &DesktopViewer::filesDropped, transfer_, &TransferBar::sendFiles);
-        connect(transfer_, &TransferBar::clipboardSynced, viewer_,
-                [viewer = viewer_](const QString &summary) { viewer->setStatus(summary, 2000); });
+    auto *window = viewer_.data();
+    transfer_ = new TransferBar(data, window ? static_cast<QWidget *>(window) : this, window);
+    if (window) {
+        window->addTools(transfer_);
+        connect(window, &DesktopViewer::filesDropped, transfer_, &TransferBar::sendFiles);
+        connect(transfer_, &TransferBar::clipboardSynced, window,
+                [window](const QString &summary) { window->setStatus(summary, 2000); });
         auto updateDrops = [this] {
             auto &link = session_.dataLink();
             if (viewer_)
@@ -934,7 +1044,7 @@ bool DesktopControls::startVirtualDisplay()
     const auto status = virtualDisplayDriverStatus();
     if (!status.supported || !status.installed) {
         virtualDisplayError_ = status.requiresInstall
-            ? tr("%1 请前往「本机 → 设置 → 虚拟显示器」安装驱动。").arg(status.detail)
+            ? tr("%1 请前往「设置 → 虚拟显示器」安装驱动。").arg(status.detail)
             : tr("%1 请接入显示器后重新共享。").arg(status.detail);
         return false;
     }
@@ -1184,8 +1294,11 @@ void DesktopControls::openViewer()
         return;
     }
     const bool mapsMacKeys = control && localOS() == DesktopOS::windows && session_.peerOS() == DesktopOS::macOS;
-    viewer_ = new DesktopViewer(this, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
-                                mapsMacKeys ? macKeysAction_ : nullptr);
+    auto *window = new DesktopViewer(nullptr, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
+                                     mapsMacKeys ? macKeysAction_ : nullptr);
+    viewer_ = window;
+    // 关闭会话时延迟删除窗口，退出应用时也立即回收尚未处理延迟删除的窗口。
+    connect(this, &QObject::destroyed, window, [window] { delete window; });
     viewer_->setPeerIdentity(session_.peerKey());
     viewer_->setPeerOS(session_.peerOS());
     viewer_->setLocalCursorVisible(localCursor_->isChecked());

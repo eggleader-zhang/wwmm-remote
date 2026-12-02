@@ -3,6 +3,7 @@
 #include "native_desktop.h"
 #include "native_input.h"
 #include "native_audio.h"
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 #include <optional>
@@ -29,6 +30,7 @@ class DesktopControls final : public QWidget {
     DesktopControls(DesktopSession &session, Discovery &discovery, QMenu *settings, QWidget *parent,
                     QAction *macKeysAction = nullptr);
     ~DesktopControls() override;
+    DesktopViewer *viewer() const;
 
   private:
     friend struct DesktopTransportTest;
@@ -65,7 +67,7 @@ class DesktopControls final : public QWidget {
     QVBoxLayout *column_;
     TransferBar *transfer_ = nullptr;
     QPushButton *yes_, *stop_, *rememberAccess_;
-    DesktopViewer *viewer_ = nullptr;
+    QPointer<DesktopViewer> viewer_;
     QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *macKeysAction_;
     std::unique_ptr<HostPrivacyBar> privacyBar_;
     std::unique_ptr<VirtualDisplayController> virtualDisplay_;

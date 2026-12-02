@@ -2,13 +2,20 @@
 #include <QMenu>
 #include <QSystemTrayIcon>
 
+#ifdef Q_OS_MACOS
+class QWindow;
+#endif
+
 namespace wwmm {
 class DesktopSession;
 class DesktopUpdate;
 
 bool hasVisibleAppWindow();
+bool shouldShowDevicesOnActivate();
 #ifdef Q_OS_MACOS
 void setMacDockVisible(bool visible);
+void setMacNonActivatingPanel(QWindow *window);
+bool isMacNonActivatingPanel(QWindow *window);
 #endif
 void showDevicesWindow(QWidget &window);
 void openDevicesWindow(QWidget &window);

@@ -14,6 +14,7 @@
 #include <QAction>
 #include <QBuffer>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QCursor>
 #include <QDialog>
@@ -39,6 +40,7 @@
 #include <QListWidget>
 #include <QLocale>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -209,6 +211,15 @@ class IsolatedViewerSettings {
                                              "wwmm-settings-path").fileName()).absolutePath();
     const QString organization_ = QCoreApplication::organizationName();
 };
+
+QPoint deviceButtonPosition(QListWidget &list, QListWidgetItem *item, bool compact, bool gear)
+{
+    const auto row = list.visualItemRect(item);
+    // 以设备项的矩形为基准，分别取电源和齿轮的中心。
+    const int y = compact ? row.center().y() : row.bottom() - 25;
+    const int x = gear ? row.right() - 28 : compact ? row.right() - 64 : row.left() + 153;
+    return {x, y};
+}
 
 constexpr auto releaseApiPath = "/repos/eggleader-zhang/wwmm-remote/releases/latest";
 #ifdef Q_OS_MACOS
@@ -411,11 +422,17 @@ struct DiscoveryTestAccess {
         discovery.listening_ = {local};
         return discovery.advertisements();
     }
+
+    static void resolve(Discovery &discovery, const Advertisement &ad)
+    {
+        discovery.links_ = {ad.local.link};
+        discovery.resolved(ad.local.link.interfaceIndex, ad.instance, ad.local.port, ad.fields);
+    }
 };
 
 struct DesktopTransportTest {
-    static void startCursorSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
-                                   const QByteArray &peer)
+    static void startUiSession(DesktopSession &view, DesktopSession &share, const LanAddress &link,
+                               const QByteArray &peer, bool interactive = true)
     {
         // 使用内存字节流建立真实的控制会话，独立验证界面联动。
         class TestVideoLink final : public VideoLink {
@@ -434,8 +451,8 @@ struct DesktopTransportTest {
         client->other = server;
         share.attach(server, link, {});
         share.startControl();
-        view.setPeerProtocol(localOS(), 20, true);
-        view.attach(client, link, peer, true);
+        view.setPeerProtocol(localOS(), interactive ? 20 : 3, interactive);
+        view.attach(client, link, peer, interactive);
         view.startControl();
     }
 };
@@ -1073,8 +1090,12 @@ class PairTest : public QObject
         auto *offer = panel.findChild<QPushButton *>("offerCode");
         auto *card = panel.findChild<QWidget *>("pairCodeCard");
         QVERIFY(offer && card && card->isHidden());
+        QCOMPARE(offer->toolTip(), QStringLiteral("生成本机配对码"));
+        QVERIFY(!offer->isChecked());
         QTest::mouseClick(offer, Qt::LeftButton);
         QTRY_VERIFY(card->isVisible());
+        QVERIFY(offer->isChecked());
+        QCOMPARE(offer->toolTip(), QStringLiteral("取消配对码"));
         auto *localCode = card->findChild<QLabel *>("localPairCode");
         auto *copy = card->findChild<QPushButton *>("copyPairCode");
         auto *bar = card->findChild<QProgressBar *>("pairCountdownBar");
@@ -1097,6 +1118,11 @@ class PairTest : public QObject
         QTRY_COMPARE(copy->text(), QStringLiteral("复制配对码"));
         QTest::mouseClick(offer, Qt::LeftButton);
         QVERIFY(card->isHidden());
+        QVERIFY(!offer->isChecked());
+        a.probe.setReceiving(false);
+        QCOMPARE(offer->toolTip(), QStringLiteral("在「设置」菜单中开启局域网发现"));
+        QVERIFY(!offer->isEnabled());
+        a.probe.setReceiving(true);
 
         auto *autoClipboard = panel.findChild<QAction *>("autoClipboardSetting");
         QVERIFY(autoClipboard && autoClipboard->isCheckable() && !autoClipboard->isChecked());
@@ -1549,9 +1575,11 @@ class PairTest : public QObject
         QVERIFY(plist.readAll().contains("<key>LSUIElement</key><true/>"));
 
         QTRY_VERIFY(!hasVisibleAppWindow());
+        QVERIFY(shouldShowDevicesOnActivate());
         QWidget window;
         window.show();
         QTRY_VERIFY(hasVisibleAppWindow());
+        QVERIFY(!shouldShowDevicesOnActivate());
         window.showMinimized();
         QTRY_VERIFY(window.isMinimized());
         QVERIFY(hasVisibleAppWindow());
@@ -1562,6 +1590,7 @@ class PairTest : public QObject
         tool.show();
         QTRY_VERIFY(tool.isVisible());
         QVERIFY(!hasVisibleAppWindow());
+        QVERIFY(shouldShowDevicesOnActivate());
 
         QDialog dialog;
         dialog.show();
@@ -1584,24 +1613,72 @@ class PairTest : public QObject
 
         const auto version = QStringLiteral(WWMM_VERSION_STRING);
         const auto architecture = QSysInfo::buildCpuArchitecture();
-        auto *badge = panel.findChild<QLabel *>("appVersionBadge");
-        QVERIFY(badge && badge->isVisible());
-        QCOMPARE(badge->text(), QStringLiteral("v%1").arg(version));
-        QCOMPARE(badge->toolTip(), QStringLiteral("WWMM Remote v%1 (%2)").arg(version, architecture));
-        auto *localVersion = panel.findChild<QAction *>("localMenuVersion");
+        QVERIFY(!panel.findChild<QLabel *>("appVersionBadge"));
+        for (auto *button : panel.findChildren<QPushButton *>())
+            QVERIFY(button->text() != QStringLiteral("本机"));
+        auto *settingsMenu = panel.settingsMenu();
+        auto *aboutMenu = panel.aboutMenu();
+        QCOMPARE(settingsMenu, panel.findChild<QMenu *>("settingsMenu"));
+        QCOMPARE(aboutMenu, panel.findChild<QMenu *>("aboutMenu"));
+        QCOMPARE(settingsMenu->parentWidget(), &panel);
+        QCOMPARE(aboutMenu->parentWidget(), &panel);
+        QCOMPARE(settingsMenu->title(), QStringLiteral("设置"));
+        QCOMPARE(aboutMenu->title(), QStringLiteral("关于"));
+        QVERIFY(settingsMenu->toolTipsVisible());
+        const auto *settingsButton = panel.findChild<QPushButton *>("settingsMenuButton");
+        const auto *aboutButton = panel.findChild<QPushButton *>("aboutMenuButton");
+#ifdef Q_OS_MACOS
+        QVERIFY(!settingsButton && !aboutButton);
+#else
+        QVERIFY(settingsButton && aboutButton && settingsButton->isVisible() && aboutButton->isVisible());
+        QCOMPARE(settingsButton->menu(), settingsMenu);
+        QCOMPARE(aboutButton->menu(), aboutMenu);
+#endif
+        QStringList expectedSettings{
+            localDeviceName(), "允许局域网发现本机", {}, "开机自动启动", "自动连接上次的设备",
+            "连接时自动开启剪贴板同步", "虚拟显示器",
+        };
+#ifdef Q_OS_WIN
+        expectedSettings.append(QStringLiteral("自动映射 Mac 按键关系"));
+        QVERIFY(settingsMenu->findChild<QAction *>("autoMapMacKeys"));
+#endif
+        expectedSettings.append({{}, "是否显示本机鼠标", "是否显示远程鼠标", "动态同步远端光标", {}, "权限检查…", "连接检测…"});
+        QStringList actualSettings;
+        for (const auto *action : settingsMenu->actions())
+            actualSettings << action->text();
+        QCOMPARE(actualSettings, expectedSettings);
+        QVERIFY(!settingsMenu->actions().first()->isEnabled());
+        auto *discoveryToggle = settingsMenu->actions().at(1);
+        QVERIFY(discoveryToggle->isCheckable() && discoveryToggle->isChecked() == node.probe.receiving());
+        for (const auto *name : {"autoStartSetting", "autoConnectSetting", "autoClipboardSetting"}) {
+            auto *action = settingsMenu->findChild<QAction *>(name);
+            QVERIFY(action && action->isCheckable());
+        }
+        QVERIFY(settingsMenu->actions().at(6)->menu());
+        QVERIFY(settingsMenu->findChild<QAction *>("openPermissions"));
+        QVERIFY(settingsMenu->findChild<QAction *>("openDiagnosticsAction"));
+        QList<const QMenu *> menus{settingsMenu, aboutMenu};
+        while (!menus.isEmpty()) {
+            const auto *menu = menus.takeLast();
+            QCOMPARE(menu->menuAction()->menuRole(), QAction::NoRole);
+            for (const auto *action : menu->actions()) {
+                QCOMPARE(action->menuRole(), QAction::NoRole);
+                if (action->menu())
+                    menus.append(action->menu());
+            }
+        }
+
+        auto *localVersion = aboutMenu->findChild<QAction *>("localMenuVersion");
         QVERIFY(localVersion && !localVersion->isEnabled());
         QCOMPARE(localVersion->text(), QStringLiteral("当前版本：v%1 (%2)").arg(version, architecture));
 
-        auto *about = panel.findChild<QAction *>("openAboutDialog");
+        auto *about = aboutMenu->findChild<QAction *>("openAboutDialog");
         QVERIFY(about && about->isEnabled());
-        auto *localCheck = panel.findChild<QAction *>("localMenuCheckUpdate");
+        QCOMPARE(about->text(), QStringLiteral("关于 WWMM Remote…"));
+        auto *localCheck = aboutMenu->findChild<QAction *>("localMenuCheckUpdate");
         QVERIFY(localCheck);
         QCOMPARE(localCheck->text(), QStringLiteral("检查更新…"));
-        auto *localMenu = qobject_cast<QMenu *>(localVersion->parent());
-        QVERIFY(localMenu);
-        const auto actions = localMenu->actions();
-        QCOMPARE(actions.indexOf(localCheck), actions.indexOf(localVersion) + 1);
-        QCOMPARE(actions.indexOf(about), actions.indexOf(localCheck) + 1);
+        QCOMPARE(aboutMenu->actions(), (QList<QAction *>{localVersion, localCheck, about}));
         localCheck->trigger();
         QVERIFY(!triggerCheckForUpdates(&panel));
 
@@ -1614,7 +1691,7 @@ class PairTest : public QObject
 
         auto *info = dialog->findChild<QLabel *>("aboutVersionInfo");
         QVERIFY(info && info->isVisible());
-        QVERIFY(info->text().contains(badge->text()));
+        QVERIFY(info->text().contains(QStringLiteral("v%1").arg(version)));
         QVERIFY(info->text().contains(architecture));
         QVERIFY(info->text().contains(QSysInfo::prettyProductName()));
         QVERIFY(info->text().contains(QStringLiteral("MIT License")));
@@ -1657,6 +1734,84 @@ class PairTest : public QObject
         QTRY_VERIFY(dialog.isNull());
     }
 
+#ifdef Q_OS_MACOS
+    void macControlCenterMenus()
+    {
+        QTemporaryDir directory;
+        MemoryVault vault;
+        DeviceStore store(directory.path(), vault.io());
+        LanProbe probe([] { return QList<LanAddress>{}; }, 0);
+        QMenuBar menuBar;
+        auto *appMenu = menuBar.addMenu(QStringLiteral("WWMM Remote"));
+        appMenu->addAction(QStringLiteral("控制中心"))->setMenuRole(QAction::ApplicationSpecificRole);
+        std::unique_ptr<QWidget> page(createDevicesPage(probe, store, &menuBar));
+        QCOMPARE(menuBar.actions(), QList<QAction *>{appMenu->menuAction()});
+        QTRY_VERIFY(page->findChild<DevicesPanel *>());
+        auto *panel = page->findChild<DevicesPanel *>();
+        QPointer<QAction> settings(panel->settingsMenu()->menuAction());
+        QPointer<QAction> about(panel->aboutMenu()->menuAction());
+        QCOMPARE(menuBar.actions(), (QList<QAction *>{appMenu->menuAction(), settings, about}));
+        QCOMPARE(settings->text(), QStringLiteral("设置"));
+        QCOMPARE(about->text(), QStringLiteral("关于"));
+        page.reset();
+        QVERIFY(settings.isNull() && about.isNull());
+        QCOMPARE(menuBar.actions(), QList<QAction *>{appMenu->menuAction()});
+
+        auto shortLivedMenuBar = std::make_unique<QMenuBar>();
+        page.reset(createDevicesPage(probe, store, shortLivedMenuBar.get()));
+        shortLivedMenuBar.reset();
+        QTRY_VERIFY(page->findChild<DevicesPanel *>());
+    }
+#endif
+
+    void controlCenterViewMode()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        constexpr auto key = "ui/controlCenterViewMode";
+        Node node("控制中心"), first("设备甲"), second("设备乙");
+        QString error;
+        QVERIFY(node.store.open(error) && first.store.open(error) && second.store.open(error));
+        QVERIFY(node.store.remember(first.store.publicKey(), first.name, error));
+        QVERIFY(node.store.remember(second.store.publicKey(), second.name, error));
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        {
+            DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+            panel.resize(560, 380);
+            panel.show();
+            auto *devices = panel.findChild<QListWidget *>("deviceList");
+            auto *cards = panel.findChild<QPushButton *>("cardViewButton");
+            auto *list = panel.findChild<QPushButton *>("listViewButton");
+            QVERIFY(devices && cards && list && devices->hasMouseTracking());
+            QVERIFY(cards->isChecked() && !list->isChecked());
+            QCOMPARE(devices->count(), 2);
+            const auto rowHeight = [&] { return devices->visualItemRect(devices->item(0)).height(); };
+            QVERIFY(rowHeight() >= 86 && rowHeight() <= 96);
+            auto *selected = devices->item(1);
+            devices->setCurrentItem(selected);
+            QTest::mouseClick(list, Qt::LeftButton);
+            QVERIFY(!cards->isChecked() && list->isChecked());
+            QCOMPARE(QSettings().value(key).toString(), QStringLiteral("list"));
+            QTRY_VERIFY(rowHeight() >= 44 && rowHeight() <= 54);
+            QCOMPARE(devices->currentItem(), selected);
+            panel.resize(420, 260);
+            QTRY_COMPARE(devices->visualItemRect(devices->item(0)).width(), devices->viewport()->width());
+            QTest::keyClick(devices, Qt::Key_Up);
+            QCOMPARE(devices->currentRow(), 0);
+        }
+        {
+            DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+            auto *cards = panel.findChild<QPushButton *>("cardViewButton");
+            auto *list = panel.findChild<QPushButton *>("listViewButton");
+            QVERIFY(cards && list && !cards->isChecked() && list->isChecked());
+            cards->click();
+            QVERIFY(cards->isChecked() && !list->isChecked());
+            QCOMPARE(QSettings().value(key).toString(), QStringLiteral("card"));
+        }
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        QVERIFY(panel.findChild<QPushButton *>("cardViewButton")->isChecked());
+    }
+
     void devicesAutoStartSetting()
     {
         const IsolatedViewerSettings settings;
@@ -1696,80 +1851,222 @@ class PairTest : public QObject
         QCOMPARE(child.exitCode(), 0);
     }
 
+    void readOnlyRequestButtons_data()
+    {
+        QTest::addColumn<bool>("compact");
+        QTest::newRow("cards") << false;
+        QTest::newRow("list") << true;
+    }
+
     void readOnlyRequestButtons()
     {
-        Node a("查看端"), b("共享端");
+        QFETCH(bool, compact);
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        QSettings().setValue("ui/controlCenterViewMode", compact ? QStringLiteral("list") : QStringLiteral("card"));
+
+        Node a("查看端"), b("共享端"), spare("另一台设备");
         QVERIFY(a.open() && b.open());
         QString error;
+        QVERIFY(spare.store.open(error));
         QVERIFY(a.store.remember(b.store.publicKey(), b.name, error));
+        QVERIFY(a.store.remember(spare.store.publicKey(), spare.name, error));
         QVERIFY(b.store.remember(a.store.publicKey(), a.name, error));
         FakeDns *one = nullptr, *two = nullptr;
         Discovery da(a.probe, a.store.publicKey(), a.name, [&](QObject *p) { return one = new FakeDns(p); });
         Discovery db(b.probe, b.store.publicKey(), b.name, [&](QObject *p) { return two = new FakeDns(p); });
         DevicesPanel left(a.probe, da, a.pairing, a.store), right(b.probe, db, b.pairing, b.store);
+        left.resize(560, 380);
+        right.resize(560, 380);
         left.show();
         right.show();
-        auto ad = two->advertisements.first();
-        auto *primary = left.findChild<QPushButton *>("connectDesktop");
-        auto *view = left.findChild<QAction *>("viewDesktop");
+        const auto ad = two->advertisements.first();
+        auto *list = left.findChild<QListWidget *>("deviceList");
+        auto *menu = left.findChild<QMenu *>("deviceActionsMenu");
+        QVERIFY(list && menu && list->viewport()->hasMouseTracking());
+        QVERIFY(!left.findChild<QPushButton *>("connectDesktop"));
+        auto *view = menu->findChild<QAction *>("viewDesktop");
+        auto *control = menu->findChild<QAction *>("controlDesktop");
+        auto *permission = menu->findChild<QAction *>("directAccess");
+        auto *repair = menu->findChild<QAction *>("repairDevice");
         auto *allow = right.findChild<QPushButton *>("allowDesktop");
         auto *decline = right.findChild<QPushButton *>("endDesktop");
         auto *remember = right.findChild<QPushButton *>("rememberAccess");
-        auto *permission = right.findChild<QAction *>("directAccess");
-        QVERIFY(remember && permission);
+        auto *hint = left.findChild<QLabel *>("connectionHint");
+        auto *entry = left.findChild<QLineEdit *>("peerCode");
+        QVERIFY(view && control && permission && repair && allow && decline && remember && hint && entry);
+        const auto hosts = list->findItems(b.name, Qt::MatchExactly);
+        const auto others = list->findItems(spare.name, Qt::MatchExactly);
+        QCOMPARE(hosts.size(), 1);
+        QCOMPARE(others.size(), 1);
+        auto *device = hosts.first();
+        auto *other = others.first();
+        const auto clickButton = [&](bool gear) {
+            QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier,
+                              deviceButtonPosition(*list, device, compact, gear));
+        };
+
+        list->setCurrentItem(other);
+        clickButton(true);
+        QTRY_VERIFY(menu->isVisible());
+        QCOMPARE(list->currentItem(), device);
+        QVERIFY(!view->isEnabled() && !control->isEnabled() && !repair->isVisible());
         QVERIFY(permission->isEnabled() && !permission->isChecked());
         permission->trigger();
-        QVERIFY(b.store.allowsDirectAccess(a.store.publicKey()));
+        QVERIFY(a.store.allowsDirectAccess(b.store.publicKey()));
         permission->trigger();
-        QVERIFY(!b.store.allowsDirectAccess(a.store.publicKey()));
-        auto *hint = left.findChild<QLabel *>("connectionHint");
-        QVERIFY(primary && view && allow && decline && hint);
-        QVERIFY(primary->isVisible() && !primary->isEnabled());
+        QVERIFY(!a.store.allowsDirectAccess(b.store.publicKey()));
+        menu->hide();
+        QVERIFY(entry->isHidden());
         QVERIFY(hint->isVisible() && hint->text().contains("离线"));
+        clickButton(false);
+        QCOMPARE(left.desktopSession().state(), DesktopSession::Idle);
+
         auto legacy = ad.fields;
         legacy["desk"] = "99";
         emit one->resolved(ad.local.link.interfaceIndex, ad.instance, ad.local.port, legacy);
         QTRY_VERIFY(hint->text().contains("不兼容"));
-        QVERIFY(primary->isVisible() && !primary->isEnabled());
+        QVERIFY(!view->isEnabled() && !control->isEnabled());
+        clickButton(false);
+        QCOMPARE(left.desktopSession().state(), DesktopSession::Idle);
+
         legacy["os"] = "macOS";
-        for (auto key : {"desk", "input", "office", "media", "adapt"})
+        for (const auto *key : {"desk", "input", "office", "media", "adapt"})
             legacy.remove(key);
         emit one->resolved(ad.local.link.interfaceIndex, ad.instance, ad.local.port, legacy);
-        QTRY_VERIFY(primary->isVisible() && primary->isEnabled());
-        QCOMPARE(primary->text(), QStringLiteral("连接并控制"));
+        QTRY_VERIFY(view->isEnabled() && control->isEnabled());
+        QVERIFY(hint->text().contains(QStringLiteral("如果对方收不到连接请求")));
         right.close();
         QVERIFY(!right.isVisible());
-        QTest::mouseClick(primary, Qt::LeftButton);
+        list->setCurrentItem(other);
+        clickButton(false);
+        QCOMPARE(list->currentItem(), device);
         QTRY_VERIFY(allow->isVisible());
         QVERIFY(remember->isVisible());
         QCOMPARE(remember->text(), QStringLiteral("允许并记住"));
         QCOMPARE(allow->text(), QStringLiteral("允许本次控制"));
         QTest::mouseClick(decline, Qt::LeftButton);
         QVERIFY(!b.store.allowsDirectAccess(a.store.publicKey()));
-        QTRY_VERIFY(primary->isEnabled());
+        QTRY_VERIFY(view->isEnabled());
+
         legacy = ad.fields;
         legacy.remove("input");
         emit one->resolved(ad.local.link.interfaceIndex, ad.instance, ad.local.port, legacy);
-        QTRY_COMPARE(primary->text(), QStringLiteral("连接并查看"));
-        QVERIFY(primary->isVisible() && primary->isEnabled());
+        QTRY_VERIFY(view->isEnabled() && !control->isEnabled());
+        QVERIFY(hint->isHidden());
+        clickButton(false);
+        QTRY_VERIFY(allow->isVisible());
+        QCOMPARE(allow->text(), QStringLiteral("允许本次查看"));
+        QVERIFY(!remember->isVisible());
+        QTest::mouseClick(decline, Qt::LeftButton);
+        QTRY_VERIFY(view->isEnabled());
+
         emit one->resolved(ad.local.link.interfaceIndex, ad.instance, ad.local.port, ad.fields);
-        QTRY_COMPARE(primary->text(), QStringLiteral("连接并控制"));
-        QVERIFY(view->isVisible() && view->isEnabled());
+        QTRY_VERIFY(view->isEnabled() && control->isEnabled());
+        list->setCurrentItem(other);
+        const auto position = list->visualItemRect(device).center();
+        QContextMenuEvent context(QContextMenuEvent::Mouse, position, list->viewport()->mapToGlobal(position));
+        QCoreApplication::sendEvent(list->viewport(), &context);
+        QTRY_VERIFY(menu->isVisible());
+        QCOMPARE(list->currentItem(), device);
+        QVERIFY(repair->isVisible() && repair->isEnabled());
+        repair->trigger();
+        QCOMPARE(repair->text(), QStringLiteral("取消重新配对"));
+        QVERIFY(entry->isVisible() && !view->isEnabled() && !control->isEnabled());
+        repair->trigger();
+        QVERIFY(entry->isHidden());
+        menu->hide();
+
         view->trigger();
         QTRY_VERIFY(allow->isVisible());
         QCOMPARE(allow->text(), QStringLiteral("允许本次查看"));
         QVERIFY(!remember->isVisible());
-        QVERIFY(decline->isVisible());
-        QCOMPARE(decline->text(), QString("拒绝"));
+        QCOMPARE(decline->text(), QStringLiteral("拒绝"));
         QTest::mouseClick(decline, Qt::LeftButton);
         QTRY_VERIFY(left.findChild<QLabel *>("pairStatus")->text().contains("拒绝"));
         QVERIFY(!allow->isVisible());
-        QVERIFY(primary->isEnabled());
-        QTest::mouseClick(primary, Qt::LeftButton);
+        QTRY_VERIFY(control->isEnabled());
+        control->trigger();
         QTRY_VERIFY(allow->isVisible());
         QCOMPARE(allow->text(), QStringLiteral("允许本次控制"));
         QTest::mouseClick(decline, Qt::LeftButton);
-        QTRY_VERIFY(primary->isEnabled());
+        QTRY_VERIFY(control->isEnabled());
+    }
+
+    void deviceCardActions()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("控制中心"), peer("在线设备"), other("离线设备");
+        QString error;
+        QVERIFY(node.store.open(error) && peer.store.open(error) && other.store.open(error));
+        QVERIFY(node.store.remember(peer.store.publicKey(), peer.name, error));
+        QVERIFY(node.store.remember(other.store.publicKey(), other.name, error));
+        const auto fakeDns = [](QObject *parent) { return new FakeDns(parent); };
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, fakeDns);
+        Discovery peerDiscovery(peer.probe, peer.store.publicKey(), peer.name, fakeDns);
+        const LocalEndpoint expired{{QHostAddress("10.84.11.2"), 24, 12, "test"}, 3511};
+        const auto ads = DiscoveryTestAccess::advertisements(peerDiscovery, expired);
+        QCOMPARE(ads.size(), 1);
+        DiscoveryTestAccess::resolve(discovery, ads.first());
+
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.resize(560, 380);
+        panel.show();
+        auto *devices = panel.findChild<QListWidget *>("deviceList");
+        auto *menu = panel.findChild<QMenu *>("deviceActionsMenu");
+        auto *listButton = panel.findChild<QPushButton *>("listViewButton");
+        QVERIFY(devices && menu && listButton);
+        QCOMPARE(devices->count(), 2);
+        auto *target = devices->item(0);
+        QCOMPARE(target->text(), peer.name);
+        QSignalSpy notices(&panel.desktopSession(), &DesktopSession::notice);
+        auto *viewport = devices->viewport();
+        const auto movePointer = [viewport](const QPoint &position) {
+            QMouseEvent event(QEvent::MouseMove, QPointF(position), QPointF(viewport->mapToGlobal(position)),
+                              Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(viewport, &event);
+        };
+        const auto colorAt = [viewport](const QPoint &position) {
+            const auto snapshot = viewport->grab();
+            return snapshot.toImage().pixelColor((QPointF(position) * snapshot.devicePixelRatio()).toPoint());
+        };
+        for (const bool compact : {false, true}) {
+            auto theme = panel.palette();
+            theme.setColor(QPalette::Window, QColor(compact ? "#202124" : "#F0F2F4"));
+            theme.setColor(QPalette::WindowText, QColor(compact ? "#F4F6FB" : "#242933"));
+            panel.setPalette(theme);
+            if (compact)
+                listButton->click();
+            devices->setCurrentRow(1);
+            const auto gear = deviceButtonPosition(*devices, target, compact, true);
+            const auto sample = gear + QPoint(10, -8);
+            const auto center = devices->visualItemRect(target).center();
+            movePointer(center);
+            const auto initial = colorAt(sample);
+            movePointer(gear);
+            QVERIFY(colorAt(sample) != initial);
+            QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, gear);
+            QTRY_VERIFY(menu->isVisible());
+            QCOMPARE(devices->currentItem(), target);
+            menu->hide();
+
+            devices->setCurrentRow(1);
+            const auto contextPoint = devices->visualItemRect(target).center();
+            QContextMenuEvent context(QContextMenuEvent::Mouse, contextPoint, viewport->mapToGlobal(contextPoint));
+            QCoreApplication::sendEvent(viewport, &context);
+            QTRY_VERIFY(menu->isVisible());
+            QCOMPARE(devices->currentItem(), target);
+            menu->hide();
+
+            notices.clear();
+            devices->setCurrentRow(1);
+            QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, deviceButtonPosition(*devices, target, compact, false));
+            QCOMPARE(devices->currentItem(), target);
+            // 在线记录来自模拟发现，连接发起后应由会话拒绝已失效的接口地址。
+            QCOMPARE(notices.size(), 1);
+            QVERIFY(notices.first().first().toString().contains(QStringLiteral("地址已失效")));
+        }
     }
 
 #ifdef Q_OS_WIN
@@ -2499,6 +2796,68 @@ class PairTest : public QObject
         QCOMPARE(surface->cursor().shape(), Qt::ArrowCursor);
     }
 
+    void independentDesktopViewer()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+
+        for (const bool closeViewer : {true, false}) {
+            DesktopSession view(viewer.probe, viewer.store, {}, nullptr, capabilities);
+            DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, capabilities);
+            QWidget controlCenter;
+            QVBoxLayout layout(&controlCenter);
+            QMenu settingsMenu;
+            auto controls = std::make_unique<DesktopControls>(view, discovery, &settingsMenu, &controlCenter);
+            layout.addWidget(controls.get());
+            controlCenter.show();
+            QVERIFY(controlCenter.isVisible());
+            DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
+            QTRY_COMPARE(share.state(), DesktopSession::Requested);
+            share.accept();
+            QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+            QPointer<DesktopViewer> dialog(controls->viewer());
+            QVERIFY(dialog && dialog->isVisible() && dialog->isWindow());
+            QCOMPARE(dialog->parentWidget(), nullptr);
+            const auto flags = dialog->windowFlags();
+            QVERIFY(flags.testFlag(Qt::Window) && flags.testFlag(Qt::WindowMinMaxButtonsHint) &&
+                    flags.testFlag(Qt::WindowCloseButtonHint));
+            QVERIFY(!dialog->windowIcon().isNull());
+
+            controlCenter.hide();
+            QVERIFY(controlCenter.isHidden() && dialog->isVisible());
+            QCOMPARE(view.state(), DesktopSession::Viewing);
+            QVERIFY(hasVisibleAppWindow() && !shouldShowDevicesOnActivate());
+            controlCenter.show();
+            QVERIFY(controlCenter.close());
+            QVERIFY(controlCenter.isHidden() && dialog->isVisible());
+            QCOMPARE(view.state(), DesktopSession::Viewing);
+            QVERIFY(hasVisibleAppWindow() && !shouldShowDevicesOnActivate());
+            if (closeViewer) {
+                controlCenter.show();
+                QVERIFY(dialog->close());
+                QTRY_COMPARE(view.state(), DesktopSession::Idle);
+                QVERIFY(!controls->viewer());
+                QTRY_VERIFY(dialog.isNull());
+                QVERIFY(controlCenter.isVisible());
+            } else {
+                controls.reset();
+                QVERIFY(dialog.isNull());
+                view.stop();
+            }
+            QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        }
+    }
+
     void viewerDynamicCursorControls()
     {
         const IsolatedViewerSettings settings;
@@ -2521,15 +2880,16 @@ class PairTest : public QObject
         DesktopControls controls(view, discovery, &menu, &window);
         auto *action = controls.findChild<QAction *>("dynamicCursor");
         QVERIFY(action && menu.actions().contains(action) && action->isChecked());
-        DesktopTransportTest::startCursorSession(view, share, host.links.first(), host.store.publicKey());
+        DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         share.accept();
         QTRY_COMPARE(view.state(), DesktopSession::Viewing);
         QTRY_VERIFY(!share.captureCursorVisible());
         QVERIFY(view.prefersRemoteCursor());
 
-        auto *dialog = controls.findChild<DesktopViewer *>();
-        QVERIFY(dialog);
+        auto *dialog = controls.viewer();
+        QVERIFY(dialog && dialog->isWindow() && dialog->windowFlags().testFlag(Qt::Window));
+        QCOMPARE(dialog->parentWidget(), nullptr);
         auto *center = dialog->findChild<QPushButton *>("controlCenterButton");
         auto *popup = dialog->findChild<QWidget *>("controlCenterPopup");
         QVERIFY(center && popup);
@@ -2774,15 +3134,16 @@ class PairTest : public QObject
                 QCOMPARE(view.preferredCodec(), VideoCodec::HEVC);
                 QCOMPARE(view.preferredChroma(), VideoChroma::YUV444);
             }
-            DesktopTransportTest::startCursorSession(view, share, host.links.first(), host.store.publicKey());
+            DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
             QTRY_COMPARE(share.state(), DesktopSession::Requested);
             share.accept();
             QTRY_COMPARE(view.state(), DesktopSession::Viewing);
             QCOMPARE(view.codec(), VideoCodec::HEVC);
             QCOMPARE(view.chroma(), VideoChroma::YUV420);
 
-            auto *dialog = controls.findChild<DesktopViewer *>();
-            QVERIFY(dialog);
+            auto *dialog = controls.viewer();
+            QVERIFY(dialog && dialog->isWindow() && dialog->windowFlags().testFlag(Qt::Window));
+            QCOMPARE(dialog->parentWidget(), nullptr);
             auto *menu = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
             auto *notice = dialog->findChild<QLabel *>("videoFormatFallbackNotice");
             QVERIFY(menu && notice && menu->menuAction()->isVisible());
@@ -3168,8 +3529,10 @@ class PairTest : public QObject
         const IsolatedViewerSettings settings;
         QVERIFY(settings.isValid());
         Node viewer("查看工作站"), host("共享工作站");
-        QVERIFY(viewer.open() && host.open());
+        QVERIFY(!host.links.isEmpty());
         QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
         QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
         QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
         DesktopSession receive(viewer.probe, viewer.store, {});
@@ -3187,9 +3550,7 @@ class PairTest : public QObject
         };
 
         for (const bool interactive : {false, true}) {
-            auto peer = host.target();
-            peer.extendedDesktop = peer.richMedia = interactive;
-            receive.view(peer, interactive);
+            DesktopTransportTest::startUiSession(receive, share, host.links.first(), host.store.publicKey(), interactive);
             QTRY_COMPARE(share.state(), DesktopSession::Requested);
             QVERIFY(!findBar());
             share.accept();
@@ -3201,6 +3562,13 @@ class PairTest : public QObject
             QVERIFY(bar->testAttribute(Qt::WA_ShowWithoutActivating));
             QVERIFY(bar->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
             QVERIFY(bar->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
+#ifdef Q_OS_MACOS
+            if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+                QVERIFY(isMacNonActivatingPanel(bar->windowHandle()));
+#endif
+            hostWindow.hide();
+            QTRY_VERIFY(!hasVisibleAppWindow());
+            QVERIFY(shouldShowDevicesOnActivate());
             auto *status = bar->findChild<QLabel *>("hostPrivacyStatus");
             auto *sound = bar->findChild<QPushButton *>("hostPrivacySound");
             auto *collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
@@ -3213,8 +3581,12 @@ class PairTest : public QObject
             const auto area = bar->screen()->availableGeometry();
             QTRY_COMPARE(bar->pos(), QPoint(area.x() + (area.width() - bar->width()) / 2, area.y() + 8));
             const int expandedWidth = bar->width();
-            QTest::mouseClick(collapse, Qt::LeftButton);
+            QTest::mousePress(collapse, Qt::LeftButton);
+            QVERIFY(bar->property("wwmmToolInteracting").toBool());
+            QVERIFY(!shouldShowDevicesOnActivate());
+            QTest::mouseRelease(collapse, Qt::LeftButton);
             QTRY_VERIFY(bar->width() < expandedWidth && !stop->isVisible());
+            QVERIFY(shouldShowDevicesOnActivate());
             QTest::mouseClick(collapse, Qt::LeftButton);
             QTRY_VERIFY(stop->isVisible());
             QCOMPARE(status->text(), message);
@@ -3232,13 +3604,20 @@ class PairTest : public QObject
                 QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(global),
                                   Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
                 QCoreApplication::sendEvent(bar, &press);
+                QVERIFY(!shouldShowDevicesOnActivate());
                 QMouseEvent drag(QEvent::MouseMove, QPointF(local + QPoint(34, 12)), QPointF(global + QPoint(34, 12)),
                                  Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
                 QCoreApplication::sendEvent(bar, &drag);
+                QVERIFY(!shouldShowDevicesOnActivate());
                 QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(global + QPoint(34, 12)),
                                     Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
                 QCoreApplication::sendEvent(bar, &release);
                 QCOMPARE(bar->pos(), initial + QPoint(34, 0));
+                QVERIFY(shouldShowDevicesOnActivate());
+#ifdef Q_OS_MACOS
+                if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+                    QVERIFY(isMacNonActivatingPanel(bar->windowHandle()));
+#endif
                 QTest::mouseClick(stop, Qt::LeftButton);
                 QCOMPARE(share.state(), DesktopSession::Idle);
                 QVERIFY(!bar || !bar->isVisible());
@@ -3615,12 +3994,16 @@ int main(int argc, char **argv)
         emit trayMenu->aboutToShow();
         if (autoStart->isChecked() != enabled || !toggled.isEmpty())
             return 11;
-        auto actions = trayMenu->actions();
+        const auto actions = trayMenu->actions();
+        auto *controlCenter = trayMenu->findChild<QAction *>("trayOpenControlCenter");
+        if (!controlCenter || actions.first() != controlCenter || controlCenter->text() != QStringLiteral("控制中心") ||
+            controlCenter->menuRole() != QAction::NoRole)
+            return 12;
         bool reopened = false;
         QTimer::singleShot(0, &home, &QWidget::close);
         QTimer::singleShot(100, &home, [&] {
             if (home.isHidden()) {
-                actions.first()->trigger();
+                controlCenter->trigger();
                 reopened = home.isVisible();
             }
             actions.last()->trigger();

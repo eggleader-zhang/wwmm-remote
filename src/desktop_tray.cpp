@@ -6,6 +6,7 @@
 #include "release_version.h"
 #include <QAction>
 #include <QApplication>
+#include <QCursor>
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QSysInfo>
@@ -77,6 +78,25 @@ bool hasVisibleAppWindow()
     return false;
 }
 
+bool shouldShowDevicesOnActivate()
+{
+    if (QApplication::activeModalWidget() || hasVisibleAppWindow())
+        return false;
+
+    const bool mousePressed = QGuiApplication::mouseButtons() != Qt::NoButton;
+    for (const auto *widget : QApplication::topLevelWidgets()) {
+        if (!widget || !widget->isVisible())
+            continue;
+        // 操作被控栏等工具窗口时，避免应用激活误弹控制中心。
+        if (widget->windowType() == Qt::Tool &&
+            widget->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) &&
+            (widget->property("wwmmToolInteracting").toBool() ||
+             (mousePressed && widget->frameGeometry().contains(QCursor::pos()))))
+            return false;
+    }
+    return true;
+}
+
 void showDevicesWindow(QWidget &window)
 {
 #ifdef Q_OS_MACOS
@@ -111,7 +131,9 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
     icon_.setIcon(qApp->windowIcon());
 #endif
     icon_.setToolTip(idleToolTip());
-    auto *open = menu_.addAction(tr("打开设备窗口"));
+    auto *open = menu_.addAction(tr("控制中心"));
+    open->setObjectName("trayOpenControlCenter");
+    open->setMenuRole(QAction::NoRole);
     connect(open, &QAction::triggered, this, [this] { openDevicesWindow(window_); });
     auto *autoStart = menu_.addAction(tr("开机自动启动"));
     autoStart->setObjectName("trayAutoStartSetting");
