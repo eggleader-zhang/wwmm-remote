@@ -71,15 +71,17 @@ QSize desktopSize(QSize source, VideoQuality quality)
 {
     if (source.width() < 2 || source.height() < 2)
         return {};
+    const bool landscape = source.width() >= source.height();
     QSize limit = quality == VideoQuality::UHD   ? QSize(3840, 2160)
-                  : quality == VideoQuality::QHD ? QSize(2560, 1440)
-                  : quality == VideoQuality::HD  ? QSize(1280, 720)
-                                                 : QSize(1920, 1080);
-    if (quality > VideoQuality::FullHD && source.height() > source.width())
+                  : quality == VideoQuality::QHD ? QSize(2560, landscape ? 1600 : 1440)
+                  : quality == VideoQuality::HD  ? QSize(1280, landscape ? 800 : 720)
+                                                 : QSize(1920, landscape ? 1200 : 1080);
+    if (quality > VideoQuality::FullHD && !landscape)
         limit.transpose();
     if (source.width() > limit.width() || source.height() > limit.height())
         source.scale(limit, Qt::KeepAspectRatio);
-    return {source.width() & ~1, source.height() & ~1};
+    const QSize aligned(source.width() & ~1, source.height() & ~1);
+    return supportedPicture(quint32(aligned.width()), quint32(aligned.height())) ? aligned : QSize{};
 }
 
 QList<QByteArrayView> nalUnits(const QByteArray &data)

@@ -120,6 +120,32 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
     QObject::connect(sizes, &QActionGroup::triggered, resolution,
                      [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
 
+#ifdef Q_OS_MACOS
+    auto *hiDPI = addMenuAction(menu, QObject::tr("启用 HiDPI（Retina 清晰文字）"));
+    hiDPI->setObjectName("virtualDisplayHiDPI");
+    hiDPI->setCheckable(true);
+    menu->setToolTipsVisible(true);
+    // macOS 原生菜单通过菜单项显示提示文案。
+    auto *hiDPIInfo = addMenuAction(menu, QString{});
+    hiDPIInfo->setObjectName("virtualDisplayHiDPIInfo");
+    hiDPIInfo->setEnabled(false);
+    const auto refreshHiDPI = [hiDPI, hiDPIInfo] {
+        const auto size = virtualDisplayPreferredSize();
+        const bool supported = virtualDisplaySupportsHiDPI(size);
+        hiDPI->setChecked(virtualDisplayHiDPI());
+        hiDPI->setEnabled(supported);
+        const auto hint = supported
+            ? QObject::tr("当前将创建 %1 × %2 (2×) Retina 虚拟屏").arg(size.width() * 2).arg(size.height() * 2)
+            : QObject::tr("仅支持 ≤ 1920 × 1080 的分辨率（当前自动使用 1×）");
+        hiDPI->setToolTip(hint);
+        hiDPIInfo->setText(hint);
+    };
+    QObject::connect(hiDPI, &QAction::triggered, menu, setVirtualDisplayHiDPI);
+    QObject::connect(menu, &QMenu::aboutToShow, menu, refreshHiDPI);
+    QObject::connect(sizes, &QActionGroup::triggered, menu, refreshHiDPI);
+    refreshHiDPI();
+#endif
+
     menu->addSeparator()->setMenuRole(QAction::NoRole);
     auto *status = addMenuAction(menu, QString{});
     status->setEnabled(false);

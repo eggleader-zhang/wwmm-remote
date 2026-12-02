@@ -24,6 +24,8 @@ QByteArray portMessage(char op, quint16 port)
 
 int desktopVersion(const NearbyDevice &peer)
 {
+    if (peer.initialMediaPrefs)
+        return 22;
     if (peer.capsLockState)
         return 21;
     if (peer.cursorShape)
@@ -355,6 +357,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     codecProtocol_ = version >= 19;
     cursorShapeProtocol_ = version >= 20;
     capsLockProtocol_ = version >= 21;
+    initialMediaPrefsProtocol_ = version >= 22;
     captureCursor_ = !cursorProtocol_ || preferCursor_;
     macKeyboardProtocol_ = version >= 15 && withInput && localOS() == DesktopOS::windows && os == DesktopOS::macOS;
 }
@@ -439,7 +442,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
         codecProtocol_ = false;
         frameRateProtocol_ = false;
         rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = false;
-        capsLockProtocol_ = false;
+        capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
         macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
     }
@@ -475,6 +478,10 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
             if (codecProtocol_) {
                 formatLimit_ = localFormatLimit(false);
                 preferredFormat_ = qMin(initialFormat_.value_or(Hevc420), formatLimit_);
+            }
+            if (initialMediaPrefsProtocol_) {
+                qualityLimit_ = quality_ = initialQuality_.value_or(VideoQuality::FullHD);
+                frameRateLimit_ = frameRate_ = initialFrameRate_.value_or(videoFps);
             }
             appendMediaOptions(request);
             if (!control_->send(request))
@@ -675,12 +682,14 @@ void DesktopSession::handle(const QByteArray &data)
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool codecOffer = modern && data.size() == baseSize + 4 &&
-                            (data[baseSize] == 19 || data[baseSize] == 20 || data[baseSize] == 21) &&
+    const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 && data[baseSize] == 22;
+    const bool legacyCodecOffer = modern && data.size() == baseSize + 4 &&
+                                  data[baseSize] >= 19 && data[baseSize] <= 21;
+    const bool codecOffer = (initialMediaPrefsOffer || legacyCodecOffer) &&
                             quint8(data[baseSize + 1]) <= 1 && quint8(data[baseSize + 2]) <= Hevc444 &&
-                            quint8(data.back()) <= quint8(data[baseSize + 2]);
+                            quint8(data[baseSize + 3]) <= quint8(data[baseSize + 2]);
     const bool cursorShapeOffer = codecOffer && data[baseSize] >= 20;
-    const bool capsLockOffer = codecOffer && data[baseSize] == 21;
+    const bool capsLockOffer = codecOffer && data[baseSize] >= 21;
     const bool frameRateOffer = codecOffer || (cursorOptions && data[baseSize] == 18);
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
@@ -690,7 +699,11 @@ void DesktopSession::handle(const QByteArray &data)
          (!host_ && localOS() == DesktopOS::windows && quint8(data[3]) == quint8(DesktopOS::macOS)));
     const bool adaptiveOffer = cursorOffer || macKeysOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 14);
     const bool richOffer = adaptiveOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 13);
+    const auto requestedQuality = initialMediaPrefsOffer ? VideoQuality(qint8(data[baseSize + 4])) : VideoQuality::FullHD;
+    const int requestedFps = initialMediaPrefsOffer ? quint8(data[baseSize + 5]) : videoFps;
     if (data.size() < baseSize || (!richOffer && data.size() != baseSize) ||
+        (initialMediaPrefsOffer && (requestedQuality < VideoQuality::FullHD || requestedQuality > VideoQuality::UHD ||
+                                   !validFrameRate(requestedFps))) ||
         (controlOffer && quint8(data[3]) != quint8(DesktopOS::macOS) &&
          quint8(data[3]) != quint8(DesktopOS::windows)))
         return stop(tr("对方发送了无效的桌面消息。"));
@@ -709,9 +722,15 @@ void DesktopSession::handle(const QByteArray &data)
         rttProtocol_ = rttOffer;
         frameRateProtocol_ = frameRateOffer;
         codecProtocol_ = codecOffer;
+        initialMediaPrefsProtocol_ = initialMediaPrefsOffer;
         if (codecOffer) {
             formatLimit_ = qMin(localFormatLimit(true), Format(quint8(data[baseSize + 2])));
-            format_ = preferredFormat_ = qMin(formatLimit_, Format(quint8(data.back())));
+            format_ = preferredFormat_ = qMin(formatLimit_, Format(quint8(data[baseSize + 3])));
+        }
+        if (initialMediaPrefsOffer) {
+            // 首次创建虚拟屏和启动采集时直接使用协商值。
+            qualityLimit_ = quality_ = requestedQuality;
+            frameRateLimit_ = frameRate_ = requestedFps;
         }
         captureCursor_ = !cursorOffer || data[baseSize + 1] != 0;
         interactive_ = controlOffer;
@@ -727,6 +746,7 @@ void DesktopSession::handle(const QByteArray &data)
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
                frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
                cursorShapeOffer == cursorShapeProtocol_ && capsLockOffer == capsLockProtocol_ &&
+               initialMediaPrefsOffer == initialMediaPrefsProtocol_ &&
                (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
@@ -734,11 +754,14 @@ void DesktopSession::handle(const QByteArray &data)
             peerOS_ = DesktopOS(quint8(data[3]));
         if (codecOffer) {
             const auto limit = Format(quint8(data[baseSize + 2]));
-            if (limit > formatLimit_ || quint8(data.back()) != qMin(limit, preferredFormat_))
+            const auto preferred = Format(quint8(data[baseSize + 3]));
+            if (limit > formatLimit_ || preferred != qMin(limit, preferredFormat_))
                 return stop(tr("对方确认了未协商的视频格式。"));
             formatLimit_ = limit;
-            format_ = preferredFormat_ = Format(quint8(data.back()));
+            format_ = preferredFormat_ = preferred;
         }
+        if (initialMediaPrefsOffer && (requestedQuality != qualityLimit_ || requestedFps != frameRateLimit_))
+            return stop(tr("对方确认了未协商的画质或帧率。"));
         if (!startNetwork())
             return stop(tr("无法启动加密视频接收。"));
         retrying_ = false;
@@ -1120,7 +1143,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};
     rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = cursorUnavailable_ = false;
-    capsLockProtocol_ = false;
+    capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
     remoteCapsLock_.reset();
     macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
     displayReady_ = needDisplayIdr_ = listing_ = false;
@@ -1133,6 +1156,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     network_.reset();
     stats_ = {};
     if (!resume) {
+        initialQuality_.reset();
+        initialFrameRate_.reset();
         selected_.clear();
         peerName_.clear();
         interactive_ = false;

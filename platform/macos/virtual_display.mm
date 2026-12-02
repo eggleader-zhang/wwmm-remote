@@ -118,8 +118,8 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
             descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
             descriptor.maxPixelsWide = unsigned(qMax(config.width, fallback.width)) * pixelScale;
             descriptor.maxPixelsHigh = unsigned(qMax(config.height, fallback.height)) * pixelScale;
-            descriptor.sizeInMillimeters = CGSizeMake(config.width * millimetersPerPixel * pixelScale,
-                                                       config.height * millimetersPerPixel * pixelScale);
+            descriptor.sizeInMillimeters = CGSizeMake(config.width * millimetersPerPixel,
+                                                       config.height * millimetersPerPixel);
 
             auto *modes = [NSMutableArray<CGVirtualDisplayMode *> arrayWithCapacity:3];
             const auto addMode = [&](unsigned int width, unsigned int height, double refreshRate) {

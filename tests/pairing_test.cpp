@@ -10,6 +10,7 @@
 #include "release_version.h"
 #include "transfer_bar.h"
 #include "video_link.h"
+#include "virtual_display.h"
 #include <QApplication>
 #include <QAction>
 #include <QActionGroup>
@@ -462,6 +463,8 @@ struct DesktopTransportTest {
         // 离屏测试模拟双方已确认首帧，避免创建原生播放器。
         view.displayReady_ = share.displayReady_ = true;
     }
+
+    static TrustedChannel *control(const DesktopSession &session) { return session.control_; }
 };
 } // wwmm 命名空间
 
@@ -614,6 +617,7 @@ class PairTest : public QObject
         legacy.remove("fps");
         legacy.remove("cshape");
         legacy.remove("capslock");
+        legacy.remove("qinit");
         emit bus->resolved(index, "one", otherPort, legacy);
         QCOMPARE(find.devices().size(), 1);
         QVERIFY(!find.devices().first().rttProbe);
@@ -664,6 +668,7 @@ class PairTest : public QObject
         const auto key = QByteArray(32, 'b');
         auto fields = ads.first().fields;
         QCOMPARE(fields.value("capslock"), QStringLiteral("1"));
+        fields.remove("qinit");
         fields["pk"] = QString::fromLatin1(key.toHex());
         auto v20 = fields;
         v20.remove("capslock");
@@ -677,6 +682,36 @@ class PairTest : public QObject
         emit bus->resolved(link.interfaceIndex, "two", defaultProbePort + 1, fields);
         QVERIFY(!discovery.devicesByKey().value(key).capsLockState);
         QCOMPARE(discovery.devicesByKey().value(key).endpoint.port, defaultProbePort);
+    }
+
+    void discoveryInitialMediaPrefsHint()
+    {
+        const LanAddress link{QHostAddress("192.168.1.20"), 24, 4, "test"};
+        LanProbe probe([link] { return QList{link}; }, 0);
+        Discovery discovery(probe, QByteArray(32, 'a'), "本机", [](QObject *parent) { return new FakeDns(parent); });
+        const auto ads = DiscoveryTestAccess::advertisements(discovery, {link, defaultProbePort});
+        QCOMPARE(ads.size(), 1);
+        const auto key = QByteArray(32, 'b');
+        auto v22 = ads.first();
+        QCOMPARE(v22.fields.value("qinit"), QStringLiteral("1"));
+        v22.fields["pk"] = QString::fromLatin1(key.toHex());
+        v22.instance = "two";
+        ++v22.local.port;
+        auto v21 = v22;
+        v21.instance = "one";
+        v21.local.port = defaultProbePort;
+        v21.fields.remove("qinit");
+        const auto peer = [&] { return discovery.devicesByKey().value(key); };
+        DiscoveryTestAccess::resolve(discovery, v21);
+        QCOMPARE(peer().key, key);
+        QVERIFY(peer().capsLockState && !peer().initialMediaPrefs);
+        DiscoveryTestAccess::resolve(discovery, v22);
+        QVERIFY(peer().initialMediaPrefs);
+        QCOMPARE(peer().endpoint.port, v22.local.port);
+        v22.fields["qinit"] = "2";
+        DiscoveryTestAccess::resolve(discovery, v22);
+        QVERIFY(!peer().initialMediaPrefs);
+        QCOMPARE(peer().endpoint.port, v21.local.port);
     }
 
     void discoveryLinkAdvertisements_data()
@@ -1799,6 +1834,64 @@ class PairTest : public QObject
         shortLivedMenuBar.reset();
         QTRY_VERIFY(page->findChild<DevicesPanel *>());
     }
+
+    void macVirtualDisplayHiDPIMenu()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("控制中心");
+        QString error;
+        QVERIFY(node.store.open(error));
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        auto *hiDPI = panel.settingsMenu()->findChild<QAction *>("virtualDisplayHiDPI");
+        QVERIFY(hiDPI && hiDPI->isCheckable() && hiDPI->isVisible());
+        QCOMPARE(hiDPI->text(), QStringLiteral("启用 HiDPI（Retina 清晰文字）"));
+        QCOMPARE(hiDPI->menuRole(), QAction::NoRole);
+        auto *menu = qobject_cast<QMenu *>(hiDPI->parent());
+        QVERIFY(menu && menu->toolTipsVisible());
+        auto *hint = menu->findChild<QAction *>("virtualDisplayHiDPIInfo");
+        QVERIFY(hint && hint->isVisible() && !hint->isEnabled());
+        const auto actions = menu->actions();
+        const auto index = actions.indexOf(hiDPI);
+        QVERIFY(index > 0);
+        auto *resolution = actions.at(index - 1)->menu();
+        QVERIFY(resolution);
+        QCOMPARE(resolution->title(), QStringLiteral("虚拟屏分辨率"));
+        const auto selectSize = [resolution](QSize size) {
+            for (auto *action : resolution->actions()) {
+                if (action->data().toSize() == size) {
+                    action->trigger();
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        emit menu->aboutToShow();
+        QVERIFY(hiDPI->isEnabled() && !hiDPI->isChecked());
+        QCOMPARE(hiDPI->toolTip(), QStringLiteral("当前将创建 3840 × 2160 (2×) Retina 虚拟屏"));
+        QCOMPARE(hint->text(), hiDPI->toolTip());
+        hiDPI->trigger();
+        QVERIFY(hiDPI->isChecked() && virtualDisplayHiDPI());
+        QVERIFY(QSettings().value("desktop/virtualDisplayHiDPI").toBool());
+        for (const auto size : {QSize(1920, 1200), QSize(2560, 1440)}) {
+            QVERIFY(selectSize(size));
+            QCOMPARE(virtualDisplayPreferredSize(), size);
+            QVERIFY(hiDPI->isVisible() && !hiDPI->isEnabled() && hiDPI->isChecked());
+            QCOMPARE(hiDPI->toolTip(), QStringLiteral("仅支持 ≤ 1920 × 1080 的分辨率（当前自动使用 1×）"));
+            QCOMPARE(hint->text(), hiDPI->toolTip());
+            QVERIFY(virtualDisplayHiDPI());
+        }
+        QVERIFY(selectSize({1680, 1050}));
+        QVERIFY(hiDPI->isEnabled() && hiDPI->isChecked());
+        QCOMPARE(hiDPI->toolTip(), QStringLiteral("当前将创建 3360 × 2100 (2×) Retina 虚拟屏"));
+        QCOMPARE(hint->text(), hiDPI->toolTip());
+
+        setVirtualDisplayHiDPI(false);
+        emit menu->aboutToShow();
+        QVERIFY(hiDPI->isEnabled() && !hiDPI->isChecked());
+    }
 #endif
 
     void controlCenterViewMode()
@@ -2777,6 +2870,48 @@ class PairTest : public QObject
         QCOMPARE(accepted.size(), 1);
     }
 
+    void viewerQualityResolutionInfo()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        DesktopViewer dialog(nullptr, false, true);
+        auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
+        auto *popup = dialog.findChild<QWidget *>("controlCenterPopup");
+        QVERIFY(center && popup);
+        auto *info = popup->findChild<QLabel *>("qualityResolutionInfo");
+        auto *fourK = popup->findChild<QPushButton *>("quality4K");
+        QVERIFY(info && fourK && info->isHidden());
+        QCOMPARE(fourK->toolTip(), QStringLiteral("原画（最高 4K）"));
+        QList<DesktopDisplay> displays{{1, "主屏", {1920, 1200}, true, {}}, {2, "副屏", {2560, 1600}, false, {}}};
+        dialog.setDisplays(displays, 1);
+        QVERIFY(info->isHidden());
+        dialog.inputSurface()->setPictureSize({1920, 1200});
+        dialog.show();
+        center->click();
+        QTRY_VERIFY(info->isVisible());
+        QCOMPARE(info->text(), QStringLiteral("1920 × 1200 · 原画"));
+
+        dialog.setDisplays(displays, 2);
+        QCOMPARE(info->text(), QStringLiteral("1920 × 1200（源 2560 × 1600）"));
+        ConnectionStats stats;
+        stats.frameSize = {2558, 1598};
+        dialog.setConnectionStats(stats);
+        QCOMPARE(info->text(), QStringLiteral("2558 × 1598 · 原画"));
+        stats.frameSize.setHeight(1597);
+        dialog.setConnectionStats(stats);
+        QCOMPARE(info->text(), QStringLiteral("2558 × 1597（源 2560 × 1600）"));
+
+        displays[1].pixels = {2560, 1440};
+        dialog.setDisplays(displays, 2);
+        QCOMPARE(info->text(), QStringLiteral("2558 × 1597（源 2560 × 1440）"));
+        dialog.inputSurface()->setPictureSize({2560, 1440});
+        QCOMPARE(info->text(), QStringLiteral("2560 × 1440 · 原画"));
+        dialog.setDisplays({}, 0);
+        QCOMPARE(info->text(), QStringLiteral("2560 × 1440"));
+        dialog.inputSurface()->changeDisplay();
+        QVERIFY(info->isHidden() && info->text().isEmpty());
+    }
+
     void viewerRemoteCursorShape()
     {
         const IsolatedViewerSettings settings;
@@ -3480,6 +3615,103 @@ class PairTest : public QObject
         QCOMPARE(QSettings().value(key).toString(), QStringLiteral("1080p"));
         view.stop();
         QTRY_COMPARE(shareFirst.state(), DesktopSession::Idle);
+    }
+
+    void viewerInitialMediaPrefsReconnect()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        QList<QByteArray> reconnectRequests;
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        const auto peer = host.store.publicKey();
+        QVERIFY(viewer.store.remember(peer, host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const auto codecs = [] { return VideoCodecCapabilities{true, true, true, true}; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, codecs);
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, codecs);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        const DesktopDisplay display{1, "主屏", {2560, 1600}, true, "main"};
+        const auto connectPeer = [&] {
+            DesktopTransportTest::startUiSession(view, share, host.links.first(), peer, true, 22);
+        };
+
+        connectPeer();
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QVERIFY(share.supportsInitialMediaPrefs());
+        QCOMPARE(share.quality(), VideoQuality::FullHD);
+        QCOMPARE(share.frameRate(), videoFps);
+        QCOMPARE(share.codec(), VideoCodec::HEVC);
+        QCOMPARE(share.chroma(), VideoChroma::YUV420);
+        share.accept();
+        share.updateHostDisplays({display});
+        QTRY_COMPARE(view.displayId(), display.id);
+        QPointer<DesktopViewer> dialog(controls.viewer());
+        QVERIFY(dialog);
+        auto *qualities = dialog->sessionMenu()->findChild<QMenu *>("qualityMenu");
+        auto *rates = dialog->sessionMenu()->findChild<QMenu *>("frameRateMenu");
+        auto *formats = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
+        QVERIFY(qualities && rates && formats);
+        formats->actions().first()->trigger();
+        qualities->actions().at(1)->trigger();
+        rates->actions().last()->trigger();
+        QTRY_COMPARE(view.codec(), VideoCodec::H264);
+        QTRY_COMPARE(view.quality(), VideoQuality::QHD);
+        QTRY_COMPARE(view.frameRate(), 120);
+        QSettings saved;
+        saved.beginGroup(peerViewSettings(peer));
+        QCOMPARE(saved.value("quality").toString(), QStringLiteral("1440p"));
+        QCOMPARE(saved.value("frameRate").toInt(), 120);
+        QCOMPARE(saved.value("videoFormat").toString(), QStringLiteral("h264"));
+
+        share.interrupt(QStringLiteral("测试中断"));
+        QTRY_COMPARE(view.state(), DesktopSession::Interrupted);
+        QVERIFY(!view.supportsInitialMediaPrefs());
+        QCOMPARE(controls.viewer(), dialog.data());
+        connect(&share, &DesktopSession::changed, this, [&] {
+            if (share.state() == DesktopSession::Connecting)
+                connect(DesktopTransportTest::control(share), &TrustedChannel::message, &share,
+                        [&](const QByteArray &message) { reconnectRequests.append(message); });
+        });
+        QSignalSpy captureStarts(&share, &DesktopSession::displaySwitched);
+        QSignalSpy qualityChanges(&view, &DesktopSession::qualityChanged);
+        connectPeer();
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QCOMPARE(share.quality(), VideoQuality::QHD);
+        QCOMPARE(share.frameRate(), 120);
+        QCOMPARE(share.codec(), VideoCodec::H264);
+        share.accept();
+        QCOMPARE(share.state(), DesktopSession::Sharing);
+        share.updateHostDisplays({display});
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_COMPARE(view.displayId(), display.id);
+        QCOMPARE(controls.viewer(), dialog.data());
+        QVERIFY(view.supportsInitialMediaPrefs());
+        QCOMPARE(view.quality(), VideoQuality::QHD);
+        QCOMPARE(view.qualityLimit(), VideoQuality::QHD);
+        QCOMPARE(view.frameRate(), 120);
+        QCOMPARE(view.frameRateLimit(), 120);
+        QCOMPARE(view.codec(), VideoCodec::H264);
+        QVERIFY(qualities->actions().at(1)->isChecked() && rates->actions().last()->isChecked() &&
+                formats->actions().first()->isChecked());
+
+        // 确认同一 TLS 通道前面的媒体请求都已处理。
+        view.enableSound(true);
+        QTRY_VERIFY(share.peerSound());
+        QVERIFY(!reconnectRequests.isEmpty());
+        for (const auto &message : reconnectRequests)
+            QVERIFY(!message.startsWith('Q') && !message.startsWith('G') && !message.startsWith('E'));
+        QCOMPARE(captureStarts.size(), 1);
+        QVERIFY(qualityChanges.isEmpty());
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
     }
 
     void viewerStatsCornersAndTrend()

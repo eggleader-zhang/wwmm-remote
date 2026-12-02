@@ -56,6 +56,7 @@ class DesktopSession final : public QObject {
     bool extended() const { return extended_; }
 
     bool richMedia() const { return rich_; }
+    bool supportsInitialMediaPrefs() const { return initialMediaPrefsProtocol_; }
 
     VideoQuality quality() const { return quality_; }
     VideoQuality qualityLimit() const { return qualityLimit_; }
@@ -201,6 +202,9 @@ class DesktopSession final : public QObject {
     ConnectionStats stats_;
     bool host_ = false, received_ = false, rich_ = false, adaptive_ = false, retrying_ = false;
     bool usingDirectAccess_ = false;
+    bool initialMediaPrefsProtocol_ = false;
+    std::optional<VideoQuality> initialQuality_;
+    std::optional<int> initialFrameRate_;
     VideoQuality quality_ = VideoQuality::FullHD, qualityLimit_ = VideoQuality::FullHD;
     VideoQuality hardwareLimit_ = VideoQuality::UHD;
     AdaptiveResolution resolution_;

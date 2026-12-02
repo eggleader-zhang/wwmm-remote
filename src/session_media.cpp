@@ -6,7 +6,10 @@
 namespace wwmm {
 void DesktopSession::appendMediaOptions(QByteArray &message) const
 {
-    if (codecProtocol_) {
+    if (initialMediaPrefsProtocol_) {
+        message.append(char(22)).append(char(captureCursor_)).append(char(formatLimit_)).append(char(preferredFormat_))
+            .append(char(qualityLimit_)).append(char(frameRateLimit_));
+    } else if (codecProtocol_) {
         message.append(char(capsLockProtocol_ ? 21 : cursorShapeProtocol_ ? 20 : 19)).append(char(captureCursor_))
             .append(char(formatLimit_)).append(char(preferredFormat_));
     } else if (cursorProtocol_) {
@@ -202,8 +205,13 @@ void DesktopSession::resetCursorShapes()
 
 void DesktopSession::chooseQuality(VideoQuality quality)
 {
-    if (!rich_ || state_ != Viewing || !display_ || quality == qualityLimit_ ||
-        quality < VideoQuality::FullHD || quality > VideoQuality::UHD)
+    if (quality < VideoQuality::FullHD || quality > VideoQuality::UHD)
+        return;
+    if (state_ == Idle || state_ == Interrupted || state_ == Connecting) {
+        initialQuality_ = quality;
+        return;
+    }
+    if (!rich_ || state_ != Viewing || !display_ || quality == qualityLimit_)
         return;
     if (interactive_ && !adaptive_)
         sendInput(InputEvent{});
@@ -238,8 +246,13 @@ bool DesktopSession::reduceQuality()
 
 void DesktopSession::chooseFrameRate(int fps)
 {
-    if (state_ == Viewing && frameRateProtocol_ && validFrameRate(fps) &&
-        !control_->send(QByteArray("G") + char(fps)))
+    if (!validFrameRate(fps))
+        return;
+    if (state_ == Idle || state_ == Interrupted || state_ == Connecting) {
+        initialFrameRate_ = fps;
+        return;
+    }
+    if (state_ == Viewing && frameRateProtocol_ && !control_->send(QByteArray("G") + char(fps)))
         interrupt(tr("帧率设置连接已断开。"));
 }
 

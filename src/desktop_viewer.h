@@ -112,6 +112,8 @@ class DesktopViewer final : public QDialog {
     void updateFullscreenBall();
     void requestDisplay(quint64 id);
     void cycleDisplay(int step);
+    void openControlCenter(QWidget *anchor);
+    void updateQualityResolution();
     void updateTheme();
     void updateTabIcons();
     void updateStatus();
@@ -144,6 +146,7 @@ class DesktopViewer final : public QDialog {
     QAction *fit_, *original_, *fullScreen_, *fullscreenBallAction_, *sound_, *collaboration_, *monitoring_, *stats_;
     QMenu *shortcuts_ = nullptr;
     QList<DesktopDisplay> displayList_;
+    QSize frameSize_;
     int selectedTab_ = 0, signalBars_ = -1;
     DesktopOS peerOS_ = localOS();
     StatsCorner statsCorner_ = StatsCorner::TopLeft;

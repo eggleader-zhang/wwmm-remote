@@ -37,7 +37,7 @@ class DesktopControls final : public QWidget {
     friend struct DesktopTransportTest;
     struct Callbacks;
     void updateState();
-    void loadPeerVideoFormat();
+    void loadPeerInitialPreferences();
     void loadPeerMediaPreferences();
     void applyPendingPeerQuality();
     void savePeerPreference(const QString &name, const QVariant &value);
@@ -103,7 +103,7 @@ class DesktopControls final : public QWidget {
     std::optional<InputFocus> lastFocus_;
     std::optional<bool> lastCapsLock_;
     std::optional<VideoQuality> pendingPeerQuality_;
-    bool peerVideoFormatLoaded_ = false;
+    std::optional<int> pendingPeerFrameRate_;
     bool focusPending_ = false;
 };
 } // namespace wwmm

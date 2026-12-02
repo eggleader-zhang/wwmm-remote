@@ -1103,6 +1103,10 @@ class ControlCenterPopup final : public QWidget {
             qualities->addWidget(button, 1);
             bind({button, action, resolutionText(VideoQuality(action->data().toInt()))});
         }
+        qualityResolution_ = new QLabel(qualitySection_);
+        qualityResolution_->setObjectName("qualityResolutionInfo");
+        qualityResolution_->hide();
+        qualityLayout->addWidget(qualityResolution_);
         qualityNotice_ = new QLabel(qualitySection_);
         qualityNotice_->setObjectName("adaptiveQualityNotice");
         qualityNotice_->hide();
@@ -1291,6 +1295,22 @@ class ControlCenterPopup final : public QWidget {
         move(origin);
     }
 
+    void setQualityResolution(QSize frame, QSize source)
+    {
+        QString text;
+        if (!frame.isEmpty()) {
+            if (source.isEmpty())
+                text = tr("%1 × %2").arg(frame.width()).arg(frame.height());
+            else if (qAbs(frame.width() - source.width()) <= 2 && qAbs(frame.height() - source.height()) <= 2)
+                text = tr("%1 × %2 · 原画").arg(frame.width()).arg(frame.height());
+            else
+                text = tr("%1 × %2（源 %3 × %4）").arg(frame.width()).arg(frame.height())
+                           .arg(source.width()).arg(source.height());
+        }
+        qualityResolution_->setText(text);
+        qualityResolution_->setVisible(!text.isEmpty());
+    }
+
     void setAdaptiveQuality(VideoQuality limit, VideoQuality active)
     {
         qualityNotice_->setText(active < limit ? tr("当前自适应 %1").arg(resolutionText(active)) : QString{});
@@ -1325,7 +1345,7 @@ class ControlCenterPopup final : public QWidget {
             QLabel { color: %1; }
             QLabel#popupSectionTitle { color: %2; font-weight: 600; }
             QLabel#adaptiveQualityNotice { color: %2; padding-left: 4px; }
-            QLabel#frameRateFallbackNotice, QLabel#videoFormatFallbackNotice {
+            QLabel#qualityResolutionInfo, QLabel#frameRateFallbackNotice, QLabel#videoFormatFallbackNotice {
                 color: %2; padding-left: 4px; font-size: 11px; }
             QFrame#popupDivider { background: %3; }
             QWidget#popupSegments { background: %4; border-radius: 9px; }
@@ -1499,7 +1519,7 @@ class ControlCenterPopup final : public QWidget {
     QAction *stats_;
     QScrollArea *scroll_;
     QWidget *qualitySection_, *frameRateSection_, *videoFormatSection_;
-    QLabel *qualityNotice_, *frameRateNotice_, *videoFormatNotice_;
+    QLabel *qualityResolution_, *qualityNotice_, *frameRateNotice_, *videoFormatNotice_;
     QButtonGroup *cornerGroup_;
     QList<ActionControl> controls_;
     QList<PopupSwitch *> switches_;
@@ -1957,7 +1977,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     column_->insertWidget(0, header);
     connect(surface_, &InputWindow::keyboardReleaseRequested, this, [this] {
         if (isFullScreen())
-            popup_->open(fullscreenBall_->isVisible() ? static_cast<QWidget *>(fullscreenBall_) : nullptr);
+            openControlCenter(fullscreenBall_->isVisible() ? fullscreenBall_ : nullptr);
         else
             controlCenter_->setFocus(Qt::OtherFocusReason);
     });
@@ -1976,11 +1996,14 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     });
     quality_ = menu->addMenu(tr("最高画质"));
     quality_->setObjectName("qualityMenu");
+    quality_->setToolTipsVisible(true);
     auto *qualities = new QActionGroup(quality_);
     for (int i = 0; i < 3; ++i) {
         auto *action = quality_->addAction(QString{});
         action->setCheckable(true);
         action->setData(i);
+        if (VideoQuality(i) == VideoQuality::UHD)
+            action->setToolTip(tr("原画（最高 4K）"));
         qualities->addAction(action);
     }
     connect(quality_, &QMenu::triggered, this, [this](QAction *action) {
@@ -2106,7 +2129,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     connect(controlCenter_, &QPushButton::clicked, this, [this] {
         if (quickActionsPopup_)
             quickActionsPopup_->hide();
-        popup_->open(controlCenter_);
+        openControlCenter(controlCenter_);
     });
     if (quickActions_ && shortcuts_) {
         quickActionsPopup_ = new QuickActionsPopup(this, quickActions_, shortcuts_);
@@ -2120,7 +2143,7 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         if (popup_->isVisible())
             popup_->hide();
         else
-            popup_->open(fullscreenBall_);
+            openControlCenter(fullscreenBall_);
     });
     QObject *const observed[]{surface_, video_, offline, header_, quickActions_, controlCenter_,
                               fullscreenBall_, quickActionsPopup_, popup_, menu_};
@@ -2139,7 +2162,11 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         if (remoteCursors_->active && remoteCursors_->active->visible)
             setRemoteCursorShape(*remoteCursors_->active);
     });
-    connect(surface_, &InputWindow::pictureSizeChanged, this, &DesktopViewer::updateViewport);
+    connect(surface_, &InputWindow::pictureSizeChanged, this, [this] {
+        frameSize_ = surface_->pictureSize();
+        updateQualityResolution();
+        updateViewport();
+    });
     connect(layoutTimer, &QTimer::timeout, this, [this] {
         updateViewport();
         updateStatsOverlay();
@@ -2578,6 +2605,7 @@ void DesktopViewer::setDisplays(const QList<DesktopDisplay> &list, quint64 selec
         action->setChecked(action->data() == displayTabs_->tabData(selectedTab_));
     displays_->menuAction()->setVisible(!list.isEmpty());
     quality_->menuAction()->setEnabled(selected != 0);
+    updateQualityResolution();
 }
 
 void DesktopViewer::requestDisplay(quint64 id)
@@ -2591,6 +2619,17 @@ void DesktopViewer::cycleDisplay(int step)
     const int count = displayTabs_->count();
     const int index = (selectedTab_ + count + step) % count;
     requestDisplay(displayTabs_->tabData(index).toULongLong());
+}
+
+void DesktopViewer::openControlCenter(QWidget *anchor)
+{
+    updateQualityResolution();
+    popup_->open(anchor);
+}
+
+void DesktopViewer::updateQualityResolution()
+{
+    popup_->setQualityResolution(frameSize_, displayList_.value(selectedTab_).pixels);
 }
 
 void DesktopViewer::showQuality(VideoQuality limit, VideoQuality active)
@@ -3000,6 +3039,8 @@ void DesktopViewer::updateSessionTime()
 
 void DesktopViewer::setConnectionStats(const ConnectionStats &stats)
 {
+    frameSize_ = stats.frameSize.isEmpty() ? surface_->pictureSize() : stats.frameSize;
+    updateQualityResolution();
     if (stats.jitterMs)
         lastJitterMs_ = stats.jitterMs;
     if (stats.lossPercent)

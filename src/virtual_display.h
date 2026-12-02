@@ -34,6 +34,10 @@ VirtualDisplayMode virtualDisplayMode();
 void setVirtualDisplayMode(VirtualDisplayMode mode);
 QSize virtualDisplayPreferredSize();
 void setVirtualDisplayPreferredSize(QSize size);
+bool virtualDisplaySupportsHiDPI(QSize size);
+bool virtualDisplayHiDPI();
+void setVirtualDisplayHiDPI(bool enabled);
+bool effectiveVirtualDisplayHiDPI(QSize size, bool requested);
 
 VirtualDisplayDriverStatus virtualDisplayDriverStatus();
 bool installVirtualDisplayDriver(QString *error = nullptr);

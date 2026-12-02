@@ -955,44 +955,44 @@ void DesktopControls::refreshCursorShape()
     session_.sendCursorShape(*shape);
 }
 
-void DesktopControls::loadPeerVideoFormat()
-{
-    const auto key = session_.peerKey();
-    if (peerVideoFormatLoaded_ || key.isEmpty())
-        return;
-    peerVideoFormatLoaded_ = true;
-    QSettings settings;
-    const auto saved = settings.value(peerViewSettings(key) + QStringLiteral("/videoFormat"),
-                                      settings.value(legacyVideoFormatSetting)).toString();
-    for (const auto &format : videoFormatPreferences)
-        if (saved == QLatin1StringView(format.value)) {
-            session_.chooseVideoFormat(format.codec, format.chroma);
-            return;
-        }
-    session_.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
-}
-
-void DesktopControls::loadPeerMediaPreferences()
+void DesktopControls::loadPeerInitialPreferences()
 {
     const auto key = session_.peerKey();
     if (key.isEmpty())
         return;
     QSettings settings;
+    const auto legacyFormat = settings.value(legacyVideoFormatSetting);
     settings.beginGroup(peerViewSettings(key));
-    const auto saved = settings.value("quality").toString();
-    for (const auto &option : qualityPreferences)
-        if (saved == QLatin1StringView(option.value)) {
-            pendingPeerQuality_ = option.quality;
-            break;
-        }
+    const auto savedFormat = settings.value("videoFormat", legacyFormat).toString();
+    const auto format = std::ranges::find_if(videoFormatPreferences, [&savedFormat](const auto &option) {
+        return savedFormat == QLatin1StringView(option.value);
+    });
+    if (format != std::end(videoFormatPreferences))
+        session_.chooseVideoFormat(format->codec, format->chroma);
+    else
+        session_.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+
+    const auto savedQuality = settings.value("quality").toString();
+    const auto quality = std::ranges::find_if(qualityPreferences, [&savedQuality](const auto &option) {
+        return savedQuality == QLatin1StringView(option.value);
+    });
+    pendingPeerQuality_ = quality != std::end(qualityPreferences) ? std::optional(quality->quality) : std::nullopt;
     const int fps = settings.value("frameRate").toInt();
-    if (session_.frameRateProtocol() && validFrameRate(fps) && fps != session_.frameRateLimit())
-        session_.chooseFrameRate(fps);
+    pendingPeerFrameRate_ = validFrameRate(fps) ? std::optional(fps) : std::nullopt;
+    session_.chooseQuality(pendingPeerQuality_.value_or(VideoQuality::FullHD));
+    session_.chooseFrameRate(pendingPeerFrameRate_.value_or(videoFps));
+}
+
+void DesktopControls::loadPeerMediaPreferences()
+{
+    const auto fps = std::exchange(pendingPeerFrameRate_, std::nullopt);
+    if (session_.frameRateProtocol() && fps && *fps != session_.frameRateLimit())
+        session_.chooseFrameRate(*fps);
 }
 
 void DesktopControls::applyPendingPeerQuality()
 {
-    // 画质请求需要远端显示器 ID，每次连接只恢复一次。
+    // 旧版画质请求需要远端显示器 ID，每次连接只恢复一次。
     if (!session_.displayId())
         return;
     const auto saved = std::exchange(pendingPeerQuality_, std::nullopt);
@@ -1013,8 +1013,8 @@ void DesktopControls::updateState()
     const bool control = session_.interactive();
     const bool disconnected = s == DesktopSession::Idle || s == DesktopSession::Interrupted;
     if (disconnected) {
-        peerVideoFormatLoaded_ = false;
         pendingPeerQuality_.reset();
+        pendingPeerFrameRate_.reset();
     }
     if (s != DesktopSession::Sharing) {
         const bool wasSharing = bool(privacyBar_);
@@ -1043,8 +1043,7 @@ void DesktopControls::updateState()
         updateReconnect();
         break;
     case DesktopSession::Connecting:
-        // 握手发送媒体选项之前先读取本次连接设备的编码偏好。
-        loadPeerVideoFormat();
+        loadPeerInitialPreferences();
         label_->setText(tr("正在验证设备身份…"));
         if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
@@ -1085,9 +1084,12 @@ void DesktopControls::updateState()
             privacyBar_->show();
         break;
     case DesktopSession::Viewing:
-        loadPeerVideoFormat();
-        if (session_.state() == DesktopSession::Viewing)
+        if (session_.supportsInitialMediaPrefs()) {
+            pendingPeerQuality_.reset();
+            pendingPeerFrameRate_.reset();
+        } else {
             loadPeerMediaPreferences();
+        }
         if (session_.state() != DesktopSession::Viewing)
             return;
         label_->setText((control ? tr("正在控制 %1 的桌面。") : tr("正在查看 %1 的桌面。")).arg(name));
@@ -1138,7 +1140,12 @@ bool DesktopControls::startVirtualDisplay()
         return false;
     }
     const auto size = virtualDisplayPreferredSize();
-    const VirtualDisplayConfig config{size.width(), size.height(), session_.frameRate() >= 120 ? 120 : 60, false};
+#ifdef Q_OS_MACOS
+    const bool hiDPI = effectiveVirtualDisplayHiDPI(size, virtualDisplayHiDPI());
+#else
+    constexpr bool hiDPI = false;
+#endif
+    const VirtualDisplayConfig config{size.width(), size.height(), session_.frameRate() >= 120 ? 120 : 60, hiDPI};
     virtualDisplay_ = createVirtualDisplayController();
     if (!virtualDisplay_->create(config, &virtualDisplayError_)) {
         virtualDisplay_.reset();
@@ -1334,7 +1341,7 @@ void DesktopControls::startCapture()
         return;
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
     gate->clearCaptureFailures = captureFailures_ > 0;
-    const bool trackMotion = session_.quality() != VideoQuality::FullHD;
+    const bool trackMotion = session_.quality() >= VideoQuality::FullHD;
     capture_ = captureDesktop(
         [gate, send = std::move(send), trackMotion](QByteArray data, quint32 stamp, bool key) {
             if (!gate->captureActive)
@@ -1390,6 +1397,8 @@ void DesktopControls::openViewer()
         viewer_->setRemoteCapsLock(session_.remoteCapsLock());
         viewer_->inputSurface()->setMacKeyboard(session_.usesMacKeyboard());
         viewer_->showDesktop(session_.richMedia(), session_.frameRateProtocol());
+        viewer_->showQuality(session_.qualityLimit(), session_.quality());
+        viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
         viewer_->setPeerName(name);
         viewer_->setWindowTitle(title);
         updateConnectionStats();
@@ -1407,6 +1416,7 @@ void DesktopControls::openViewer()
     viewer_->setPeerOS(session_.peerOS());
     viewer_->setRemoteCapsLock(session_.remoteCapsLock());
     viewer_->setLocalCursorVisible(localCursor_->isChecked());
+    viewer_->showQuality(session_.qualityLimit(), session_.quality());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {
         if (session_.state() == DesktopSession::Interrupted)

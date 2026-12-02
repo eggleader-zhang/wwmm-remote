@@ -5,6 +5,7 @@ namespace wwmm {
 namespace {
 constexpr auto modeSetting = "desktop/virtualDisplayMode";
 constexpr auto sizeSetting = "desktop/virtualDisplayPreferredSize";
+constexpr auto hiDpiSetting = "desktop/virtualDisplayHiDPI";
 constexpr VirtualDisplayConfig defaults;
 constexpr QSize defaultSize(defaults.width, defaults.height);
 
@@ -57,5 +58,25 @@ QSize virtualDisplayPreferredSize()
 void setVirtualDisplayPreferredSize(QSize size)
 {
     QSettings().setValue(sizeSetting, preferredSizeOrDefault(size));
+}
+
+bool virtualDisplaySupportsHiDPI(QSize size)
+{
+    return !size.isEmpty() && size.width() <= 3840 / 2 && size.height() <= 2160 / 2;
+}
+
+bool virtualDisplayHiDPI()
+{
+    return QSettings().value(hiDpiSetting, false).toBool();
+}
+
+void setVirtualDisplayHiDPI(bool enabled)
+{
+    QSettings().setValue(hiDpiSetting, enabled);
+}
+
+bool effectiveVirtualDisplayHiDPI(QSize size, bool requested)
+{
+    return requested && virtualDisplaySupportsHiDPI(size);
 }
 } // 命名空间 wwmm

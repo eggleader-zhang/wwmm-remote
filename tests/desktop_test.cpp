@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <random>
 #include <thread>
@@ -375,7 +376,8 @@ struct DesktopTransportTest final : VideoLink {
     }
 #endif
 
-    static bool startViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput)
+    static bool startViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput,
+                            bool exchangeVideo = false)
     {
 #ifdef Q_OS_UNIX
         if (host.probe.endpoints().isEmpty()) {
@@ -387,9 +389,15 @@ struct DesktopTransportTest final : VideoLink {
             auto *client = new LocalSocket(&viewer.session);
             if (!server->adopt(stream.fd[0]) || !client->adopt(stream.fd[1]))
                 return false;
-            const auto media = [](bool sending, QObject *parent) {
+            auto datagrams = std::make_shared<SocketPair>();
+            if (exchangeVideo && ::socketpair(AF_UNIX, SOCK_DGRAM, 0, datagrams->fd) != 0)
+                return false;
+            const auto media = [datagrams](bool sending, QObject *parent) {
                 auto *link = new DesktopTransportTest(sending, parent);
-                link->send = [](const QByteArray &) { return true; };
+                if (datagrams->fd[0] >= 0)
+                    link->useLocalDatagrams(datagrams->fd[sending ? 0 : 1]);
+                else
+                    link->send = [](const QByteArray &) { return true; };
                 return link;
             };
             factory(viewer.session, media);
@@ -403,6 +411,7 @@ struct DesktopTransportTest final : VideoLink {
 #else
         Q_UNUSED(version);
         Q_UNUSED(host);
+        Q_UNUSED(exchangeVideo);
 #endif
         viewer.session.view(peer, withInput);
         return true;
@@ -489,6 +498,16 @@ class DesktopTest final : public QObject
         QSettings settings;
         QCOMPARE(virtualDisplayMode(), VirtualDisplayMode::AutoWhenEmpty);
         QCOMPARE(virtualDisplayPreferredSize(), QSize(1920, 1080));
+        QVERIFY(!virtualDisplayHiDPI());
+
+        constexpr auto hiDpiKey = "desktop/virtualDisplayHiDPI";
+        for (const bool enabled : {true, false}) {
+            setVirtualDisplayHiDPI(enabled);
+            QCOMPARE(virtualDisplayHiDPI(), enabled);
+            QVERIFY(settings.contains(hiDpiKey));
+            QCOMPARE(settings.value(hiDpiKey).toBool(), enabled);
+        }
+        settings.remove(hiDpiKey);
 
         for (const auto mode : {VirtualDisplayMode::AlwaysOnShare, VirtualDisplayMode::Disabled,
                                 VirtualDisplayMode::AutoWhenEmpty}) {
@@ -508,6 +527,34 @@ class DesktopTest final : public QObject
             QCOMPARE(settings.value("desktop/virtualDisplayPreferredSize").toSize(), size);
         }
         settings.remove("desktop/virtualDisplayPreferredSize");
+    }
+
+    void virtualDisplayHiDPISupport_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<bool>("supported");
+        QTest::newRow("hd") << QSize(1920, 1080) << true;
+        QTest::newRow("1600x900") << QSize(1600, 900) << true;
+        QTest::newRow("1440x900") << QSize(1440, 900) << true;
+        QTest::newRow("1680x1050") << QSize(1680, 1050) << true;
+        QTest::newRow("qhd") << QSize(2560, 1440) << false;
+        QTest::newRow("1920x1200") << QSize(1920, 1200) << false;
+        QTest::newRow("over-wide") << QSize(1921, 1080) << false;
+        QTest::newRow("over-tall") << QSize(1920, 1081) << false;
+        QTest::newRow("zero-width") << QSize(0, 1080) << false;
+        QTest::newRow("zero-height") << QSize(1920, 0) << false;
+        QTest::newRow("negative") << QSize(1920, -1) << false;
+        QTest::newRow("invalid") << QSize{} << false;
+        QTest::newRow("maximum-width") << QSize(std::numeric_limits<int>::max(), 1080) << false;
+    }
+
+    void virtualDisplayHiDPISupport()
+    {
+        QFETCH(QSize, size);
+        QFETCH(bool, supported);
+        QCOMPARE(virtualDisplaySupportsHiDPI(size), supported);
+        QCOMPARE(effectiveVirtualDisplayHiDPI(size, true), supported);
+        QVERIFY(!effectiveVirtualDisplayHiDPI(size, false));
     }
 
     void virtualDisplayInvalidSize_data()
@@ -2146,6 +2193,19 @@ class DesktopTest final : public QObject
         QCOMPARE(tier, VideoQuality::FullHD);
     }
 
+    void desktopSizeTiers()
+    {
+        QCOMPARE(desktopSize({1920, 1200}, VideoQuality::HD), QSize(1280, 800));
+        QCOMPARE(desktopSize({1920, 1200}, VideoQuality::FullHD), QSize(1920, 1200));
+        QCOMPARE(desktopSize({2560, 1600}, VideoQuality::QHD), QSize(2560, 1600));
+        QCOMPARE(desktopSize({3840, 2160}, VideoQuality::QHD), QSize(2560, 1440));
+        QCOMPARE(desktopSize({2160, 3840}, VideoQuality::QHD), QSize(1440, 2560));
+        QCOMPARE(desktopSize({3840, 2400}, VideoQuality::UHD), QSize(3456, 2160));
+        QCOMPARE(desktopSize({2160, 3840}, VideoQuality::UHD), QSize(2160, 3840));
+        QCOMPARE(desktopSize({1919, 1199}, VideoQuality::FullHD), QSize(1918, 1198));
+        QVERIFY(desktopSize({0, 1200}, VideoQuality::FullHD).isEmpty());
+    }
+
     void frameRateBitrates()
     {
         for (int fps : {-1, 0, 24, 59, 90, 121, 240})
@@ -2568,6 +2628,164 @@ class DesktopTest final : public QObject
             QVERIFY(!session->supportsCapsLockState());
             QVERIFY(!session->remoteCapsLock().has_value());
         }
+    }
+
+    void initialMediaPrefsNegotiation_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<bool>("withInput");
+        QTest::addColumn<VideoQuality>("requestedQuality");
+        QTest::addColumn<int>("requestedFps");
+        QTest::newRow("v22-control") << 22 << true << VideoQuality::QHD << 120;
+        QTest::newRow("v22-view-only") << 22 << false << VideoQuality::UHD << 30;
+        QTest::newRow("v22-explicit-defaults") << 22 << true << VideoQuality::FullHD << videoFps;
+        QTest::newRow("v21-fallback") << 21 << true << VideoQuality::QHD << 120;
+    }
+
+    void initialMediaPrefsNegotiation()
+    {
+        QFETCH(int, version);
+        QFETCH(bool, withInput);
+        QFETCH(VideoQuality, requestedQuality);
+        QFETCH(int, requestedFps);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const bool negotiated = version == 22;
+        const auto quality = negotiated ? requestedQuality : VideoQuality::FullHD;
+        const int fps = negotiated ? requestedFps : videoFps;
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        QList<QByteArray> requests;
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.capsLockState = true;
+        peer.initialMediaPrefs = negotiated;
+        auto &view = viewer.session, &share = host.session;
+        connect(&share, &DesktopSession::changed, this, [&] {
+            if (share.state() == DesktopSession::Connecting)
+                connect(DesktopTransportTest::control(share), &TrustedChannel::message, &share,
+                        [&](const QByteArray &message) { requests.append(message); });
+        });
+
+        if (requestedQuality == VideoQuality::FullHD) {
+            view.chooseQuality(VideoQuality::QHD);
+            view.chooseFrameRate(120);
+            connect(&view, &DesktopSession::changed, this, [&] {
+                if (view.state() == DesktopSession::Connecting) {
+                    view.chooseQuality(requestedQuality);
+                    view.chooseFrameRate(requestedFps);
+                }
+            });
+        } else {
+            view.chooseQuality(requestedQuality);
+            view.chooseFrameRate(requestedFps);
+        }
+        view.chooseQuality(VideoQuality::HD);
+        view.chooseQuality(VideoQuality(3));
+        view.chooseFrameRate(90);
+
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, version, withInput, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QVERIFY(!requests.isEmpty());
+        const int baseSize = withInput ? 4 : 3;
+        QByteArray options(4, '\0');
+        options[0] = char(version);
+        options[1] = 1;
+        if (negotiated)
+            options.append(char(quality)).append(char(fps));
+        QCOMPARE(requests.first().at(0), withInput ? 'c' : 'v');
+        QCOMPARE(requests.first().mid(baseSize), options);
+        QCOMPARE(share.quality(), quality);
+        QCOMPARE(share.frameRate(), fps);
+
+        QSignalSpy replies(DesktopTransportTest::control(view), &TrustedChannel::message);
+        QSignalSpy displays(&share, &DesktopSession::displaySwitched);
+        QSignalSpy bitrates(&share, &DesktopSession::bitrateChanged);
+        share.accept();
+        QCOMPARE(share.state(), DesktopSession::Sharing);
+        QCOMPARE(share.quality(), quality);
+        QCOMPARE(share.frameRate(), fps);
+        share.updateHostDisplays({{1, "Main", {3840, 2160}, true, "main"}});
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_COMPARE(view.displayId(), 1u);
+        QVERIFY(!replies.isEmpty());
+        const auto reply = replies.first().first().toByteArray();
+        QCOMPARE(reply.at(0), withInput ? 'a' : 'y');
+        QCOMPARE(reply.mid(baseSize), options);
+        for (auto *session : {&view, &share}) {
+            QCOMPARE(session->supportsInitialMediaPrefs(), negotiated);
+            QVERIFY(session->supportsCapsLockState() && session->supportsCursorShape());
+            QCOMPARE(session->quality(), quality);
+            QCOMPARE(session->qualityLimit(), quality);
+            QCOMPARE(session->frameRate(), fps);
+            QCOMPARE(session->frameRateLimit(), fps);
+        }
+        if (quality != VideoQuality::FullHD || fps != videoFps) {
+            QTRY_COMPARE(bitrates.size(), 1);
+            QCOMPARE(bitrates.first().first().toInt(), qualityBitrate(quality, fps));
+        }
+
+        QSignalSpy frames(&view, &DesktopSession::frame);
+        const auto picture = fixture();
+        share.sendFrame(picture, rtpTime(videoClockUs()), true);
+        QTRY_COMPARE(frames.size(), 1);
+        QCOMPARE(nalUnits(frames.first().first().toByteArray()), nalUnits(picture));
+        view.picturePresented();
+        // 等待同一通道后发的声音消息，确认首帧前后的请求都已收到。
+        view.enableSound(true);
+        QTRY_VERIFY(share.peerSound());
+        QCOMPARE(displays.size(), 1);
+        for (const auto &message : requests)
+            QVERIFY(!message.startsWith('Q') && !message.startsWith('G'));
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QVERIFY(!share.supportsInitialMediaPrefs() && !view.supportsInitialMediaPrefs());
+    }
+
+    void rejectsInvalidInitialMediaPrefsReply_data()
+    {
+        QTest::addColumn<QByteArray>("options");
+        QTest::addColumn<QString>("reason");
+        const auto invalid = QStringLiteral("对方发送了无效的桌面消息。");
+        const auto unnegotiated = QStringLiteral("对方确认了未协商的画质或帧率。");
+        QTest::newRow("missing-fps") << QByteArray::fromHex("1601000001") << invalid;
+        QTest::newRow("720p") << QByteArray::fromHex("16010000ff78") << invalid;
+        QTest::newRow("over-4k") << QByteArray::fromHex("160100000378") << invalid;
+        QTest::newRow("invalid-fps") << QByteArray::fromHex("16010000015a") << invalid;
+        QTest::newRow("invalid-format") << QByteArray::fromHex("160100010178") << invalid;
+        QTest::newRow("different-quality") << QByteArray::fromHex("160100000278") << unnegotiated;
+        QTest::newRow("different-fps") << QByteArray::fromHex("16010000013c") << unnegotiated;
+        QTest::newRow("unexpected-v21") << QByteArray::fromHex("15010000") << QStringLiteral("桌面请求状态已改变。");
+    }
+
+    void rejectsInvalidInitialMediaPrefsReply()
+    {
+        QFETCH(QByteArray, options);
+        QFETCH(QString, reason);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.initialMediaPrefs = true;
+        auto &view = viewer.session, &share = host.session;
+        view.chooseQuality(VideoQuality::QHD);
+        view.chooseFrameRate(120);
+        QSignalSpy notices(&view, &DesktopSession::notice);
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 22, false));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        const auto reply = QByteArray::fromHex("790dab") + options;
+        QVERIFY(DesktopTransportTest::control(share)->send(reply));
+        QTRY_COMPARE(view.state(), DesktopSession::Idle);
+        QVERIFY(!notices.isEmpty());
+        QCOMPARE(notices.last().first().toString(), reason);
+        QVERIFY(!view.supportsInitialMediaPrefs());
     }
 
     void videoFormatPreferenceSurvivesReconnect()
@@ -3519,7 +3737,7 @@ class DesktopTest final : public QObject
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
                                    [&](auto info) { endpointInfo = info; });
         QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, 21u);
+        QCOMPARE(endpointInfo->desktopVersion, 22u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());
@@ -3536,6 +3754,7 @@ class DesktopTest final : public QObject
             QVERIFY(session->supportsRttProbe() && session->frameRateProtocol() && session->codecProtocol());
             QVERIFY(session->supportsCursorShape() && session->canSyncCursorShape());
             QVERIFY(session->supportsCapsLockState());
+            QVERIFY(session->supportsInitialMediaPrefs());
             QVERIFY(session->supportsHevc() && session->supportsChroma444());
             QCOMPARE(session->codec(), VideoCodec::HEVC);
         }
