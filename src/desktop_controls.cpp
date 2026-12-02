@@ -14,6 +14,9 @@
 #include "transfer_bar.h"
 #include "video_packets.h"
 #include "virtual_display.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/rdp_sign_in.h"
+#endif
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -518,6 +521,26 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     cursorTimer_.setTimerType(Qt::PreciseTimer);
     connect(&cursorTimer_, &QTimer::timeout, this, &DesktopControls::refreshCursorShape);
     setObjectName("desktopSessionStatus");
+#ifdef Q_OS_WIN
+    connect(&session, &DesktopSession::windowsSignInRequired, this, [this](const QHostAddress &peer, quint16 port) {
+        if (windowsSignIn_)
+            return;
+        auto *dialog = new WindowsSignInDialog(session_.peerName(), peer, port, window());
+        windowsSignIn_ = dialog;
+        connect(dialog, &QDialog::rejected, this, [this] { session_.stop(tr("已取消 Windows 登录。")); });
+        connect(dialog, &WindowsSignInDialog::signInConnectionLost, &session_, &DesktopSession::interrupt);
+        connect(dialog, &WindowsSignInDialog::desktopReady, this, [this] {
+            if (viewer_) {
+                viewer_->setAttribute(Qt::WA_ShowWithoutActivating, false);
+                viewer_->raise();
+                viewer_->activateWindow();
+                viewer_->focusVideo();
+            }
+        });
+        dialog->show();
+        dialog->raise();
+    });
+#endif
     setAttribute(Qt::WA_StyledBackground);
     setStyleSheet(QStringLiteral(R"(
         QWidget#desktopSessionStatus {
@@ -843,6 +866,15 @@ void DesktopControls::updateConnectionStats()
 
 void DesktopControls::endMedia(bool keepViewer)
 {
+#ifdef Q_OS_WIN
+    if (auto *dialog = windowsSignIn_.data()) {
+        windowsSignIn_.clear();
+        dialog->disconnect(this);
+        dialog->disconnect(&session_);
+        dialog->hide();
+        dialog->deleteLater();
+    }
+#endif
     closeSound();
     retireMedia();
     captureFailures_ = 0;
@@ -1068,6 +1100,9 @@ void DesktopControls::updateState()
         label_->setText(tr("等待 %1 同意桌面请求…").arg(name));
         if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
+        break;
+    case DesktopSession::WindowsSignIn:
+        label_->setText(tr("等待 Windows 登录并解锁被控桌面…"));
         break;
     case DesktopSession::Requested: {
         label_->setText(
@@ -1508,6 +1543,14 @@ void DesktopControls::openViewer()
     }
     connect(viewer_, &QDialog::finished, this, [this] { session_.stop(); });
     updateConnectionStats();
+#ifdef Q_OS_WIN
+    if (windowsSignIn_ && windowsSignIn_->isVisible()) {
+        viewer_->setAttribute(Qt::WA_ShowWithoutActivating);
+        viewer_->show();
+        windowsSignIn_->raise();
+        return;
+    }
+#endif
     viewer_->show();
     if (control)
         viewer_->focusVideo();
@@ -1557,6 +1600,10 @@ void DesktopControls::startPlayer(decltype(&playDesktop) createPlayer)
                     ui->session_.picturePresented();
                     if (ui->viewer_ && ui->session_.state() == DesktopSession::Viewing) {
                         ui->viewer_->pictureShown();
+#ifdef Q_OS_WIN
+                        if (ui->windowsSignIn_)
+                            ui->windowsSignIn_->desktopPresented();
+#endif
                         if (ui->session_.interactive())
                             ui->viewer_->inputSurface()->presented();
                         ui->viewerHasPicture_ = true;

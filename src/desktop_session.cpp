@@ -1,6 +1,9 @@
 #include "desktop_session.h"
 #include "video_link.h"
 #include "video_packets.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/rdp_session.h"
+#endif
 #include <algorithm>
 #include <utility>
 #include <QThread>
@@ -24,6 +27,8 @@ QByteArray portMessage(char op, quint16 port)
 
 int desktopVersion(const NearbyDevice &peer)
 {
+    if (peer.windowsSignIn)
+        return 23;
     if (peer.initialMediaPrefs)
         return 22;
     if (peer.capsLockState)
@@ -189,6 +194,9 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
                                QObject *parent, std::function<VideoCodecCapabilities()> probeCodecs)
     : QObject(parent), probe_(probe), store_(store), allowInput_(std::move(allowInput)), data_(store, this)
 {
+#ifdef Q_OS_WIN
+    windowsSignInPort_ = windowsDesktopSignInPort;
+#endif
     capabilityProbe_.setFuture(QtConcurrent::run(std::move(probeCodecs)));
     connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
         if (installing_ || state_ != Idle || store_.peers().isEmpty() || !probe_.receiving() || !probe_.links().contains(link) ||
@@ -358,6 +366,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     cursorShapeProtocol_ = version >= 20;
     capsLockProtocol_ = version >= 21;
     initialMediaPrefsProtocol_ = version >= 22;
+    windowsSignInProtocol_ = version >= 23 && withInput && os == DesktopOS::windows && bool(windowsSignInPort_);
     captureCursor_ = !cursorProtocol_ || preferCursor_;
     macKeyboardProtocol_ = version >= 15 && withInput && localOS() == DesktopOS::windows && os == DesktopOS::macOS;
 }
@@ -442,7 +451,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
         codecProtocol_ = false;
         frameRateProtocol_ = false;
         rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = false;
-        capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
+        capsLockProtocol_ = initialMediaPrefsProtocol_ = windowsSignInProtocol_ = false;
         macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
     }
@@ -631,6 +640,16 @@ void DesktopSession::handle(const QByteArray &data)
     if (data.isEmpty() || data == "K")
         return;
     const char op = data[0];
+    if (op == 'w' && windowsSignInProtocol_ && !host_ && state_ == Waiting && interactive_ && data.size() == 3) {
+        const auto port = qFromBigEndian<quint16>(data.constData() + 1);
+        if (!port)
+            return stop(tr("对方的 Windows 远程桌面端口无效。"));
+        setState(WindowsSignIn);
+        // The authenticated TCP peer supplies only its listener port, never a redirect address.
+        if (state_ == WindowsSignIn)
+            emit windowsSignInRequired(remote_.address, port);
+        return;
+    }
     if (op == 'O') {
         if (capsLockProtocol_ && state_ == Viewing && interactive_ && data.size() == 2 && quint8(data[1]) <= 1) {
             remoteCapsLock_ = data[1] != 0;
@@ -663,7 +682,7 @@ void DesktopSession::handle(const QByteArray &data)
     }
     if (data == "X")
         return stop(tr("对方已结束本次桌面会话。"));
-    if (data == "D" && adaptive_ && (state_ == Viewing || state_ == Sharing || state_ == Waiting))
+    if (data == "D" && adaptive_ && (state_ == Viewing || state_ == Sharing || state_ == Waiting || state_ == WindowsSignIn))
         return interrupt(tr("对方的局域网连接已中断。"));
     if (data == "N")
         return stop(tr("对方拒绝了本次桌面请求。"));
@@ -682,7 +701,9 @@ void DesktopSession::handle(const QByteArray &data)
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 && data[baseSize] == 22;
+    const bool windowsSignInOffer = modern && controlOffer && data.size() == baseSize + 6 &&
+            data[baseSize] == 23 && quint8(data[3]) == quint8(DesktopOS::windows) && bool(windowsSignInPort_);
+    const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 && (data[baseSize] == 22 || windowsSignInOffer);
     const bool legacyCodecOffer = modern && data.size() == baseSize + 4 &&
                                   data[baseSize] >= 19 && data[baseSize] <= 21;
     const bool codecOffer = (initialMediaPrefsOffer || legacyCodecOffer) &&
@@ -723,6 +744,7 @@ void DesktopSession::handle(const QByteArray &data)
         frameRateProtocol_ = frameRateOffer;
         codecProtocol_ = codecOffer;
         initialMediaPrefsProtocol_ = initialMediaPrefsOffer;
+        windowsSignInProtocol_ = windowsSignInOffer;
         if (codecOffer) {
             formatLimit_ = qMin(localFormatLimit(true), Format(quint8(data[baseSize + 2])));
             format_ = preferredFormat_ = qMin(formatLimit_, Format(quint8(data[baseSize + 3])));
@@ -736,17 +758,23 @@ void DesktopSession::handle(const QByteArray &data)
         interactive_ = controlOffer;
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[3]));
-        if (store_.allowsDirectAccess(selected_)) {
-            usingDirectAccess_ = true;
-            startSharing(false);
-        } else {
-            setState(Requested);
+        if (windowsSignInProtocol_) {
+            const auto port = windowsSignInPort_();
+            if (!port)
+                return stop(tr("无法确定当前 Windows 登录会话的状态。"));
+            if (*port) {
+                if (!control_->send(portMessage('w', *port)))
+                    return interrupt(tr("Windows 登录请求连接已断开。"));
+                setState(WindowsSignIn);
+                return;
+            }
         }
-    } else if (!host_ && state_ == Waiting && modern == extended_ && richOffer == rich_ && adaptiveOffer == adaptive_ &&
+        authorizeDesktopRequest();
+    } else if (!host_ && (state_ == Waiting || state_ == WindowsSignIn) && modern == extended_ && richOffer == rich_ && adaptiveOffer == adaptive_ &&
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
                frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
                cursorShapeOffer == cursorShapeProtocol_ && capsLockOffer == capsLockProtocol_ &&
-               initialMediaPrefsOffer == initialMediaPrefsProtocol_ &&
+               initialMediaPrefsOffer == initialMediaPrefsProtocol_ && windowsSignInOffer == windowsSignInProtocol_ &&
                (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
@@ -768,6 +796,16 @@ void DesktopSession::handle(const QByteArray &data)
         setState(Viewing);
     } else
         stop(tr("桌面请求状态已改变。"));
+}
+
+void DesktopSession::authorizeDesktopRequest()
+{
+    if (store_.allowsDirectAccess(selected_)) {
+        usingDirectAccess_ = true;
+        startSharing(false);
+    } else {
+        setState(Requested);
+    }
 }
 
 void DesktopSession::accept(bool rememberDevice)
@@ -1065,7 +1103,14 @@ void DesktopSession::check()
         return stop(tr("本次桌面请求已超时。"));
     if (state_ == Connecting)
         return;
-    if (lastSeen_.elapsed() > (interactive_ ? 4500 : 14000))
+    if (state_ == WindowsSignIn) {
+        if (stateClock_.elapsed() > 180000)
+            return stop(tr("Windows 登录已超时，请重新连接。"));
+        // Only an unlocked desktop in the host process's own Windows session can resume sharing.
+        if (host_ && windowsSignInPort_() == 0)
+            return authorizeDesktopRequest();
+    }
+    if (state_ != WindowsSignIn && lastSeen_.elapsed() > (interactive_ ? 4500 : 14000))
         return interrupt(tr("局域网桌面连接已超时。"));
     if (keepalive_.elapsed() >= (interactive_ ? 900 : 2500)) {
         if (!control_->send("K"))
@@ -1143,7 +1188,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};
     rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = cursorUnavailable_ = false;
-    capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
+    capsLockProtocol_ = initialMediaPrefsProtocol_ = windowsSignInProtocol_ = false;
     remoteCapsLock_.reset();
     macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
     displayReady_ = needDisplayIdr_ = listing_ = false;

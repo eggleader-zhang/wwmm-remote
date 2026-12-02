@@ -125,6 +125,9 @@ def main():
                      "libSRTP-LICENSE", "Opus-LICENSE", f"qtbase-{QT_VERSION}.spdx"]:
             require_file(notices / name)
         install_license_files(notices)
+        if windows:
+            require_file(notices / f"qtactiveqt-{QT_VERSION}.spdx")
+            require_file(notices / "Qt-ActiveQt-BSD-3-Clause.txt")
         helper = (stage / "wwmm-update.exe" if windows else stage / f"{APP}.app/Contents/Helpers/wwmm-update")
         helper.parent.mkdir(exist_ok=True)
         goenv = dict(os.environ, CGO_ENABLED="0", GOOS="windows" if windows else "darwin",

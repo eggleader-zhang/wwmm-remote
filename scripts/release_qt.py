@@ -10,6 +10,9 @@ ROOT = "https://download.qt.io/online/qtsdkrepository"
 MAC_KIT = "mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64"
 WIN_KIT = "windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64"
 WIN_BASE = "6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+WIN_ACTIVEQT = (f"{WIN_KIT.rsplit('/', 1)[0]}/qt.qt6.6121.addons.qtactiveqt.win64_msvc2022_64/"
+                + WIN_BASE.replace("qtbase-", "qtactiveqt-"))
+ACTIVEQT_SHA256 = "1bf232857965d6c868b007cfe07fcbaeebc65e629f7157cbe4ecaa2fd7218c3d"
 MAC_BASE = "6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z"
 
 SDK = {
@@ -42,6 +45,9 @@ def install_sdk(target, directory):
     if os.name == "nt":
         seven_zip = shutil.which("7z") or str(Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe")
         subprocess.run([seven_zip, "x", "-y", "-bso0", "-bsp0", f"-o{kit}", archive], check=True)
+        activeqt = directory / f"qt-activeqt-{VERSION}.7z"
+        download(f"{ROOT}/{WIN_ACTIVEQT}", activeqt, ACTIVEQT_SHA256)
+        subprocess.run([seven_zip, "x", "-y", "-bso0", "-bsp0", f"-o{kit}", activeqt], check=True)
     else:
         subprocess.run(["/usr/bin/tar", "-xf", archive, "-C", kit], check=True)
     # Extracted SDKs can carry paths from the Qt build machine. Keep host tools relocatable.
@@ -53,3 +59,10 @@ def install_license_files(notices):
     for name, digest in LICENSES.items():
         download(f"https://raw.githubusercontent.com/qt/qtbase/v{VERSION}/LICENSES/{name}",
                  notices / f"Qt-{name}", digest)
+    if os.name == "nt":
+        license_file = notices / "Qt-ActiveQt-BSD-3-Clause.txt"
+        download(f"https://raw.githubusercontent.com/qt/qtactiveqt/v{VERSION}/LICENSES/BSD-3-Clause.txt",
+                 license_file, "9f0490f18656c6f2435bd14f603ef0c96434d1825615363dce43abb42ed1dcce")
+        notice = license_file.read_text(encoding="utf-8").replace(
+            "Copyright (c) <year> <owner>.", "Copyright (C) The Qt Company Ltd. and other contributors.")
+        license_file.write_text(notice, encoding="utf-8")

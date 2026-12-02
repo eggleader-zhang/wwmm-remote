@@ -15,7 +15,6 @@ constexpr int timeoutMs = 3000;
 constexpr int maxInbound = 16;
 // 第七字节的高四位不是 UUID v4 的版本号，普通检测生成的随机数不会带上此标记。
 constexpr QByteArrayView endpointTag("WWMMep01");
-constexpr quint8 desktopVersion = 22;
 constexpr int maxInfoSize = probeMessageSize + 1 + 32;
 }
 
@@ -208,6 +207,7 @@ void LanProbe::acceptConnections(const Listener &listener)
             if (socket->bytesAvailable() < probeMessageSize)
                 return;
             const bool desktop = isSignalConnected(QMetaMethod::fromSignal(&LanProbe::desktopRequested));
+            const quint8 desktopVersion = os_ == DesktopOS::windows ? 23 : 22;
             const auto reply = endpointProbeReply(socket->readAll(), {os_, desktop ? desktopVersion : quint8(0), pairingIdentity_});
             if (reply.isEmpty() || !receiving_ || !links().contains(link)
                 || !isAllowedPeer(socket->peerAddress(), link, scope_)) {

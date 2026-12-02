@@ -35,6 +35,7 @@ struct NearbyDevice {
     LanMedium peerMedium = LanMedium::Unknown;
     bool capsLockState = false;
     bool initialMediaPrefs = false;
+    bool windowsSignIn = false;
     // Missing DNS-SD hints still allow an explicit, authenticated session request.
     bool canRequestDesktop(bool withInput) const
     {

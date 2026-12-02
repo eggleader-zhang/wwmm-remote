@@ -694,6 +694,8 @@ class PairTest : public QObject
         const auto key = QByteArray(32, 'b');
         auto v22 = ads.first();
         QCOMPARE(v22.fields.value("qinit"), QStringLiteral("1"));
+        QCOMPARE(v22.fields.value("winlogin") == "1", localOS() == DesktopOS::windows);
+        v22.fields.remove("winlogin");
         v22.fields["pk"] = QString::fromLatin1(key.toHex());
         v22.instance = "two";
         ++v22.local.port;
@@ -706,12 +708,20 @@ class PairTest : public QObject
         QCOMPARE(peer().key, key);
         QVERIFY(peer().capsLockState && !peer().initialMediaPrefs);
         DiscoveryTestAccess::resolve(discovery, v22);
-        QVERIFY(peer().initialMediaPrefs);
+        QVERIFY(peer().initialMediaPrefs && !peer().windowsSignIn);
         QCOMPARE(peer().endpoint.port, v22.local.port);
         v22.fields["qinit"] = "2";
         DiscoveryTestAccess::resolve(discovery, v22);
         QVERIFY(!peer().initialMediaPrefs);
         QCOMPARE(peer().endpoint.port, v21.local.port);
+        v22.fields["qinit"] = "1";
+        v22.fields["winlogin"] = "1";
+        v22.fields["os"] = "Windows";
+        DiscoveryTestAccess::resolve(discovery, v22);
+        QVERIFY(peer().windowsSignIn);
+        v22.fields["os"] = "macOS";
+        DiscoveryTestAccess::resolve(discovery, v22);
+        QVERIFY(!peer().windowsSignIn);
     }
 
     void discoveryLinkAdvertisements_data()

@@ -9,6 +9,11 @@
 #include "video_packets.h"
 #include "video_link.h"
 #include "virtual_display.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/rdp_sign_in.h"
+#include <QAxObject>
+#include <QAxWidget>
+#endif
 #ifdef Q_OS_MACOS
 #include "../platform/macos/video_encoder.h"
 #include "../platform/macos/video_decoder.h"
@@ -343,6 +348,10 @@ struct DesktopTransportTest final : VideoLink {
     }
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
+    static void windowsDesktopProbe(DesktopSession &s, std::function<std::optional<quint16>()> probe)
+    {
+        s.windowsSignInPort_ = std::move(probe);
+    }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
     static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
     static VideoQuality hardwareLimit(const DesktopSession &s) { return s.hardwareLimit_; }
@@ -735,6 +744,119 @@ class DesktopTest final : public QObject
 #endif
 
 #ifdef Q_OS_WIN
+    void windowsSignInControl()
+    {
+        if (QGuiApplication::platformName() != QStringLiteral("windows"))
+            QSKIP("Requires the native Windows QPA plugin and the Microsoft RDP control.");
+        QAxWidget control;
+        QVERIFY(configureWindowsSignIn(control, QHostAddress::LocalHost, 53389));
+        QCOMPARE(control.property("Connected").toInt(), 0);
+        QCOMPARE(control.property("Server").toString(), QStringLiteral("127.0.0.1"));
+        QVERIFY(control.metaObject()->indexOfSignal("OnLoginComplete()") >= 0);
+        QVERIFY(control.metaObject()->indexOfSignal("OnDisconnected(int)") >= 0);
+        std::unique_ptr<QAxObject> settings(control.querySubObject("AdvancedSettings9"));
+        QVERIFY(settings);
+        QCOMPARE(settings->property("RDPPort").toInt(), 53389);
+        QVERIFY(settings->property("EnableCredSspSupport").toBool());
+        QCOMPARE(settings->property("AuthenticationLevel").toInt(), 2);
+        QCOMPARE(settings->property("AudioRedirectionMode").toInt(), 1);
+        QVERIFY(!settings->property("AudioCaptureRedirectionMode").toBool());
+        QVERIFY(!settings->property("RedirectClipboard").toBool());
+        QVERIFY(!settings->property("RedirectDrives").toBool());
+    }
+
+    void windowsSignInBeforeControl_data()
+    {
+        QTest::addColumn<bool>("direct");
+        QTest::newRow("explicit-consent") << false;
+        QTest::newRow("previously-authorized") << true;
+    }
+
+    void windowsSignInBeforeControl()
+    {
+        QFETCH(bool, direct);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
+        std::optional<quint16> signIn = 53389;
+        Node viewer(links, noCodecs), host(links, noCodecs);
+        viewer.trust(host);
+        host.trust(viewer);
+        QString error;
+        if (direct)
+            QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), true, error));
+        DesktopTransportTest::windowsDesktopProbe(host.session, [&] { return signIn; });
+        auto peer = host.target();
+        peer.windowsSignIn = peer.initialMediaPrefs = true;
+        QSignalSpy login(&viewer.session, &DesktopSession::windowsSignInRequired);
+        QSignalSpy inputs(&host.session, &DesktopSession::inputReceived);
+        viewer.session.view(peer, true);
+        QTRY_COMPARE(login.count(), 1);
+        QCOMPARE(login.first().at(0).value<QHostAddress>(), peer.endpoint.address);
+        QCOMPARE(login.first().at(1).toUInt(), 53389u);
+        QCOMPARE(host.session.state(), DesktopSession::WindowsSignIn);
+        QCOMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
+        const auto key = keyEvent(InputKind::KeyDown, 4, 0, 'A');
+        viewer.session.sendInput(key);
+        host.session.accept();
+        signIn.reset();
+        QTest::qWait(1100);
+        QCOMPARE(host.session.state(), DesktopSession::WindowsSignIn);
+        QCOMPARE(inputs.count(), 0);
+        signIn = 0;
+        if (!direct) {
+            QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
+            QCOMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
+            host.session.accept();
+        }
+        QTRY_COMPARE(host.session.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        QCOMPARE(login.count(), 1);
+        host.session.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(viewer.session.displayId(), 1u);
+        QSignalSpy frames(&viewer.session, &DesktopSession::frame);
+        const auto picture = fixture();
+        QVERIFY(!picture.isEmpty());
+        host.session.sendFrame(picture, rtpTime(videoClockUs()), true);
+        QTRY_COMPARE(frames.count(), 1);
+        viewer.session.picturePresented();
+        viewer.session.sendInput(key);
+        QTRY_VERIFY(!inputs.isEmpty() && inputs.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
+        viewer.session.stop();
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
+    }
+
+    void windowsSignInCancellation_data()
+    {
+        QTest::addColumn<bool>("revoke");
+        QTest::newRow("cancel-login") << false;
+        QTest::newRow("forget-device") << true;
+    }
+
+    void windowsSignInCancellation()
+    {
+        QFETCH(bool, revoke);
+        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
+        Node viewer(loop(), noCodecs), host(loop(), noCodecs);
+        viewer.trust(host);
+        host.trust(viewer);
+        DesktopTransportTest::windowsDesktopProbe(host.session, [] { return 3389; });
+        auto peer = host.target();
+        peer.windowsSignIn = peer.initialMediaPrefs = true;
+        QSignalSpy login(&viewer.session, &DesktopSession::windowsSignInRequired);
+        viewer.session.view(peer, true);
+        QTRY_COMPARE(login.count(), 1);
+        if (revoke) {
+            QString error;
+            QVERIFY(host.store.forget(viewer.store.publicKey(), error));
+        } else {
+            viewer.session.stop();
+        }
+        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Idle);
+        QCOMPARE(login.count(), 1);
+    }
+
     void windowsVirtualDisplayFirstFrame()
     {
         if (!qEnvironmentVariableIsSet("WWMM_TEST_WINDOWS_VIRTUAL_CAPTURE"))
@@ -4054,7 +4176,7 @@ class DesktopTest final : public QObject
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
                                    [&](auto info) { endpointInfo = info; });
         QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, 22u);
+        QCOMPARE(endpointInfo->desktopVersion, localOS() == DesktopOS::windows ? 23u : 22u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());
