@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 #include <QtEndian>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -108,6 +109,38 @@ void codecValue(IMFTransform *mft, const GUID &id, ULONG value, bool boolean = f
     }
     api->SetValue(&id, &v);
 }
+constexpr UINT maxEncoderSurfaces = 8;
+
+template <typename View>
+struct SurfaceViews {
+    struct Slot {
+        ID3D11Texture2D *texture = nullptr; // The view retains its underlying texture.
+        UINT slice = 0;
+        ComPtr<View> view;
+    };
+    std::array<Slot, maxEncoderSurfaces> entries{};
+    size_t next = 0;
+
+    template <typename Create>
+    View *get(ID3D11Texture2D *texture, UINT slice, Create create)
+    {
+        for (const auto &slot : entries) {
+            if (slot.texture == texture && slot.slice == slice)
+                return slot.view.Get();
+        }
+        auto &slot = entries[next];
+        slot = {texture, slice, create()};
+        next = (next + 1) % entries.size();
+        return slot.view.Get();
+    }
+};
+
+struct BlitViews {
+    ID3D11Texture2D *source = nullptr;
+    SurfaceViews<ID3D11VideoProcessorInputView> inputs;
+    SurfaceViews<ID3D11VideoProcessorOutputView> outputs;
+};
+
 struct Gpu {
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGIOutput1> output;
@@ -217,11 +250,12 @@ struct Gpu {
         check(device->CreateTexture2D(&d, nullptr, &tex), "创建 GPU 视频纹理失败");
         return tex;
     }
-    void blit(ID3D11Texture2D *src, UINT slice, QSize input, ID3D11Texture2D *dst, QSize outputSize,
+    void blit(BlitViews &views, ID3D11Texture2D *src, UINT slice, QSize input, ID3D11Texture2D *dst, QSize outputSize,
               bool encoding, DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY, UINT dstSlice = 0,
               VideoViewport viewport = {}, int fps = videoFps)
     {
         if (input != inSize || outputSize != outSize || fps != processorFps) {
+            views = {};
             processor.Reset();
             modes.Reset();
             inSize = input;
@@ -258,22 +292,33 @@ struct Gpu {
             rot = D3D11_VIDEO_PROCESSOR_ROTATION_270;
         vctx->VideoProcessorSetStreamRotation(processor.Get(), 0,
                                               rot != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, rot);
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{};
-        id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        id.Texture2D.ArraySlice = slice;
-        ComPtr<ID3D11VideoProcessorInputView> iv;
-        check(video->CreateVideoProcessorInputView(src, modes.Get(), &id, &iv), "无法读取 GPU 视频面");
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{};
-        D3D11_TEXTURE2D_DESC target{};
-        dst->GetDesc(&target);
-        if (target.ArraySize > 1) {
-            od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-            od.Texture2DArray.FirstArraySlice = dstSlice;
-            od.Texture2DArray.ArraySize = 1;
-        } else
-            od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorOutputView> ov;
-        check(video->CreateVideoProcessorOutputView(dst, modes.Get(), &od, &ov), "无法写入 GPU 视频面");
+        // Cache slices of the current source without pinning older decoder textures.
+        if (views.source != src) {
+            views.inputs = {};
+            views.source = src;
+        }
+        auto *iv = views.inputs.get(src, slice, [&] {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{};
+            id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            id.Texture2D.ArraySlice = slice;
+            ComPtr<ID3D11VideoProcessorInputView> view;
+            check(video->CreateVideoProcessorInputView(src, modes.Get(), &id, &view), "无法读取 GPU 视频面");
+            return view;
+        });
+        auto *ov = views.outputs.get(dst, dstSlice, [&] {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{};
+            D3D11_TEXTURE2D_DESC target{};
+            dst->GetDesc(&target);
+            if (target.ArraySize > 1) {
+                od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+                od.Texture2DArray.FirstArraySlice = dstSlice;
+                od.Texture2DArray.ArraySize = 1;
+            } else
+                od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            ComPtr<ID3D11VideoProcessorOutputView> view;
+            check(video->CreateVideoProcessorOutputView(dst, modes.Get(), &od, &view), "无法写入 GPU 视频面");
+            return view;
+        });
         const auto area = encoding ? VideoPlacement{QRect(QPoint{}, input), QRect(QPoint{}, outputSize)}
                                    : viewport.place(input, outputSize);
         auto rect = [](QRect r) -> RECT { return {r.x(), r.y(), r.x() + r.width(), r.y() + r.height()}; };
@@ -285,8 +330,8 @@ struct Gpu {
         vctx->VideoProcessorSetOutputBackgroundColor(processor.Get(), FALSE, &bg);
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = iv.Get();
-        check(vctx->VideoProcessorBlt(processor.Get(), ov.Get(), 0, 1, &stream), "GPU 视频转换失败");
+        stream.pInputSurface = iv;
+        check(vctx->VideoProcessorBlt(processor.Get(), ov, 0, 1, &stream), "GPU 视频转换失败");
     }
 };
 ComPtr<IMFSample> makeSample(IMFMediaBuffer *buf, LONGLONG time, int fps = videoFps)
@@ -564,7 +609,7 @@ ComPtr<IMFVideoSampleAllocatorEx> encoderSurfaces(Gpu &gpu, Transform &encoder, 
     check(MFCreateAttributes(&attrs, 1), "创建编码纹理属性失败");
     check(attrs->SetUINT32(MF_SA_D3D11_BINDFLAGS, flags | D3D11_BIND_RENDER_TARGET), "设置编码纹理属性失败");
     auto raw = videoType(rawSubtype(chroma), size, fps);
-    check(pool->InitializeSampleAllocatorEx(2, 8, attrs.Get(), raw.Get()), "分配编码纹理失败");
+    check(pool->InitializeSampleAllocatorEx(2, maxEncoderSurfaces, attrs.Get(), raw.Get()), "分配编码纹理失败");
     return pool;
 }
 class WinCapture final : public DesktopCapture
@@ -622,6 +667,7 @@ class WinCapture final : public DesktopCapture
         const int bitrateLimit = qualityBitrate(quality_, actualFps, codec_, chroma_);
         auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, codec_, chroma_);
         auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, chroma_);
+        BlitViews views;
         int lengthSize = 0;
         QByteArray params;
         bool firstSample = true;
@@ -718,7 +764,7 @@ class WinCapture final : public DesktopCapture
             if (showCursor_)
                 check(pointer.draw(desktop.Get()), "绘制桌面指针失败");
             const auto rotation = showCursor_ ? gpu.screen.Rotation : DXGI_MODE_ROTATION_IDENTITY;
-            gpu.blit(desktop.Get(), 0, inputSize, raw.Get(), size, true, rotation, slice, {}, actualFps);
+            gpu.blit(views, desktop.Get(), 0, inputSize, raw.Get(), size, true, rotation, slice, {}, actualFps);
             if (showCursor_)
                 pointer.restore(desktop.Get());
             const auto pixels = DWORD(size.width() * size.height());
@@ -954,8 +1000,12 @@ class WinPlayer final : public DesktopPlayer
                 VideoCodec codec, VideoChroma chroma, quint64 generation)
     {
         std::unique_ptr<Transform> decoder;
+        BlitViews views;
         QSize picture;
-        auto selectOutput = [&] { decoderOutput(*decoder, codec, chroma); };
+        auto selectOutput = [&] {
+            views = {};
+            decoderOutput(*decoder, codec, chroma);
+        };
         VideoViewport viewport;
         bool redraw = false;
         ComPtr<IMFSample> latest;
@@ -989,13 +1039,16 @@ class WinPlayer final : public DesktopPlayer
                 check(gpu.factory->CreateSwapChainForHwnd(gpu.device.Get(), view_, &desc, nullptr, nullptr,
                                                           &swap),
                       "创建 D3D11 显示交换链失败");
-            } else if (output != display)
+            } else if (output != display) {
+                // ResizeBuffers requires releasing every view of the old back buffers.
+                views.outputs = {};
                 check(swap->ResizeBuffers(0, output.width(), output.height(), DXGI_FORMAT_UNKNOWN, 0),
                       "调整视频显示大小失败");
+            }
             display = output;
             ComPtr<ID3D11Texture2D> surface;
             check(swap->GetBuffer(0, IID_PPV_ARGS(&surface)), "无法获取显示面");
-            gpu.blit(tex.Get(), slice, picture, surface.Get(), output, false, DXGI_MODE_ROTATION_IDENTITY, 0,
+            gpu.blit(views, tex.Get(), slice, picture, surface.Get(), output, false, DXGI_MODE_ROTATION_IDENTITY, 0,
                      viewport, decoderFps);
             auto hr = swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
             if (hr == DXGI_STATUS_OCCLUDED) {
@@ -1057,6 +1110,7 @@ class WinPlayer final : public DesktopPlayer
                 // 在新关键帧处重建解码格式，保留交换链上的上一幅画面。
                 decoderFps = fps;
                 latest.Reset();
+                views = {};
                 decoder.reset();
                 picture = size;
                 decoder = hardwareDecoder(gpu, picture, decoderFps, codec, chroma, pending->data);

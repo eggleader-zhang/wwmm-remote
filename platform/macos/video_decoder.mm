@@ -3,6 +3,7 @@
 #include "video_packets.h"
 #include <QtEndian>
 #include <atomic>
+#include <cstring>
 
 namespace wwmm
 {
@@ -79,9 +80,10 @@ void MacVideoDecoder::push(const QByteArray &annexB, quint32 stamp)
     if (annexB.isEmpty() || annexB.size() > maxAccessUnit)
         return;
     const bool hevc = codec_ == VideoCodec::HEVC;
-    QByteArray vps, sps, pps, data;
-    data.reserve(annexB.size());
-    for (auto unit : nalUnits(annexB)) {
+    QByteArray vps, sps, pps;
+    auto units = nalUnits(annexB);
+    size_t sampleSize = 0;
+    for (auto &unit : units) {
         if (hevc && unit.size() < 2)
             return;
         const auto type = hevc ? (quint8(unit[0]) >> 1) & 63 : quint8(unit[0]) & 31;
@@ -92,25 +94,35 @@ void MacVideoDecoder::push(const QByteArray &annexB, quint32 stamp)
         else if (type == (hevc ? 34 : 8))
             pps = unit.toByteArray();
         else {
-            char length[4];
-            qToBigEndian<quint32>(quint32(unit.size()), length);
-            data.append(length, 4).append(unit.data(), unit.size());
+            sampleSize += sizeof(quint32) + size_t(unit.size());
+            continue;
         }
+        // Parameter sets go in the format description, outside the sample payload.
+        unit = {};
     }
     if (!sps.isEmpty() && (pps.isEmpty() || (hevc && vps.isEmpty()) || !format(vps, sps, pps)))
         return;
-    if (!decoder_ || data.isEmpty())
+    if (!decoder_ || !sampleSize)
         return;
     CMBlockBufferRef block = nullptr;
     CMSampleBufferRef sample = nullptr;
-    auto status = CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, data.size(), nullptr, nullptr, 0,
-                                                     data.size(), 0, &block);
+    auto status = CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, sampleSize, nullptr, nullptr, 0,
+                                                     sampleSize, kCMBlockBufferAssureMemoryNowFlag, &block);
+    char *destination = nullptr;
     if (!status)
-        status = CMBlockBufferReplaceDataBytes(data.constData(), block, 0, data.size());
-    size_t n = data.size();
+        status = CMBlockBufferGetDataPointer(block, 0, nullptr, nullptr, &destination);
     CMSampleTimingInfo timing{kCMTimeInvalid, CMTimeMake(stamp, 90000), kCMTimeInvalid};
-    if (!status)
-        status = CMSampleBufferCreateReady(nullptr, block, format_, 1, 1, &timing, 1, &n, &sample);
+    if (!status) {
+        for (auto unit : units) {
+            if (unit.isEmpty())
+                continue;
+            qToBigEndian<quint32>(quint32(unit.size()), destination);
+            destination += sizeof(quint32);
+            std::memcpy(destination, unit.data(), size_t(unit.size()));
+            destination += unit.size();
+        }
+        status = CMSampleBufferCreateReady(nullptr, block, format_, 1, 1, &timing, 1, &sampleSize, &sample);
+    }
     if (!status) {
         status = VTDecompressionSessionDecodeFrameWithOutputHandler(
             decoder_, sample,
