@@ -30,7 +30,7 @@ class ConsoleBridge final : public QObject {
   private:
     friend struct DesktopTransportTest;
     ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
-                  std::function<void()> changed, QString endpoint, std::function<bool(qintptr)> verify);
+                  std::function<void()> changed, QString endpoint, std::function<bool(qintptr, QString *)> verify);
     void receive();
     QLocalSocket socket_;
     QString endpoint_;
@@ -39,6 +39,7 @@ class ConsoleBridge final : public QObject {
     QSize size_;
     QString error_;
     std::function<void()> changed_;
+    std::function<bool(qintptr, QString *)> verify_;
     EncodedFrame frame_;
     bool connected_ = false, needsVirtual_ = false;
     quint32 generation_ = 0;

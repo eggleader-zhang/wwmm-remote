@@ -1,12 +1,19 @@
 #include "console_session.h"
+#ifdef Q_OS_WIN
 #include <wtsapi32.h>
 #include <shlobj.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <QDir>
+#include <memory>
 #include <optional>
+#endif
 
 namespace wwmm {
+#ifdef Q_OS_WIN
 namespace {
+using ProcessHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
 std::optional<WTSINFOEX_LEVEL1_W> information(DWORD id)
 {
     LPWSTR buffer = nullptr;
@@ -31,6 +38,21 @@ bool onSignInDesktop()
                        _wcsicmp(name, L"Winlogon") == 0;
     CloseDesktop(desk);
     return match;
+}
+
+QString queryProcessImage(HANDLE process)
+{
+    wchar_t image[32768];
+    DWORD length = static_cast<DWORD>(ARRAYSIZE(image));
+    if (!QueryFullProcessImageNameW(process, 0, image, &length)) return {};
+    return QDir::fromNativeSeparators(QString::fromWCharArray(image, qsizetype(length)));
+}
+
+bool isPrivilegedSystemOwner(PSID owner)
+{
+    // 系统服务令牌的默认所有者也可能是内置管理员组。
+    return owner != nullptr && (IsWellKnownSid(owner, WinLocalSystemSid) ||
+                                IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
 }
 }
 
@@ -89,13 +111,8 @@ bool consoleLockAvailable(DWORD owner, DWORD console)
 
 QString processImage(DWORD pid)
 {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return {};
-    wchar_t image[32768];
-    DWORD length = ARRAYSIZE(image);
-    const bool ok = QueryFullProcessImageNameW(process, 0, image, &length);
-    CloseHandle(process);
-    return ok ? QDir::fromNativeSeparators(QString::fromWCharArray(image, int(length))) : QString{};
+    const ProcessHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+    return process ? queryProcessImage(process.get()) : QString{};
 }
 
 QString installedConsoleHost()
@@ -109,21 +126,63 @@ QString installedConsoleHost()
     return path;
 }
 
-bool authenticConsoleWorker(qintptr pipe)
+bool authenticConsoleWorker(qintptr pipe, QString *detail)
 {
+    if (detail) detail->clear();
+    const auto fail = [detail](const QString &reason) {
+        if (detail) *detail = reason;
+        return false;
+    };
+    if (pipe == 0 || pipe == -1) return fail(QStringLiteral("pipe:invalid"));
+    HANDLE pipeHandle = reinterpret_cast<HANDLE>(pipe);
     ULONG pid = 0;
-    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(pipe), &pid)) return false;
-    HANDLE process = OpenProcess(READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+    if (!GetNamedPipeServerProcessId(pipeHandle, &pid))
+        return fail(QStringLiteral("pipe:%1").arg(GetLastError()));
+
     PSID owner = nullptr;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    const auto result = GetSecurityInfo(process, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
-                                        &owner, nullptr, nullptr, nullptr, &descriptor);
-    const auto trusted = installedConsoleHost();
-    const bool valid = result == ERROR_SUCCESS && IsWellKnownSid(owner, WinLocalSystemSid) &&
-                       !trusted.isEmpty() && processImage(pid).compare(trusted, Qt::CaseInsensitive) == 0;
-    if (descriptor) LocalFree(descriptor);
-    CloseHandle(process);
-    return valid;
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(nullptr, LocalFree);
+    const auto queryOwner = [&](HANDLE object) {
+        PSECURITY_DESCRIPTOR buffer = nullptr;
+        owner = nullptr;
+        const DWORD result = GetSecurityInfo(object, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                                             &owner, nullptr, nullptr, nullptr, &buffer);
+        descriptor.reset(buffer);
+        return result;
+    };
+    // 优先读取管道所有者，普通用户可能无权读取系统服务进程的所有者。
+    DWORD result = queryOwner(pipeHandle);
+    if (result != ERROR_SUCCESS) {
+        const ProcessHandle ownerProcess(OpenProcess(READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),
+                                         CloseHandle);
+        result = ownerProcess ? queryOwner(ownerProcess.get()) : GetLastError();
+        if (result != ERROR_SUCCESS)
+            return fail(QStringLiteral("owner:%1").arg(result));
+    }
+    if (!isPrivilegedSystemOwner(owner)) {
+        LPWSTR sid = nullptr;
+        if (!owner || !ConvertSidToStringSidW(owner, &sid))
+            return fail(QStringLiteral("sid:unknown"));
+        const std::unique_ptr<wchar_t, decltype(&LocalFree)> text(sid, LocalFree);
+        return fail(QStringLiteral("sid:%1").arg(QString::fromWCharArray(text.get())));
+    }
+    descriptor.reset();
+
+    ProcessHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+    if (!process) return fail(QStringLiteral("open:%1").arg(GetLastError()));
+    const auto actual = queryProcessImage(process.get());
+    if (actual.isEmpty()) return fail(QStringLiteral("image:%1").arg(GetLastError()));
+    process.reset();
+    const auto expected = installedConsoleHost();
+    if (expected.isEmpty() || actual.compare(expected, Qt::CaseInsensitive) != 0)
+        return fail(QStringLiteral("image:%1").arg(actual));
+    return true;
 }
+#else
+bool authenticConsoleWorker(qintptr pipe, QString *detail)
+{
+    Q_UNUSED(pipe);
+    if (detail) detail->clear();
+    return false;
+}
+#endif
 }

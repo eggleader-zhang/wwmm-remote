@@ -178,6 +178,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 完整更新日志见 [`docs/releases/`](docs/releases/) 目录：
 
+- [v2.6.2](docs/releases/v2.6.2.md) 修复普通用户接入 Windows 锁屏时的会话服务身份校验误报，校验失败时显示具体原因。
 - [v2.6.1](docs/releases/v2.6.1.md) 改善 macOS 共享时的屏幕唤醒和合盖选屏，虚拟屏创建失败会自动重试，两端均可查看失败原因。
 - [v2.6.0](docs/releases/v2.6.0.md) 支持从 macOS 和 Windows 接回 Windows 原用户桌面，并区分无头、单屏和多屏配置。
 - **[v2.3.0](docs/releases/v2.3.0.md)** — 远端大写锁定指示灯与一键切换（协议 v21），按设备记忆画质/帧率/编码/显示与全屏状态

@@ -191,7 +191,7 @@ void runConsoleWorker()
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) return;
+            L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GRGW;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) return;
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
     const auto name = (QStringLiteral("\\\\.\\pipe\\") + consolePipeName).toStdWString();
     Handle pipe{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,

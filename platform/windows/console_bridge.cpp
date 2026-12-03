@@ -9,8 +9,8 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
     : ConsoleBridge(source, control, mode, requested, std::move(changed), consolePipeName, authenticConsoleWorker) {}
 
 ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
-                             std::function<void()> changed, QString endpoint, std::function<bool(qintptr)> verify)
-    : endpoint_(std::move(endpoint)), changed_(std::move(changed))
+                             std::function<void()> changed, QString endpoint, std::function<bool(qintptr, QString *)> verify)
+    : endpoint_(std::move(endpoint)), changed_(std::move(changed)), verify_(std::move(verify))
 {
     hello_.resize(7);
     hello_[0] = char(source);
@@ -19,10 +19,13 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
     qToBigEndian(quint16(requested.width()), hello_.data() + 3);
     qToBigEndian(quint16(requested.height()), hello_.data() + 5);
     socket_.setReadBufferSize(2 * consoleFrameLimit);
-    connect(&socket_, &QLocalSocket::connected, this, [this, verify = std::move(verify)] {
-        if (!verify(socket_.socketDescriptor())) {
-            error_ = tr("Windows 会话服务身份校验失败。");
+    connect(&socket_, &QLocalSocket::connected, this, [this] {
+        QString detail;
+        if (!verify_(socket_.socketDescriptor(), &detail)) {
+            error_ = detail.isEmpty() ? tr("Windows 会话服务身份校验失败。")
+                                      : tr("Windows 会话服务身份校验失败（%1）。").arg(detail);
             socket_.abort();
+            if (changed_) changed_();
             return;
         }
         connected_ = true;
@@ -87,17 +90,21 @@ void ConsoleBridge::receive()
         buffer_.remove(0, n + 4);
         if (data == "V") {
             needsVirtual_ = true;
-            changed_();
+            if (changed_) changed_();
         } else if (data[0] == 'D' && n == 5) {
             needsVirtual_ = false;
             size_ = QSize(qFromBigEndian<quint16>(data.constData() + 1), qFromBigEndian<quint16>(data.constData() + 3));
             if (!setup_.isEmpty()) send('C', setup_);
-            changed_();
+            if (changed_) changed_();
         } else if (data[0] == 'F' && n > 10 && frame_ &&
                    qFromBigEndian<quint32>(data.constData() + 1) == generation_) {
             frame_(data.mid(10), qFromBigEndian<quint32>(data.constData() + 5), data[9] != 0);
         } else if (data[0] == 'E') {
-            error_ = QString::fromUtf8(data.mid(1, 512));
+            const auto reason = QString::fromUtf8(data.mid(1, 512));
+            if (reason != error_) {
+                error_ = reason;
+                if (changed_) changed_();
+            }
         }
     }
 }

@@ -7,10 +7,9 @@
 #include <cmath>
 #include "native_desktop.h"
 #include "windows_session_policy.h"
-#ifdef Q_OS_WIN
 #include "../platform/windows/console_bridge.h"
+#include "../platform/windows/console_session.h"
 #include <QLocalServer>
-#endif
 #include "video_packets.h"
 #include "video_link.h"
 #include "virtual_display.h"
@@ -320,13 +319,33 @@ struct TestDesktopPlayer final : DesktopPlayer {
 };
 
 struct DesktopTransportTest final : VideoLink {
-#ifdef Q_OS_WIN
-    static std::unique_ptr<ConsoleBridge> mockBridge(const QString &endpoint, bool trusted, std::function<void()> changed)
+    static std::unique_ptr<ConsoleBridge> mockBridge(std::unique_ptr<QLocalSocket> &server,
+                                                     std::function<bool(qintptr, QString *)> verify,
+                                                     std::function<void()> changed)
     {
-        return std::unique_ptr<ConsoleBridge>(new ConsoleBridge(DesktopOS::macOS, true, VirtualDisplayMode::AutoWhenEmpty,
-            {1920,1080}, std::move(changed), endpoint, [trusted](qintptr) { return trusted; }));
-    }
+        const auto endpoint = QStringLiteral("wwmm-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        auto client = std::unique_ptr<ConsoleBridge>(new ConsoleBridge(DesktopOS::macOS, true, VirtualDisplayMode::AutoWhenEmpty,
+            {1920,1080}, std::move(changed), endpoint, std::move(verify)));
+#ifdef Q_OS_UNIX
+        SocketPair stream;
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) != 0) return {};
+        server = std::make_unique<QLocalSocket>();
+        if (!server->setSocketDescriptor(stream.fd[0])) return {};
+        stream.fd[0] = -1;
+        if (!client->socket_.setSocketDescriptor(stream.fd[1])) return {};
+        stream.fd[1] = -1;
+        // 接管已连接的套接字只会通知状态变化，这里触发桥接层的连接校验。
+        emit client->socket_.connected();
+#else
+        QLocalServer local;
+        if (!local.listen(endpoint)) return {};
+        client->poll();
+        if (!QTest::qWaitFor([&] { return local.hasPendingConnections(); })) return {};
+        server.reset(local.nextPendingConnection());
+        server->setParent(nullptr);
 #endif
+        return client;
+    }
     DesktopTransportTest(bool sender, QObject *parent = nullptr)
         : VideoLink(sender, parent, 65530), port(sender ? 10001 : 10002) {}
 
@@ -714,13 +733,15 @@ class DesktopTest final : public QObject
     void windowsConsolePipe()
     {
 #ifdef Q_OS_WIN
-        QLocalServer local;
-        QVERIFY(local.listen(QStringLiteral("wwmm-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))));
+        QString invalidPipeDetail = QStringLiteral("旧诊断");
+        QVERIFY(!authenticConsoleWorker(-1, &invalidPipeDetail));
+        QVERIFY(invalidPipeDetail.startsWith(QStringLiteral("pipe:")));
+#endif
+        std::unique_ptr<QLocalSocket> server;
         int changes = 0;
-        auto client = DesktopTransportTest::mockBridge(local.serverName(), true, [&] { ++changes; });
-        client->poll();
-        QTRY_VERIFY(local.hasPendingConnections());
-        std::unique_ptr<QLocalSocket> server(local.nextPendingConnection());
+        auto client = DesktopTransportTest::mockBridge(server, [](qintptr, QString *) { return true; },
+                                                       [&] { ++changes; });
+        QVERIFY(client);
         QTRY_VERIFY(server->bytesAvailable() >= 12);
         QCOMPARE(server->readAll()[4], 'H');
         server->write(consolePacket('V'));
@@ -757,17 +778,25 @@ class DesktopTest final : public QObject
         QTRY_VERIFY(server->bytesAvailable() > 4);
         QCOMPARE(server->readAll(), consolePacket('I', packInput(event)));
         QCOMPARE(changes, 2);
+        const auto reason = QStringLiteral("锁屏没有可用的显示输出。");
+        const auto errorPacket = consolePacket('E', reason.toUtf8());
+        server->write(errorPacket + errorPacket);
+        QTRY_COMPARE(client->error(), reason);
+        QCOMPARE(changes, 3);
         server.reset();
         client.reset();
-        auto rejected = DesktopTransportTest::mockBridge(local.serverName(), false, [] {});
-        rejected->poll();
-        QTRY_VERIFY(!rejected->error().isEmpty());
-        QTRY_VERIFY(local.hasPendingConnections());
-        std::unique_ptr<QLocalSocket> impostor(local.nextPendingConnection());
-        QCOMPARE(impostor->bytesAvailable(), 0);
-#else
-        QSKIP("Windows-only local IPC. Both controller platforms run the WWMM transport cases.");
-#endif
+        int rejections = 0;
+        auto rejected = DesktopTransportTest::mockBridge(server, [](qintptr, QString *detail) {
+            *detail = QStringLiteral("owner:5");
+            return false;
+        }, [&] { ++rejections; });
+        QVERIFY(rejected);
+        QTRY_COMPARE(rejected->error(), QStringLiteral("Windows 会话服务身份校验失败（owner:5）。"));
+        QCOMPARE(rejections, 1);
+        QCOMPARE(server->bytesAvailable(), 0);
+        auto unspecified = DesktopTransportTest::mockBridge(server, [](qintptr, QString *) { return false; }, {});
+        QVERIFY(unspecified);
+        QTRY_COMPARE(unspecified->error(), QStringLiteral("Windows 会话服务身份校验失败。"));
     }
 
     void windowsMonitorHotplug()
