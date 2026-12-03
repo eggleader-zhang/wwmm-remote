@@ -1,0 +1,228 @@
+#include "console_session.h"
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSettings>
+#include <sddl.h>
+#include <string>
+#include <vector>
+
+namespace wwmm {
+void runConsoleWorker();
+namespace {
+SERVICE_STATUS_HANDLE statusHandle{};
+HANDLE stopEvent{};
+
+void status(DWORD state, DWORD error = ERROR_SUCCESS)
+{
+    SERVICE_STATUS status{};
+    status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    status.dwCurrentState = state;
+    status.dwWin32ExitCode = error;
+    status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+    if (state == SERVICE_STOP_PENDING) {
+        status.dwCheckPoint = 1;
+        status.dwWaitHint = 4000;
+    }
+    SetServiceStatus(statusHandle, &status);
+}
+
+DWORD WINAPI control(DWORD command, DWORD, void *, void *)
+{
+    if (command == SERVICE_CONTROL_STOP || command == SERVICE_CONTROL_SHUTDOWN) {
+        status(SERVICE_STOP_PENDING);
+        SetEvent(stopEvent);
+    }
+    return NO_ERROR;
+}
+
+// The service can launch only its own installed image on the active physical console.
+// All incoming connections, pairing keys and network sockets stay in the user application.
+HANDLE launchWorker(DWORD console, HANDLE job)
+{
+    const auto location = installedConsoleHost();
+    if (location.isEmpty() || location.compare(processImage(GetCurrentProcessId()), Qt::CaseInsensitive) != 0)
+        return nullptr;
+    const auto path = QDir::toNativeSeparators(location).toStdWString();
+    const auto folder = path.substr(0, path.find_last_of(L'\\'));
+    HANDLE own = nullptr, primary = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &own))
+        return nullptr;
+    const bool duplicated = DuplicateTokenEx(own, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
+                                             TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT, nullptr, SecurityIdentification,
+                                             TokenPrimary, &primary);
+    CloseHandle(own);
+    if (!duplicated) return nullptr;
+    STARTUPINFOW startup{sizeof(startup)};
+    wchar_t desktop[] = L"WinSta0\\Winlogon";
+    startup.lpDesktop = desktop;
+    std::wstring command = L"\"" + path + L"\" --lock-screen";
+    PROCESS_INFORMATION child{};
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const bool acl = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x21000;;;IU)", SDDL_REVISION_1, &descriptor, nullptr);
+    SECURITY_ATTRIBUTES readableIdentity{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    const bool created = acl && SetTokenInformation(primary, TokenSessionId, &console, sizeof(console)) &&
+        CreateProcessAsUserW(primary, path.c_str(), command.data(), &readableIdentity, nullptr, FALSE,
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, folder.c_str(), &startup, &child);
+    if (descriptor) LocalFree(descriptor);
+    CloseHandle(primary);
+    if (!created) return nullptr;
+    const bool started = AssignProcessToJobObject(job, child.hProcess) && ResumeThread(child.hThread) != DWORD(-1);
+    CloseHandle(child.hThread);
+    if (started) return child.hProcess;
+    TerminateProcess(child.hProcess, ERROR_PROCESS_ABORTED);
+    CloseHandle(child.hProcess);
+    return nullptr;
+}
+
+void WINAPI serviceMain(DWORD, LPWSTR *)
+{
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    statusHandle = RegisterServiceCtrlHandlerExW(consoleServiceName, control, nullptr);
+    if (!statusHandle || !stopEvent) return;
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) {
+        status(SERVICE_STOPPED, GetLastError());
+        if (job) CloseHandle(job);
+        CloseHandle(stopEvent);
+        return;
+    }
+    status(SERVICE_RUNNING);
+    HANDLE worker = nullptr;
+    DWORD session = MAXDWORD;
+    while (WaitForSingleObject(stopEvent, 500) == WAIT_TIMEOUT) {
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        if (worker && (console != session || WaitForSingleObject(worker, 0) == WAIT_OBJECT_0)) {
+            TerminateJobObject(job, ERROR_CANCELLED);
+            WaitForSingleObject(worker, 2000);
+            CloseHandle(worker);
+            worker = nullptr;
+        }
+        if (!worker && console != MAXDWORD && console != 0) {
+            session = console;
+            worker = launchWorker(console, job);
+        }
+    }
+    CloseHandle(job);
+    if (worker) {
+        WaitForSingleObject(worker, 3000);
+        CloseHandle(worker);
+    }
+    status(SERVICE_STOPPED);
+    CloseHandle(stopEvent);
+}
+}
+
+QString tokenSid(HANDLE token)
+{
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<BYTE> info(size);
+    const bool ok = size && GetTokenInformation(token, TokenUser, info.data(), size, &size);
+    LPWSTR sid = nullptr;
+    if (!ok || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(info.data())->User.Sid, &sid))
+        return {};
+    const auto result = QString::fromWCharArray(sid);
+    LocalFree(sid);
+    return result;
+}
+
+QString processSid(HANDLE process)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+    const auto sid = tokenSid(token);
+    CloseHandle(token);
+    return sid;
+}
+
+DWORD configureService(bool start, bool remove)
+{
+    const auto path = installedConsoleHost();
+    if (path.isEmpty() || path.compare(processImage(GetCurrentProcessId()), Qt::CaseInsensitive) != 0)
+        return ERROR_BAD_PATHNAME;
+    const auto command = (L"\"" + QDir::toNativeSeparators(path).toStdWString() + L"\"");
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | (start ? SC_MANAGER_CREATE_SERVICE : 0));
+    if (!manager) return GetLastError();
+    SC_HANDLE service = OpenServiceW(manager, consoleServiceName, SERVICE_QUERY_STATUS | SERVICE_START |
+                                     SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE);
+    DWORD error = service ? ERROR_SUCCESS : GetLastError();
+    if (start && !service && error == ERROR_SERVICE_DOES_NOT_EXIST) {
+        service = CreateServiceW(manager, consoleServiceName, L"WWMM Remote Host", SERVICE_ALL_ACCESS,
+                                 SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                 command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+        error = service ? ERROR_SUCCESS : GetLastError();
+    }
+    if (service) {
+        SERVICE_STATUS s{};
+        if (start) {
+            if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
+                                      command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
+                error = GetLastError();
+            else if (!StartServiceW(service, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+                error = GetLastError();
+        } else {
+            if (!ControlService(service, SERVICE_CONTROL_STOP, &s) && GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
+                error = GetLastError();
+            const auto deadline = GetTickCount64() + 10000;
+            while (!error && QueryServiceStatus(service, &s) && s.dwCurrentState != SERVICE_STOPPED) {
+                if (GetTickCount64() >= deadline) { error = ERROR_TIMEOUT; break; }
+                Sleep(100);
+            }
+            if (!error && remove && !DeleteService(service)) error = GetLastError();
+        }
+        CloseServiceHandle(service);
+    } else if (!start && error == ERROR_SERVICE_DOES_NOT_EXIST) {
+        error = ERROR_SUCCESS;
+    }
+    CloseServiceHandle(manager);
+    return error;
+}
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    using namespace wwmm;
+    SetDllDirectoryW(L"");
+    if (argc == 2 && wcscmp(argv[1], L"--lock-screen") == 0) {
+        if (processSid(GetCurrentProcess()) != QStringLiteral("S-1-5-18")) return ERROR_ACCESS_DENIED;
+        runConsoleWorker();
+        return 0;
+    }
+    if (argc == 2 && wcscmp(argv[1], L"--start-service") == 0) return configureService(true, false);
+    if (argc == 2 && wcscmp(argv[1], L"--stop-service") == 0) return configureService(false, false);
+    if (argc == 2 && wcscmp(argv[1], L"--remove-service") == 0) return configureService(false, true);
+    const bool unenroll = argc == 4 && wcscmp(argv[1], L"--unenroll") == 0;
+    if (argc == 4 && (unenroll || wcscmp(argv[1], L"--enroll") == 0)) {
+        HANDLE installer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, QString::fromWCharArray(argv[2]).toUInt());
+        if (!installer) return ERROR_INVALID_PARAMETER;
+        const auto sid = processSid(installer);
+        CloseHandle(installer);
+        if (sid.isEmpty()) return ERROR_INVALID_SID;
+        QSettings config(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\WWMM Remote\\Console\\Users"), QSettings::Registry64Format);
+        if (unenroll) {
+            config.remove(sid);
+        } else {
+            QFile digest(QFileInfo(installedConsoleHost()).absolutePath() + QStringLiteral("/client.sha256"));
+            if (!digest.open(QIODevice::ReadOnly)) return ERROR_INVALID_DATA;
+            const auto approved = digest.read(66).trimmed();
+            if (approved.size() != 64 || QByteArray::fromHex(approved).size() != 32) return ERROR_INVALID_DATA;
+            const auto path = QDir::fromNativeSeparators(QString::fromWCharArray(argv[3]));
+            const auto last = config.value(sid + "/hash").toByteArray();
+            if (last != approved && !last.isEmpty() && config.value(sid + "/path").toString() == path)
+                config.setValue(sid + "/previousHash", last);
+            config.setValue(sid + "/hash", approved);
+            config.setValue(sid + "/path", path);
+        }
+        config.sync();
+        if (config.status() != QSettings::NoError) return ERROR_ACCESS_DENIED;
+        return unenroll && config.allKeys().isEmpty() ? 10 : 0;
+    }
+    if (argc != 1) return ERROR_INVALID_PARAMETER;
+    wchar_t name[] = L"WWMMConsole";
+    SERVICE_TABLE_ENTRYW entries[] = {{name, serviceMain}, {nullptr, nullptr}};
+    return StartServiceCtrlDispatcherW(entries) ? 0 : int(GetLastError());
+}

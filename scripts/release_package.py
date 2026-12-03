@@ -42,10 +42,10 @@ def supports_windows_arch(path):
 def package_windows(stage, archive):
     required = [f"{APP}.exe", "Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll",
                 "plugins/platforms/qwindows.dll", "wwmm-update.exe", "vcruntime140.dll", "msvcp140.dll",
-                "wwmm-vdd-setup.exe", f"vdd/{DLL}", f"vdd/{INF}", f"vdd/{CAT}"]
+                "wwmm-vdd-setup.exe", "wwmm-session-host.exe", f"vdd/{DLL}", f"vdd/{INF}", f"vdd/{CAT}"]
     for name in required:
         require_file(stage / name)
-    binaries = [stage / required[0], stage / "wwmm-update.exe", stage / "wwmm-vdd-setup.exe", *stage.rglob("*.dll")]
+    binaries = [stage / required[0], stage / "wwmm-update.exe", stage / "wwmm-vdd-setup.exe", stage / "wwmm-session-host.exe", *stage.rglob("*.dll")]
     for binary in binaries:
         if not supports_windows_arch(binary):
             raise ValueError(f"{binary.name} (PE 0x{windows_machine(binary):04x}) cannot run natively on x64")
@@ -100,7 +100,7 @@ def main():
     require_file(qt / "lib/cmake/Qt6/Qt6Config.cmake")
     os.environ["PATH"] = str(qt / "bin") + os.pathsep + os.environ["PATH"]
     configure = ["cmake", "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                 "-DBUILD_TESTING=OFF", f"-DCMAKE_PREFIX_PATH={qt}"]
+                 "-DBUILD_TESTING=ON", f"-DCMAKE_PREFIX_PATH={qt}"]
     if "GITHUB_RUN_NUMBER" in os.environ:
         configure.append(f"-DWWMM_BUILD_NUMBER={int(os.environ['GITHUB_RUN_NUMBER'])}")
     if windows:
@@ -109,9 +109,13 @@ def main():
     else:
         configure.append("-DCMAKE_OSX_ARCHITECTURES=arm64")
     subprocess.run(configure, check=True)
-    targets = ["wwmm_remote", "wwmm_vdd_setup"] if windows else ["wwmm_remote"]
+    targets = ["wwmm_remote", "wwmm_desktop_tests"]
+    if windows:
+        targets.extend(["wwmm_vdd_setup", "wwmm_session_host"])
     subprocess.run(["cmake", "--build", build, "--target", *targets, "--parallel",
                     str(min(os.cpu_count() or 2, 8))], check=True)
+    subprocess.run(["ctest", "--test-dir", build, "-R", "^wwmm_console_mock$",
+                    "--no-tests=error", "--output-on-failure"], check=True)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     version = re.search(r"^CMAKE_PROJECT_VERSION:STATIC=([\d.]+)$", cache, re.MULTILINE).group(1)
     output = ROOT / "dist" / version
@@ -125,9 +129,6 @@ def main():
                      "libSRTP-LICENSE", "Opus-LICENSE", f"qtbase-{QT_VERSION}.spdx"]:
             require_file(notices / name)
         install_license_files(notices)
-        if windows:
-            require_file(notices / f"qtactiveqt-{QT_VERSION}.spdx")
-            require_file(notices / "Qt-ActiveQt-BSD-3-Clause.txt")
         helper = (stage / "wwmm-update.exe" if windows else stage / f"{APP}.app/Contents/Helpers/wwmm-update")
         helper.parent.mkdir(exist_ok=True)
         goenv = dict(os.environ, CGO_ENABLED="0", GOOS="windows" if windows else "darwin",

@@ -7,7 +7,7 @@ namespace wwmm {
 void DesktopSession::appendMediaOptions(QByteArray &message) const
 {
     if (initialMediaPrefsProtocol_) {
-        message.append(char(windowsSignInProtocol_ ? 23 : 22)).append(char(captureCursor_)).append(char(formatLimit_)).append(char(preferredFormat_))
+        message.append(char(22)).append(char(captureCursor_)).append(char(formatLimit_)).append(char(preferredFormat_))
             .append(char(qualityLimit_)).append(char(frameRateLimit_));
     } else if (codecProtocol_) {
         message.append(char(capsLockProtocol_ ? 21 : cursorShapeProtocol_ ? 20 : 19)).append(char(captureCursor_))

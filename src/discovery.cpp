@@ -135,8 +135,6 @@ QList<Advertisement> Discovery::advertisements() const
                      {"name", QString::fromLatin1(name_.toUtf8().toBase64(QByteArray::Base64UrlEncoding |
                                                                           QByteArray::OmitTrailingEquals))},
                      {"os", osName(localOS())}}, !capabilitiesReady_});
-        if (localOS() == DesktopOS::windows)
-            ads.last().fields.insert("winlogin", "1");
         if (hevc444_)
             ads.last().fields.insert("yuv444", "1");
         for (const auto &[medium, hint] : linkHints)
@@ -196,8 +194,7 @@ void Discovery::resolved(unsigned index, const QString &instance, quint16 port, 
                       fields.value("cshape") == "1",
                       peerMedium(fields),
                       fields.value("capslock") == "1",
-                      fields.value("qinit") == "1",
-                      os == "Windows" && fields.value("qinit") == "1" && fields.value("winlogin") == "1"};
+                      fields.value("qinit") == "1"};
     const auto previous = seen_.constFind(source);
     if (previous == seen_.cend() ? seen_.size() >= 256 : *previous == peer)
         return;
@@ -217,7 +214,7 @@ const QMap<QByteArray, NearbyDevice> &Discovery::devicesByKey() const
         return *byKey_;
     auto &unique = byKey_.emplace();
     auto preference = [](const NearbyDevice &d) {
-        return std::tuple{d.desktop, d.windowsSignIn, d.initialMediaPrefs, d.capsLockState, d.cursorShape, d.extendedDesktop,
+        return std::tuple{d.desktop, d.initialMediaPrefs, d.capsLockState, d.cursorShape, d.extendedDesktop,
                           d.richMedia, d.adaptiveVideo, d.cursorVisibility, d.macKeyboard, d.rttProbe,
                           d.frameRateControl, d.codecNegotiation, d.hevc, d.hevc444,
                           std::min(d.link.medium, d.peerMedium), d.link.medium, d.peerMedium,

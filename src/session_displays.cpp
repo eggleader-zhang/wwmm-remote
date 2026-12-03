@@ -20,7 +20,7 @@ QByteArray selection(char op, quint64 id)
 }
 } // namespace
 
-void DesktopSession::updateHostDisplays(QList<DesktopDisplay> available, bool restart)
+void DesktopSession::updateHostDisplays(QList<DesktopDisplay> available, bool restart, const QString &restoreScreen)
 {
     if (state_ != Sharing)
         return;
@@ -38,8 +38,8 @@ void DesktopSession::updateHostDisplays(QList<DesktopDisplay> available, bool re
     auto first = primary == available.cend() ? available.cbegin() : primary;
     if (!current) {
         rememberOnPresent_.clear();
-        if (!display_ && extended_) {
-            const auto saved = store_.preferredDisplay(selected_);
+        if ((!display_ || !restoreScreen.isEmpty() || (old != displays_.cend() && old->output == DisplayOutput::SignIn)) && extended_) {
+            const auto saved = restoreScreen.isEmpty() ? store_.preferredDisplay(selected_) : restoreScreen;
             if (saved.isEmpty())
                 rememberOnPresent_ = first->persistentId;
             else {

@@ -35,13 +35,16 @@ struct ConnectionStats {
 class DesktopSession final : public QObject {
     Q_OBJECT
   public:
-    enum State { Idle, Connecting, Waiting, Requested, Sharing, Viewing, Interrupted, WindowsSignIn };
+    enum State { Idle, Connecting, Waiting, Requested, Sharing, Viewing, Interrupted };
 
     DesktopSession(LanProbe &probe, DeviceStore &store, std::function<bool(QString &)> allowInput,
-                   QObject *parent = nullptr, std::function<VideoCodecCapabilities()> probeCodecs = localVideoCapabilities);
+                   QObject *parent = nullptr, std::function<VideoCodecCapabilities()> probeCodecs = localVideoCapabilities,
+                   DesktopOS platform = localOS());
     ~DesktopSession() override;
 
     State state() const { return state_; }
+    void setHostScreenLocked(bool locked);
+    bool authorizedForLockScreen() const { return state_ == Sharing && store_.allowsDirectAccess(selected_); }
     bool canInstallUpdate() const { return state_ == Idle && !control_ && data_.fileState() == SessionData::NoFile; }
     bool reserveUpdate() { return installing_ = canInstallUpdate(); }
     void releaseUpdate() { installing_ = false; }
@@ -98,7 +101,7 @@ class DesktopSession final : public QObject {
 
     quint64 displayId() const { return display_; }
 
-    void updateHostDisplays(QList<DesktopDisplay> displays, bool restart = false);
+    void updateHostDisplays(QList<DesktopDisplay> displays, bool restart = false, const QString &restoreScreen = {});
     void chooseDisplay(quint64 id);
     void picturePresented();
 
@@ -131,7 +134,6 @@ class DesktopSession final : public QObject {
   signals:
     void changed();
     void ended(bool targetUnreachable);
-    void windowsSignInRequired(const QHostAddress &peer, quint16 port);
     void displaysChanged();
     void displaySwitched(bool formatOnly);
     void beforePaste();
@@ -161,7 +163,6 @@ class DesktopSession final : public QObject {
     Format preferredVideoFormat() const;
     Format localFormatLimit(bool encoding) const;
     void startControl();
-    void authorizeDesktopRequest();
     void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint);
     void setPeerProtocol(DesktopOS os, int version, bool withInput);
     void applyVideoFormat(Format active, Format preferred);
@@ -189,6 +190,7 @@ class DesktopSession final : public QObject {
     void checkStillFrame();
     void finishSession(const QString &reason, bool transportLost);
     void receiveInput(const InputEvent &event);
+    const DesktopOS platform_;
     LanProbe &probe_;
     DeviceStore &store_;
     std::function<bool(QString &)> allowInput_;
@@ -204,9 +206,9 @@ class DesktopSession final : public QObject {
     ConnectionStats stats_;
     bool host_ = false, received_ = false, rich_ = false, adaptive_ = false, retrying_ = false;
     bool usingDirectAccess_ = false;
+    bool hostScreenLocked_ = false;
+    void offerHostData();
     bool initialMediaPrefsProtocol_ = false;
-    bool windowsSignInProtocol_ = false;
-    std::function<std::optional<quint16>()> windowsSignInPort_;
     std::optional<VideoQuality> initialQuality_;
     std::optional<int> initialFrameRate_;
     VideoQuality quality_ = VideoQuality::FullHD, qualityLimit_ = VideoQuality::FullHD;

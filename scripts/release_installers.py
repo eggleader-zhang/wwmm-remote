@@ -135,9 +135,21 @@ def win_payload(inputs, work, version):
             raise ValueError("驱动安装工具中找不到唯一的证书指纹字段")
         fingerprint = hashlib.sha256(certificate.read_bytes()).hexdigest().encode("ascii")
         setup.write_bytes(executable.replace(placeholder, marker + fingerprint))
-    for exe in (payload / (NAME + ".exe"), payload / "wwmm-update.exe", setup):
+    host = payload / "wwmm-session-host.exe"
+    for exe in (payload / (NAME + ".exe"), payload / "wwmm-update.exe", setup, host):
         windows_sign(exe)
     iscc = inno_tool()
+    host_files = work / "console-host"
+    host_files.mkdir()
+    shutil.copy2(host, host_files)
+    for library in payload.glob("*.dll"):
+        shutil.copy2(library, host_files)
+    shutil.copytree(payload / "third-party", host_files / "third-party")
+    digest = hashlib.sha256((payload / (NAME + ".exe")).read_bytes()).hexdigest()
+    (host_files / "client.sha256").write_text(digest, encoding="ascii")
+    run(iscc, "/Qp", f"/DAppVersion={version}", f"/DHostFiles={host_files}", f"/DOutput={payload}",
+        ROOT / "installer/windows/console.iss")
+    windows_sign(payload / "wwmm-host-setup.exe")
     # 某些构建机缺少官方简体中文语言文件，使用固定版本的上游翻译。
     lang = Path(iscc).parent / "Languages/ChineseSimplified.isl"
     script = (ROOT / "installer/windows/setup.iss").read_text(encoding="utf-8-sig")

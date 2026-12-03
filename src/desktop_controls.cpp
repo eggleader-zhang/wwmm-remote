@@ -8,6 +8,11 @@
 #endif
 
 #include "desktop_controls.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/console_bridge.h"
+#include "../platform/windows/console_session.h"
+#include "../platform/windows/headless_workspace.h"
+#endif
 #include "desktop_viewer.h"
 #include "desktop_tray.h"
 #include "input_window.h"
@@ -518,12 +523,6 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     cursorTimer_.setTimerType(Qt::PreciseTimer);
     connect(&cursorTimer_, &QTimer::timeout, this, &DesktopControls::refreshCursorShape);
     setObjectName("desktopSessionStatus");
-#ifdef Q_OS_WIN
-    connect(&session, &DesktopSession::windowsSignInRequired, this, [this](const QHostAddress &peer, quint16 port) {
-        openViewer();
-        viewer_->beginWindowsSignIn(peer, port);
-    });
-#endif
     setAttribute(Qt::WA_StyledBackground);
     setStyleSheet(QStringLiteral(R"(
         QWidget#desktopSessionStatus {
@@ -601,11 +600,26 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         if (transfer_)
             transfer_->pollClipboard();
     });
+#ifdef Q_OS_WIN
+    sessionPoll_.setInterval(250);
+    connect(&sessionPoll_, &QTimer::timeout, this, [this] {
+        if (console_ || currentHostDesktop() != HostDesktop::User) updateHostDisplays();
+    });
+#endif
     topology_.setSingleShot(true);
     topology_.setInterval(120);
     auto topologyChanged = [this] {
-        if (session_.state() == DesktopSession::Sharing)
+        if (session_.state() == DesktopSession::Sharing) {
             topology_.start();
+        }
+#ifdef Q_OS_WIN
+        else if (retainHeadless_ && virtualDisplay_ && currentHostDesktop() == HostDesktop::User &&
+                 !windowsDisplayPlan(desktopDisplays(), VirtualDisplayMode::AutoWhenEmpty).retain) {
+            headlessWorkspace_.reset();
+            virtualDisplay_.reset();
+            retainHeadless_ = false;
+        }
+#endif
     };
     auto watchScreen = [this, topologyChanged](QScreen *screen) {
         connect(screen, &QScreen::geometryChanged, this, topologyChanged);
@@ -659,11 +673,6 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     });
     connect(&session, &DesktopSession::frame, this, [this](const QByteArray &frame, quint32 time) {
         if (player_ && viewer_) {
-#ifdef Q_OS_WIN
-            // Presenting requires a visible HWND. Expose the video surface before submitting the first frame.
-            if (!callbacks_->receivedStamp)
-                viewer_->revealWindowsDesktop();
-#endif
             if (!callbacks_->receivedStamp)
                 callbacks_->presentationStall.start();
             if (!callbacks_->receivedStamp || !viewer_->inputSurface()->hasPictureSize())
@@ -677,6 +686,17 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         }
     });
     connect(&session, &DesktopSession::inputReceived, this, [this](const InputEvent &event) {
+#ifdef Q_OS_WIN
+        if (console_) {
+            if (session_.authorizedForLockScreen() && session_.displayId() == lockDisplayId)
+                console_->input(event);
+            return;
+        }
+        if (QGuiApplication::platformName() != QStringLiteral("offscreen") && currentHostDesktop() != HostDesktop::User) {
+            topology_.start();
+            return;
+        }
+#endif
         if (!input_)
             return;
         const bool windowsTaskView = session_.supportsRttProbe() && localOS() == DesktopOS::windows &&
@@ -854,10 +874,6 @@ void DesktopControls::updateConnectionStats()
 
 void DesktopControls::endMedia(bool keepViewer)
 {
-#ifdef Q_OS_WIN
-    if (viewer_)
-        viewer_->endWindowsSignIn();
-#endif
     closeSound();
     retireMedia();
     captureFailures_ = 0;
@@ -867,10 +883,14 @@ void DesktopControls::endMedia(bool keepViewer)
     virtualDisplayWaitAttempts_ = 0;
     virtualDisplayAttempted_ = false;
     virtualDisplayError_.clear();
-    if (virtualDisplay_) {
-        virtualDisplay_->destroy();
+#ifdef Q_OS_WIN
+    sessionPoll_.stop();
+    retriedAttach_ = false;
+    console_.reset();
+    beforeLockScreen_.clear();
+    if (!retainHeadless_)
+#endif
         virtualDisplay_.reset();
-    }
     sleepGuard_.reset();
     topology_.stop();
     viewerCursorShape_.reset();
@@ -1084,9 +1104,6 @@ void DesktopControls::updateState()
         if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
         break;
-    case DesktopSession::WindowsSignIn:
-        label_->setText(tr("等待 Windows 登录并解锁被控桌面…"));
-        break;
     case DesktopSession::Requested: {
         label_->setText(
             (session_.extended()
@@ -1200,6 +1217,79 @@ void DesktopControls::updateHostDisplays()
         return;
     }
 
+#ifdef Q_OS_WIN
+    if (!sessionPoll_.isActive()) sessionPoll_.start();
+    const auto route = currentHostDesktop();
+    if (route != HostDesktop::User) {
+        if (!session_.authorizedForLockScreen())
+            return session_.stop(tr("此设备需要被控用户在桌面确认，尚未获准锁屏直连。"));
+        if (!console_) {
+            session_.setHostScreenLocked(true);
+            for (const auto &screen : session_.displays())
+                if (screen.id == session_.displayId()) beforeLockScreen_ = screen.persistentId;
+            console_ = std::make_unique<ConsoleBridge>(session_.peerOS(), session_.interactive(), virtualDisplayMode(),
+                                                       virtualDisplayPreferredSize(), [this] { topology_.start(); });
+        }
+        console_->poll();
+        if (console_->needsVirtualDisplay() && !virtualDisplay_ && !virtualDisplayAttempted_) {
+            retainHeadless_ = virtualDisplayMode() == VirtualDisplayMode::AutoWhenEmpty;
+            if (!startVirtualDisplay()) return session_.stop(virtualDisplayError_);
+        }
+        if (console_->size().isValid()) virtualDisplayWait_.stop();
+        if (!console_->error().isEmpty()) return session_.stop(console_->error());
+        const QSize dimensions = console_->size().isValid() ? console_->size() : QSize(1920, 1080);
+        session_.updateHostDisplays({{lockDisplayId, tr("Windows 锁屏"), dimensions, true, {}, DisplayOutput::SignIn}});
+        return;
+    }
+    if (console_) {
+        console_.reset();
+        session_.setHostScreenLocked(false);
+    }
+    auto available = desktopDisplays();
+    if (GetSystemMetrics(SM_REMOTESESSION)) {
+        for (auto &screen : available)
+            if (screen.output == DisplayOutput::Remote) screen.output = DisplayOutput::Physical;
+    }
+    const auto mode = virtualDisplayMode();
+    auto plan = windowsDisplayPlan(available, mode, session_.displayId());
+    retainHeadless_ = plan.retain;
+    if (plan.retain && !plan.attach) {
+        if (!headlessWorkspace_) headlessWorkspace_ = std::make_unique<HeadlessWorkspace>();
+        QString error;
+        if (!headlessWorkspace_->select(available, error)) return session_.stop(error);
+    } else if (!plan.retain) {
+        headlessWorkspace_.reset();
+    }
+    if (virtualDisplay_ && !plan.retain && mode != VirtualDisplayMode::AlwaysOnShare &&
+        (mode == VirtualDisplayMode::Disabled || virtualDisplay_->displayId() != session_.displayId())) {
+        virtualDisplay_.reset();
+        plan = windowsDisplayPlan(desktopDisplays(), mode, session_.displayId());
+    }
+    if (plan.attach) {
+        if (virtualDisplay_ && !virtualDisplayWait_.isActive()) {
+            virtualDisplayWaitAttempts_ = 0;
+            virtualDisplayWait_.start();
+        }
+        if (!virtualDisplay_ && !virtualDisplayAttempted_) startVirtualDisplay();
+        if (virtualDisplayWait_.isActive() && virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit) return;
+        if (virtualDisplay_ && !retriedAttach_) {
+            retriedAttach_ = true;
+            virtualDisplay_.reset();
+            virtualDisplayWaitAttempts_ = 0;
+            if (startVirtualDisplay()) return;
+        }
+        return session_.stop(virtualDisplayError_.isEmpty() ? tr("Windows 尚未激活 WWMM 虚拟显示器。") : virtualDisplayError_);
+    }
+    retriedAttach_ = false;
+    virtualDisplayWait_.stop();
+    virtualDisplayWaitAttempts_ = 0;
+    virtualDisplayAttempted_ = false;
+    auto displays = std::move(plan.screens);
+    auto virtualScreen = std::find_if(displays.begin(), displays.end(), [](const auto &d) {
+        return d.output == DisplayOutput::WwmmVirtual;
+    });
+    const bool preferVirtual = mode == VirtualDisplayMode::AlwaysOnShare;
+#else
     auto displays = desktopDisplays();
     const auto mode = virtualDisplayMode();
     const bool virtualActive = virtualDisplay_ && virtualDisplay_->isActive();
@@ -1262,14 +1352,20 @@ void DesktopControls::updateHostDisplays()
         return session_.stop(reason);
     }
 
-    if (plan.preferVirtualDisplay && !session_.displayId() && virtualScreen != displays.end()) {
+    const bool preferVirtual = plan.preferVirtualDisplay;
+#endif
+    if (preferVirtual && !session_.displayId() && virtualScreen != displays.end()) {
         // 首次选屏时锁定虚拟屏，随后发布完整拓扑，保留手动切换和已保存的物理屏偏好。
         std::rotate(displays.begin(), virtualScreen, std::next(virtualScreen));
         session_.updateHostDisplays({displays.first()});
     }
     // 先更新拓扑，让原屏幕消失时正常切屏。仍使用原采集时再按现有策略恢复视频。
     const bool restart = captureError_ && session_.extended() && displays != session_.displays();
+#ifdef Q_OS_WIN
+    session_.updateHostDisplays(std::move(displays), restart, std::exchange(beforeLockScreen_, {}));
+#else
     session_.updateHostDisplays(std::move(displays), restart);
+#endif
     if (captureError_) {
         const auto error = *std::exchange(captureError_, std::nullopt);
         ++captureFailures_;
@@ -1315,6 +1411,9 @@ void DesktopControls::switchDisplay(bool formatOnly)
             tr("%1 正在%2 %3")
                 .arg(session_.peerName(), session_.interactive() ? tr("控制") : tr("查看"), name));
         startCapture();
+#ifdef Q_OS_WIN
+        if (console_) return;
+#endif
         if (session_.interactive() && !formatOnly) {
             inputSink_ = createInputSink(session_.displayId());
             input_ = std::make_unique<HostInput>(session_.peerOS(), localOS(), *inputSink_);
@@ -1376,6 +1475,12 @@ void DesktopControls::startCapture()
     if (!send)
         return;
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
+#ifdef Q_OS_WIN
+    if (console_) {
+        capture_ = console_->capture(std::move(send), session_.quality(), session_.codec(), session_.chroma());
+        return;
+    }
+#endif
     gate->clearCaptureFailures = captureFailures_ > 0;
     const bool trackMotion = session_.quality() >= VideoQuality::FullHD;
     capture_ = captureDesktop(
@@ -1438,7 +1543,7 @@ void DesktopControls::openViewer()
         viewer_->setPeerName(name);
         viewer_->setWindowTitle(title);
         updateConnectionStats();
-        if (control && session_.state() == DesktopSession::Viewing)
+        if (control)
             viewer_->focusVideo();
         return;
     }
@@ -1446,9 +1551,6 @@ void DesktopControls::openViewer()
     auto *window = new DesktopViewer(nullptr, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
                                      mapsMacKeys ? macKeysAction_ : nullptr);
     viewer_ = window;
-#ifdef Q_OS_WIN
-    connect(window, &DesktopViewer::windowsSignInConnectionLost, &session_, &DesktopSession::interrupt);
-#endif
     // 关闭会话时延迟删除窗口，退出应用时也立即回收尚未处理延迟删除的窗口。
     connect(this, &QObject::destroyed, window, [window] { delete window; });
     viewer_->setPeerIdentity(session_.peerKey());
@@ -1530,7 +1632,7 @@ void DesktopControls::openViewer()
     connect(viewer_, &QDialog::finished, this, [this] { session_.stop(); });
     updateConnectionStats();
     viewer_->show();
-    if (control && session_.state() == DesktopSession::Viewing)
+    if (control)
         viewer_->focusVideo();
 }
 

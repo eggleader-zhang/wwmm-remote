@@ -166,11 +166,16 @@ INPUT moveTo(ScreenPoint p, const RECT &rect)
 
 class WinInput final : public InputSink {
     HMONITOR monitor_;
+    std::function<bool()> active_;
+    bool send(UINT n, INPUT *events) const
+    {
+        return (!active_ || active_()) && SendInput(n, events, sizeof(INPUT)) == n;
+    }
 
   public:
-    explicit WinInput(quint64 display)
+    explicit WinInput(quint64 display, std::function<bool()> active = {})
         : monitor_(display ? reinterpret_cast<HMONITOR>(quintptr(display))
-                           : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY))
+                           : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)), active_(std::move(active))
     {
     }
     bool key(quint8 usage, bool down, bool) override
@@ -186,7 +191,7 @@ class WinInput final : public InputSink {
             i.ki.wScan = 0;
             i.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
         }
-        return SendInput(1, &i, sizeof(INPUT)) == 1;
+        return send(1, &i);
     }
 
     quint8 letterKey(quint8 letter) override
@@ -205,7 +210,7 @@ class WinInput final : public InputSink {
             batch.append(keyInput(c.unicode(), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
         }
         const UINT n = UINT(batch.size());
-        return !n || SendInput(n, batch.data(), sizeof(INPUT)) == n;
+        return !n || send(n, batch.data());
     }
 
     bool pointer(ScreenPoint p, MouseButton b, InputKind kind) override
@@ -216,7 +221,7 @@ class WinInput final : public InputSink {
             return false;
         INPUT events[2] = {moveTo(p, info.rcMonitor), {}};
         if (kind == InputKind::Move)
-            return SendInput(1, events, sizeof(INPUT)) == 1;
+            return send(1, events);
         const int index = int(b) - 1;
         if (index < 0 || index >= 5)
             return false;
@@ -229,7 +234,7 @@ class WinInput final : public InputSink {
                                                                                 : index == 4 ? XBUTTON2
                                                                                              : 0);
         const UINT count = positioned ? 2 : 1;
-        return SendInput(count, positioned ? events : events + 1, sizeof(INPUT)) == count;
+        return send(count, positioned ? events : events + 1);
     }
 
     bool wheel(ScreenPoint p, qint16 x, qint16 y, bool pixels) override
@@ -245,7 +250,7 @@ class WinInput final : public InputSink {
         // Qt horizontal deltas are positive to the left; Windows wheel messages are positive to the right.
         if (x)
             events[n++] = mouseInput(MOUSEEVENTF_HWHEEL, DWORD(-x * factor));
-        return SendInput(n, events, sizeof(INPUT)) == n;
+        return send(n, events);
     }
 };
 
@@ -330,6 +335,11 @@ bool allowRemoteInput(QString &)
 std::unique_ptr<InputSink> createInputSink(quint64 display)
 {
     return std::make_unique<WinInput>(display);
+}
+
+std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active)
+{
+    return std::make_unique<WinInput>(display, std::move(active));
 }
 
 std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)

@@ -1,0 +1,125 @@
+#include "console_bridge.h"
+#include "console_session.h"
+#include <QPointer>
+#include <QtEndian>
+
+namespace wwmm {
+ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
+                             std::function<void()> changed)
+    : ConsoleBridge(source, control, mode, requested, std::move(changed), consolePipeName, authenticConsoleWorker) {}
+
+ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
+                             std::function<void()> changed, QString endpoint, std::function<bool(qintptr)> verify)
+    : endpoint_(std::move(endpoint)), changed_(std::move(changed))
+{
+    hello_.resize(7);
+    hello_[0] = char(source);
+    hello_[1] = char(control);
+    hello_[2] = char(mode);
+    qToBigEndian(quint16(requested.width()), hello_.data() + 3);
+    qToBigEndian(quint16(requested.height()), hello_.data() + 5);
+    socket_.setReadBufferSize(2 * consoleFrameLimit);
+    connect(&socket_, &QLocalSocket::connected, this, [this, verify = std::move(verify)] {
+        if (!verify(socket_.socketDescriptor())) {
+            error_ = tr("Windows 会话服务身份校验失败。");
+            socket_.abort();
+            return;
+        }
+        connected_ = true;
+        send('H', hello_);
+    });
+    connect(&socket_, &QLocalSocket::readyRead, this, &ConsoleBridge::receive);
+    connect(&socket_, &QLocalSocket::disconnected, this, [this] {
+        if (size_.isValid()) started_.restart();
+        needsVirtual_ = false;
+        connected_ = false;
+        size_ = {};
+        buffer_.clear();
+    });
+    started_.start();
+}
+
+ConsoleBridge::~ConsoleBridge()
+{
+    // QLocalSocket can emit disconnected synchronously while releasing a Windows pipe.
+    socket_.disconnect(this);
+    socket_.abort();
+}
+
+void ConsoleBridge::poll()
+{
+    if (!error_.isEmpty()) return;
+    if (!size_.isValid() && started_.elapsed() > 9000) {
+        error_ = tr("无法接入运行 WWMM 的 Windows 会话。请检查被控端的 WWMM Remote Host 服务及当前登录的用户。");
+        return;
+    }
+    if (socket_.state() == QLocalSocket::UnconnectedState)
+        socket_.connectToServer(endpoint_);
+}
+
+void ConsoleBridge::send(char op, QByteArray payload)
+{
+    if (!connected_) return;
+    const auto packet = consolePacket(op, payload);
+    if (socket_.bytesToWrite() >= 65536 || socket_.write(packet) != packet.size()) {
+        error_ = tr("Windows 会话服务的本机连接已中断。");
+        socket_.abort();
+    }
+}
+
+void ConsoleBridge::input(const InputEvent &event)
+{
+    if (size_.isValid() && frame_)
+        send('I', packInput(event));
+}
+
+void ConsoleBridge::receive()
+{
+    buffer_ += socket_.readAll();
+    while (buffer_.size() >= 4) {
+        const auto n = qFromBigEndian<quint32>(buffer_.constData());
+        if (!n || n > consoleFrameLimit) {
+            error_ = tr("Windows 会话服务返回了无效数据。");
+            return socket_.abort();
+        }
+        if (buffer_.size() < n + 4) return;
+        const auto data = buffer_.mid(4, n);
+        buffer_.remove(0, n + 4);
+        if (data == "V") {
+            needsVirtual_ = true;
+            changed_();
+        } else if (data[0] == 'D' && n == 5) {
+            needsVirtual_ = false;
+            size_ = QSize(qFromBigEndian<quint16>(data.constData() + 1), qFromBigEndian<quint16>(data.constData() + 3));
+            if (!setup_.isEmpty()) send('C', setup_);
+            changed_();
+        } else if (data[0] == 'F' && n > 10 && frame_ &&
+                   qFromBigEndian<quint32>(data.constData() + 1) == generation_) {
+            frame_(data.mid(10), qFromBigEndian<quint32>(data.constData() + 5), data[9] != 0);
+        } else if (data[0] == 'E') {
+            error_ = QString::fromUtf8(data.mid(1, 512));
+        }
+    }
+}
+
+std::unique_ptr<DesktopCapture> ConsoleBridge::capture(EncodedFrame frame, VideoQuality quality, VideoCodec codec, VideoChroma chroma)
+{
+    class Capture final : public DesktopCapture {
+      public:
+        explicit Capture(ConsoleBridge *bridge) : bridge_(bridge) {}
+        void refresh() override { if (bridge_) bridge_->send('R'); }
+        void setBitrate(int) override {}
+      private:
+        QPointer<ConsoleBridge> bridge_;
+    };
+    frame_ = std::move(frame);
+    QByteArray setup(7, '\0');
+    qToBigEndian(++generation_, setup.data());
+    setup[4] = char(quality);
+    setup[5] = char(codec);
+    setup[6] = char(chroma);
+    setup_ = setup;
+    if (size_.isValid()) send('C', setup_);
+    return std::make_unique<Capture>(this);
+}
+}

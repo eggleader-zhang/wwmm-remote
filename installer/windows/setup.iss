@@ -25,8 +25,12 @@ AppMutex=Local\WWMMRemote-Desktop
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
+[Tasks]
+Name: "consolehost"; Description: "允许锁屏或关闭微软远程桌面后控制本机（安装 Windows 服务，需管理员权限）"; GroupDescription: "Windows 被控端"
+
 [Files]
-Source: "{#X64}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#X64}\*"; Excludes: "wwmm-host-setup.exe,wwmm-session-host.exe"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#X64}\wwmm-host-setup.exe"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\WWMM Remote"; Filename: "{app}\WWMM Remote.exe"
@@ -41,6 +45,21 @@ Filename: "{app}\WWMM Remote.exe"; Description: "{cm:LaunchProgram,WWMM Remote}"
 [Code]
 var
   VirtualDisplayRestartNeeded: Boolean;
+
+function CurrentProcessId(): LongWord;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+procedure CurStepChanged(Step: TSetupStep);
+var Code: Integer;
+begin
+  if (Step <> ssPostInstall) or not WizardIsTaskSelected('consolehost') then exit;
+  ExtractTemporaryFile('wwmm-host-setup.exe');
+  if not ShellExec('runas', ExpandConstant('{tmp}\wwmm-host-setup.exe'),
+     '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /WWMMOwner=' + IntToStr(CurrentProcessId()) +
+     ' "/WWMMClient=' + ExpandConstant('{app}\WWMM Remote.exe') + '"', '', SW_HIDE,
+     ewWaitUntilTerminated, Code) or (Code <> 0) then
+    RaiseException('未能安装或更新 Windows 会话服务。');
+end;
 
 function HasVirtualDisplayDriverPayload: Boolean;
 begin
@@ -76,6 +95,18 @@ var
   ResultCode: Integer;
   ErrorMessage: String;
 begin
+  if (CurUninstallStep = usUninstall) and FileExists(ExpandConstant('{commonpf64}\WWMM Remote Host\wwmm-session-host.exe')) then
+  begin
+    if not ShellExec('runas', ExpandConstant('{commonpf64}\WWMM Remote Host\wwmm-session-host.exe'),
+       '--unenroll ' + IntToStr(CurrentProcessId()) + ' "' + ExpandConstant('{app}\WWMM Remote.exe') + '"',
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then Abort;
+    if ResultCode = 10 then
+    begin
+      if not ShellExec('runas', ExpandConstant('{commonpf64}\WWMM Remote Host\Uninstall\unins000.exe'),
+          '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then Abort;
+    end;
+    if ResultCode <> 0 then Abort;
+  end;
   { UninstallRun 的 Check 在安装时求值，这里在卸载文件之前检查实时驱动状态。 }
   if (CurUninstallStep <> usUninstall) or not IsVirtualDisplayDriverInstalled then
     exit;

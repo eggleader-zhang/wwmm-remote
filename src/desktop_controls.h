@@ -17,6 +17,10 @@ class QVBoxLayout;
 
 namespace wwmm {
 class DesktopViewer;
+#ifdef Q_OS_WIN
+class ConsoleBridge;
+class HeadlessWorkspace;
+#endif
 class HostPrivacyBar;
 class ShareSleepGuard;
 class TransferBar;
@@ -87,6 +91,13 @@ class DesktopControls final : public QWidget {
     QTimer *focusTimer_;
     QTimer settleMotion_, topology_, frameTimer_, cursorTimer_, virtualDisplayWait_;
     QTimer lidPoll_;
+#ifdef Q_OS_WIN
+    QTimer sessionPoll_;
+    std::unique_ptr<ConsoleBridge> console_;
+    std::unique_ptr<HeadlessWorkspace> headlessWorkspace_;
+    QString beforeLockScreen_;
+    bool retainHeadless_ = false, retriedAttach_ = false;
+#endif
     std::optional<bool> lastLidClosed_;
     int virtualDisplayWaitAttempts_ = 0;
     bool virtualDisplayAttempted_ = false;

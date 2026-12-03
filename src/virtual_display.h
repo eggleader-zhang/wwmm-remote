@@ -1,4 +1,5 @@
 #pragma once
+#include "desktop_display.h"
 #include <QSize>
 #include <QString>
 #include <memory>
@@ -15,6 +16,15 @@ struct VirtualDisplayPlan {
 
 VirtualDisplayPlan planVirtualDisplay(VirtualDisplayMode mode, bool hasPhysicalDisplays,
                                       bool lidClosed, bool hasExternalPhysical);
+
+struct WindowsDisplayPlan {
+    QList<DesktopDisplay> screens;
+    bool attach = false;
+    bool retain = false;
+};
+
+WindowsDisplayPlan windowsDisplayPlan(const QList<DesktopDisplay> &outputs, VirtualDisplayMode mode,
+                                      quint64 current = 0);
 
 struct VirtualDisplayConfig {
     int width = 1920;

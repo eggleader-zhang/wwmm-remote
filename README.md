@@ -82,13 +82,13 @@
    - 双击已配对设备卡片或点击卡片上的电源按钮即可进入远程控制；点击齿轮图标可切换只读查看、免确认直连、重新配对或撤销信任。
    - 在远控窗口顶部可切换多显示器页签、查看/切换远端大写锁定、发送快捷操作（锁屏、任务视图、切换应用、发送文件等），或点击「控制中心」调整画质、帧率、编码、缩放与声音。
 
-### 关闭微软远程桌面后接管 Windows 无头机
-
-两台 Windows 都升级到 2.5.0 或更新版本。在被控机上启用 Windows 远程桌面，用有远程登录权限的账户运行 WWMM 并完成配对。
-
-直接关闭微软远程桌面窗口，保留已登录的 Windows 会话。下次在 WWMM 双击这台设备，点 **「使用 Windows 登录」**，在微软的凭据窗口登录同一账户。如果该设备需要逐次确认，在下方桌面点 **「允许本次控制」**。主控使用 2.5.1 或更新版本时，登录和控制共用一个窗口，收到首帧便原位切换到桌面。结束控制时，内置的远程桌面连接也会断开。
-
 ---
+
+## Windows 被控端的锁屏与显示器
+
+Windows 被控端升级至 2.6.0 时，按安装提示授权 WWMM Remote Host 服务，并在需要无人值守连接的设备上开启现有的免确认授权。运行 WWMM 的用户关闭微软远程桌面后，可以从 Mac 或 Windows 双击这台设备，在同一远控窗口手动解锁 Windows 并回到原用户桌面。被控端已经解锁时直接显示工作区。
+
+虚拟屏自动模式会在无头机上使用已安装的 WWMM Virtual Display。接有实体显示器时，使用 Windows 原来的屏幕布局，可以在远控窗口顶部切换显示器。Windows 本机锁屏和跨用户访问隔离继续生效。
 
 ## 快捷键与技巧
 
@@ -137,7 +137,7 @@
 
 ### 环境要求
 - CMake ≥ 3.24、Ninja、C/C++20 工具链
-- Qt ≥ 6.8 桌面 SDK，包含 `Core`、`Gui`、`Widgets`、`Network`、`Concurrent`。Windows 还需要 ActiveQt 的 `AxContainer`，运行测试需要 `Test`。官方发布包使用 Qt 6.12.1。
+- Qt ≥ 6.8 桌面 SDK（模块：`Core`、`Gui`、`Widgets`、`Network`、`Concurrent`，测试需要 `Test`；官方发布包使用 Qt 6.12.1）
 - 首次配置通过 FetchContent 拉取并校验固定版本依赖：BoringSSL、WebRTC 传输子集、Abseil、libSRTP、Opus。离线构建可通过 `-DFETCHCONTENT_SOURCE_DIR_*` 指定本地源码目录并配合 `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`。
 
 ### macOS
@@ -178,7 +178,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 完整更新日志见 [`docs/releases/`](docs/releases/) 目录：
 
-- Windows 主控在 WWMM 内重新登录已断开的 Windows 桌面。[v2.5.0](docs/releases/v2.5.0.md)
+- [v2.6.0](docs/releases/v2.6.0.md) 支持从 macOS 和 Windows 接回 Windows 原用户桌面，并区分无头、单屏和多屏配置。
 - **[v2.3.0](docs/releases/v2.3.0.md)** — 远端大写锁定指示灯与一键切换（协议 v21），按设备记忆画质/帧率/编码/显示与全屏状态
 - **[v2.2.0](docs/releases/v2.2.0.md)** / **[v2.2.1](docs/releases/v2.2.1.md)** — Parallels 风格控制中心、macOS 原生顶部菜单栏、独立多窗口与任务栏同组、被控栏非激活防护
 - **[v2.1.0](docs/releases/v2.1.0.md) – [v2.1.3](docs/releases/v2.1.3.md)** — 有线链路优先、1 ms 平滑发包与低延迟码控、MacBook 合盖自动镜像虚拟屏、16:10 虚拟屏预设

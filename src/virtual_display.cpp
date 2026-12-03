@@ -1,5 +1,6 @@
 #include "virtual_display.h"
 #include <QSettings>
+#include <algorithm>
 
 namespace wwmm {
 namespace {
@@ -16,6 +17,32 @@ QSize preferredSizeOrDefault(QSize size)
     return size;
 }
 } // 匿名命名空间
+
+WindowsDisplayPlan windowsDisplayPlan(const QList<DesktopDisplay> &outputs, VirtualDisplayMode mode,
+                                      quint64 current)
+{
+    WindowsDisplayPlan plan;
+    const auto has = [&](DisplayOutput kind) {
+        return std::any_of(outputs.cbegin(), outputs.cend(), [kind](const auto &d) { return d.output == kind; });
+    };
+    const bool physical = has(DisplayOutput::Physical);
+    const bool wantsVirtual = mode == VirtualDisplayMode::AlwaysOnShare ||
+                              (mode == VirtualDisplayMode::AutoWhenEmpty && !physical);
+    plan.attach = wantsVirtual && !has(DisplayOutput::WwmmVirtual);
+    plan.retain = mode == VirtualDisplayMode::AutoWhenEmpty && !physical;
+    for (const auto &screen : outputs) {
+        if (screen.output == DisplayOutput::Remote)
+            continue;
+        if (mode == VirtualDisplayMode::AutoWhenEmpty) {
+            if (screen.output == DisplayOutput::OtherVirtual)
+                continue;
+            if (physical && screen.output == DisplayOutput::WwmmVirtual && screen.id != current)
+                continue;
+        }
+        plan.screens.append(screen);
+    }
+    return plan;
+}
 
 VirtualDisplayPlan planVirtualDisplay(VirtualDisplayMode mode, bool hasPhysicalDisplays,
                                       bool lidClosed, bool hasExternalPhysical)

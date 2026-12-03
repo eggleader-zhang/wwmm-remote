@@ -6,15 +6,14 @@
 #include <QMimeData>
 #include <cmath>
 #include "native_desktop.h"
+#include "windows_session_policy.h"
+#ifdef Q_OS_WIN
+#include "../platform/windows/console_bridge.h"
+#include <QLocalServer>
+#endif
 #include "video_packets.h"
 #include "video_link.h"
 #include "virtual_display.h"
-#ifdef Q_OS_WIN
-#include "../platform/windows/rdp_sign_in.h"
-#include <QAxObject>
-#include <QAxWidget>
-#include <QStackedWidget>
-#endif
 #ifdef Q_OS_MACOS
 #include "../platform/macos/video_encoder.h"
 #include "../platform/macos/video_decoder.h"
@@ -84,12 +83,13 @@ struct Node {
     bool inputAllowed = true;
     DesktopSession session;
     explicit Node(const QList<LanAddress> &links = loop(),
-                  std::function<VideoCodecCapabilities()> capabilities = localVideoCapabilities)
+                  std::function<VideoCodecCapabilities()> capabilities = [] { return VideoCodecCapabilities{}; },
+                  DesktopOS platform = localOS())
         : probe([links] { return links; }, 0), session(probe, store, [this](QString &reason) {
               if (!inputAllowed)
                   reason = "Input permission denied";
               return inputAllowed;
-          }, nullptr, std::move(capabilities))
+          }, nullptr, std::move(capabilities), platform)
     {
         QString e;
         if (!store.open(e))
@@ -320,6 +320,13 @@ struct TestDesktopPlayer final : DesktopPlayer {
 };
 
 struct DesktopTransportTest final : VideoLink {
+#ifdef Q_OS_WIN
+    static std::unique_ptr<ConsoleBridge> mockBridge(const QString &endpoint, bool trusted, std::function<void()> changed)
+    {
+        return std::unique_ptr<ConsoleBridge>(new ConsoleBridge(DesktopOS::macOS, true, VirtualDisplayMode::AutoWhenEmpty,
+            {1920,1080}, std::move(changed), endpoint, [trusted](qintptr) { return trusted; }));
+    }
+#endif
     DesktopTransportTest(bool sender, QObject *parent = nullptr)
         : VideoLink(sender, parent, 65530), port(sender ? 10001 : 10002) {}
 
@@ -349,10 +356,6 @@ struct DesktopTransportTest final : VideoLink {
     }
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
-    static void windowsDesktopProbe(DesktopSession &s, std::function<std::optional<quint16>()> probe)
-    {
-        s.windowsSignInPort_ = std::move(probe);
-    }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
     static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
     static VideoQuality hardwareLimit(const DesktopSession &s) { return s.hardwareLimit_; }
@@ -603,6 +606,179 @@ class DesktopTest final : public QObject
 {
     Q_OBJECT
   private slots:
+    void windowsConsoleHandoff_data()
+    {
+        QTest::addColumn<int>("source");
+        QTest::addColumn<int>("physicalCount");
+        for (auto os : {DesktopOS::macOS, DesktopOS::windows})
+            for (int screens = 0; screens <= 2; ++screens)
+                QTest::newRow(qPrintable(QStringLiteral("%1-%2-screens")
+                    .arg(os == DesktopOS::macOS ? "macOS" : "Windows").arg(screens))) << int(os) << screens;
+    }
+
+    void windowsConsoleHandoff()
+    {
+        QFETCH(int, source);
+        QFETCH(int, physicalCount);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto mockCodecs = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, mockCodecs, DesktopOS(source)), host(links, mockCodecs, DesktopOS::windows);
+        viewer.trust(host);
+        host.trust(viewer);
+        QString error;
+        QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), true, error));
+        auto peer = host.target();
+        peer.os = DesktopOS::windows;
+        peer.desktop = DesktopAccess::Control;
+        peer.initialMediaPrefs = true;
+        viewer.session.view(peer, true);
+        QTRY_COMPARE(host.session.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        QCOMPARE(host.session.peerOS(), DesktopOS(source));
+        QCOMPARE(viewer.session.peerOS(), DesktopOS::windows);
+        QVERIFY(host.session.authorizedForLockScreen());
+
+        // All displays, both session transitions and input sinks are fixtures.
+        // Only the production paired WWMM channel runs on the loopback interface.
+        QList<DesktopDisplay> outputs{{41, "UU", {1600,900}, true, "uu", DisplayOutput::OtherVirtual},
+                                     {42, "WinDisc", {1024,768}, false, "rdp", DisplayOutput::Remote}};
+        for (int i = 0; i < physicalCount; ++i)
+            outputs.append({quint64(i + 1), "Monitor", {1920,1080}, i == 0, QString::number(i + 1)});
+        auto plan = windowsDisplayPlan(outputs, VirtualDisplayMode::AutoWhenEmpty);
+        QCOMPARE(plan.attach, physicalCount == 0);
+        if (plan.attach) {
+            outputs.append({33, "WWMM", {1920,1080}, false, "WWM0001", DisplayOutput::WwmmVirtual});
+            plan = windowsDisplayPlan(outputs, VirtualDisplayMode::AutoWhenEmpty);
+        }
+        QCOMPARE(plan.screens.size(), qMax(physicalCount, 1));
+        const auto initial = plan.screens.first().id;
+        host.session.updateHostDisplays(plan.screens);
+        QTRY_COMPARE(viewer.session.displayId(), initial);
+        const auto picture = fixture();
+        QVERIFY(!picture.isEmpty());
+        QSignalSpy frames(&viewer.session, &DesktopSession::frame);
+        auto present = [&] {
+            const auto before = frames.size();
+            host.session.sendFrame(picture, rtpTime(videoClockUs()), true);
+            QTRY_VERIFY(frames.size() > before);
+            viewer.session.picturePresented();
+            QTRY_VERIFY(DesktopTransportTest::displayReady(host.session));
+        };
+        present();
+        if (physicalCount == 2) {
+            viewer.session.chooseDisplay(2);
+            QTRY_COMPARE(viewer.session.displayId(), quint64(2));
+            present();
+        }
+        const auto selected = viewer.session.displayId();
+        QCOMPARE(hostDesktop(WindowsSessionState::Disconnected), HostDesktop::Lock);
+        host.session.setHostScreenLocked(true);
+        QVERIFY(!host.session.dataLink().ready());
+        host.session.updateHostDisplays({{UINT64_MAX, "Windows lock", {1280,720}, true, {}, DisplayOutput::SignIn}});
+        QTRY_COMPARE(viewer.session.displayId(), UINT64_MAX);
+        present();
+        QSignalSpy input(&host.session, &DesktopSession::inputReceived);
+        viewer.session.sendInput(keyEvent(InputKind::KeyDown, 4, 0, 'A'));
+        QTRY_VERIFY(!input.isEmpty());
+        QCOMPARE(hostDesktop(WindowsSessionState::Unlocked), HostDesktop::User);
+        host.session.setHostScreenLocked(false);
+        host.session.updateHostDisplays(plan.screens);
+        QTRY_COMPARE(viewer.session.displayId(), selected);
+        QCOMPARE(viewer.session.state(), DesktopSession::Viewing);
+        present();
+        QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), false, error));
+        QVERIFY(!host.session.authorizedForLockScreen());
+    }
+
+    void windowsConsoleIsolation()
+    {
+        using S = WindowsSessionState;
+        QVERIFY(mayShowConsoleLock(S::Locked, true, false, false, true));
+        QVERIFY(mayShowConsoleLock(S::Disconnected, true, false, true, true));
+        QVERIFY(mayShowConsoleLock(S::Disconnected, false, true, true, true));
+        QVERIFY(!mayShowConsoleLock(S::Disconnected, false, true, false, true));
+        QVERIFY(!mayShowConsoleLock(S::Disconnected, false, false, true, true));
+        QVERIFY(!mayShowConsoleLock(S::Locked, false, true, true, true));
+        QVERIFY(!mayShowConsoleLock(S::Locked, true, false, false, false));
+        QVERIFY(!mayShowConsoleLock(S::Unlocked, true, false, false, true));
+        QVERIFY(!mayShowConsoleLock(S::Unknown, true, true, true, true));
+        QCOMPARE(hostDesktop(S::Unknown), HostDesktop::Wait);
+    }
+
+    void windowsConsolePipe()
+    {
+#ifdef Q_OS_WIN
+        QLocalServer local;
+        QVERIFY(local.listen(QStringLiteral("wwmm-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))));
+        int changes = 0;
+        auto client = DesktopTransportTest::mockBridge(local.serverName(), true, [&] { ++changes; });
+        client->poll();
+        QTRY_VERIFY(local.hasPendingConnections());
+        std::unique_ptr<QLocalSocket> server(local.nextPendingConnection());
+        QTRY_VERIFY(server->bytesAvailable() >= 12);
+        QCOMPARE(server->readAll()[4], 'H');
+        server->write(consolePacket('V'));
+        QTRY_VERIFY(client->needsVirtualDisplay());
+        client->input(InputEvent{}); // The viewer resets its modifiers when changing displays.
+        int images = 0;
+        auto capture = client->capture([&](QByteArray bytes, quint32 timestamp, bool key) {
+            QCOMPARE(bytes, QByteArray("mock IDR"));
+            QCOMPARE(timestamp, 42u);
+            QVERIFY(key);
+            ++images;
+        }, VideoQuality::FullHD, VideoCodec::H264, VideoChroma::YUV420);
+        QByteArray size(4, 0);
+        qToBigEndian(quint16(1920), size.data());
+        qToBigEndian(quint16(1080), size.data() + 2);
+        const auto packet = consolePacket('D', size);
+        server->write(packet.left(3));
+        server->write(packet.mid(3));
+        QTRY_COMPARE(client->size(), QSize(1920,1080));
+        QVERIFY(!client->needsVirtualDisplay());
+        QTRY_VERIFY(server->bytesAvailable() >= 12);
+        const auto config = server->readAll();
+        QCOMPARE(config[4], 'C');
+        QByteArray frame(9, '\0');
+        qToBigEndian(42u, frame.data() + 4);
+        frame[8] = 1;
+        frame += "mock IDR";
+        server->write(consolePacket('F', frame)); // Delayed frame from an older capture generation.
+        frame.replace(0, 4, config.mid(5,4));
+        server->write(consolePacket('F', frame));
+        QTRY_COMPARE(images, 1);
+        const auto event = keyEvent(InputKind::KeyDown, 4, 0, 'A');
+        client->input(event);
+        QTRY_VERIFY(server->bytesAvailable() > 4);
+        QCOMPARE(server->readAll(), consolePacket('I', packInput(event)));
+        QCOMPARE(changes, 2);
+        server.reset();
+        client.reset();
+        auto rejected = DesktopTransportTest::mockBridge(local.serverName(), false, [] {});
+        rejected->poll();
+        QTRY_VERIFY(!rejected->error().isEmpty());
+        QTRY_VERIFY(local.hasPendingConnections());
+        std::unique_ptr<QLocalSocket> impostor(local.nextPendingConnection());
+        QCOMPARE(impostor->bytesAvailable(), 0);
+#else
+        QSKIP("Windows-only local IPC. Both controller platforms run the WWMM transport cases.");
+#endif
+    }
+
+    void windowsMonitorHotplug()
+    {
+        const DesktopDisplay own{33, "WWMM", {1920,1080}, true, "WWM0001", DisplayOutput::WwmmVirtual};
+        const DesktopDisplay real{7, "USB-C Monitor", {2560,1440}, true, "dock-monitor"};
+        const DesktopDisplay other{9, "GameViewer", {1920,1080}, false, "uu", DisplayOutput::OtherVirtual};
+        const auto automatic = VirtualDisplayMode::AutoWhenEmpty;
+        QCOMPARE(windowsDisplayPlan({other, own}, automatic).screens, QList{own});
+        QCOMPARE(windowsDisplayPlan({real, own, other}, automatic).screens, QList{real});
+        QCOMPARE(windowsDisplayPlan({real, own}, automatic, own.id).screens, (QList{real, own}));
+        QVERIFY(windowsDisplayPlan({other}, automatic).attach);
+        QVERIFY(windowsDisplayPlan({own}, automatic).retain);
+        QVERIFY(!windowsDisplayPlan({}, VirtualDisplayMode::Disabled).attach);
+        QVERIFY(windowsDisplayPlan({real}, VirtualDisplayMode::AlwaysOnShare).attach);
+    }
 
     void virtualDisplaySettings()
     {
@@ -745,196 +921,6 @@ class DesktopTest final : public QObject
 #endif
 
 #ifdef Q_OS_WIN
-    void windowsSignInControl()
-    {
-        if (QGuiApplication::platformName() != QStringLiteral("windows"))
-            QSKIP("Requires the native Windows QPA plugin and the Microsoft RDP control.");
-        QAxWidget control;
-        QVERIFY(configureWindowsSignIn(control, QHostAddress::LocalHost, 53389));
-        QCOMPARE(control.property("Connected").toInt(), 0);
-        QCOMPARE(control.property("Server").toString(), QStringLiteral("127.0.0.1"));
-        QVERIFY(control.metaObject()->indexOfSignal("OnLoginComplete()") >= 0);
-        QVERIFY(control.metaObject()->indexOfSignal("OnDisconnected(int)") >= 0);
-        std::unique_ptr<QAxObject> settings(control.querySubObject("AdvancedSettings9"));
-        QVERIFY(settings);
-        QCOMPARE(settings->property("RDPPort").toInt(), 53389);
-        QVERIFY(settings->property("EnableCredSspSupport").toBool());
-        QCOMPARE(settings->property("AuthenticationLevel").toInt(), 2);
-        QCOMPARE(settings->property("AudioRedirectionMode").toInt(), 1);
-        QVERIFY(!settings->property("AudioCaptureRedirectionMode").toBool());
-        QVERIFY(!settings->property("RedirectClipboard").toBool());
-        QVERIFY(!settings->property("RedirectDrives").toBool());
-    }
-
-    void windowsSignInBeforeControl_data()
-    {
-        QTest::addColumn<bool>("direct");
-        QTest::newRow("explicit-consent") << false;
-        QTest::newRow("previously-authorized") << true;
-    }
-
-    void windowsSignInBeforeControl()
-    {
-        QFETCH(bool, direct);
-        const auto links = loop();
-        QVERIFY(!links.isEmpty());
-        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
-        std::optional<quint16> signIn = 53389;
-        Node viewer(links, noCodecs), host(links, noCodecs);
-        viewer.trust(host);
-        host.trust(viewer);
-        QString error;
-        if (direct)
-            QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), true, error));
-        DesktopTransportTest::windowsDesktopProbe(host.session, [&] { return signIn; });
-        auto peer = host.target();
-        peer.windowsSignIn = peer.initialMediaPrefs = true;
-        QSignalSpy login(&viewer.session, &DesktopSession::windowsSignInRequired);
-        QSignalSpy inputs(&host.session, &DesktopSession::inputReceived);
-        viewer.session.view(peer, true);
-        QTRY_COMPARE(login.count(), 1);
-        QCOMPARE(login.first().at(0).value<QHostAddress>(), peer.endpoint.address);
-        QCOMPARE(login.first().at(1).toUInt(), 53389u);
-        QCOMPARE(host.session.state(), DesktopSession::WindowsSignIn);
-        QCOMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
-        const auto key = keyEvent(InputKind::KeyDown, 4, 0, 'A');
-        viewer.session.sendInput(key);
-        host.session.accept();
-        signIn.reset();
-        QTest::qWait(1100);
-        QCOMPARE(host.session.state(), DesktopSession::WindowsSignIn);
-        QCOMPARE(inputs.count(), 0);
-        signIn = 0;
-        if (!direct) {
-            QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
-            QCOMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
-            host.session.accept();
-        }
-        QTRY_COMPARE(host.session.state(), DesktopSession::Sharing);
-        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
-        QCOMPARE(login.count(), 1);
-        host.session.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
-        QTRY_COMPARE(viewer.session.displayId(), 1u);
-        QSignalSpy frames(&viewer.session, &DesktopSession::frame);
-        const auto picture = fixture();
-        QVERIFY(!picture.isEmpty());
-        host.session.sendFrame(picture, rtpTime(videoClockUs()), true);
-        QTRY_COMPARE(frames.count(), 1);
-        viewer.session.picturePresented();
-        viewer.session.sendInput(key);
-        QTRY_VERIFY(!inputs.isEmpty() && inputs.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
-        viewer.session.stop();
-        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
-    }
-
-    void windowsSignInSingleViewer_data()
-    {
-        QTest::addColumn<bool>("earlyLoginEvent");
-        QTest::newRow("login-event-before-video") << true;
-        QTest::newRow("video-before-login-event") << false;
-    }
-
-    void windowsSignInSingleViewer()
-    {
-        QFETCH(bool, earlyLoginEvent);
-        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
-        Node viewer(loop(), noCodecs), host(loop(), noCodecs);
-        viewer.trust(host);
-        host.trust(viewer);
-        std::optional<quint16> port = 3389;
-        DesktopTransportTest::windowsDesktopProbe(host.session, [&] { return port; });
-        Discovery discovery(viewer.probe, {}, "查看端");
-        QWidget center;
-        QMenu settings(&center);
-        DesktopControls controls(viewer.session, discovery, &settings, &center);
-        auto peer = host.target();
-        peer.windowsSignIn = peer.initialMediaPrefs = true;
-        viewer.session.view(peer, true);
-        QTRY_COMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
-        QPointer<DesktopViewer> window = controls.viewer();
-        QVERIFY(window && window->isVisible());
-        const auto remoteWindows = [&] {
-            QList<QWidget *> result;
-            for (auto *widget : QApplication::topLevelWidgets())
-                if (widget->isVisible() && widget->windowTitle().contains(peer.name))
-                    result.append(widget);
-            return result;
-        };
-        QCOMPARE(remoteWindows(), QList<QWidget *>{window.data()});
-        QPointer<WindowsSignInPage> login = window->findChild<WindowsSignInPage *>();
-        QVERIFY(login && !login->isWindow() && login->window() == window);
-        auto *pages = qobject_cast<QStackedWidget *>(login->parentWidget());
-        QVERIFY(pages && pages->currentWidget() == login);
-        if (earlyLoginEvent)
-            QVERIFY(QMetaObject::invokeMethod(login, "loggedIn"));
-
-        port = 0;
-        QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
-        host.session.accept();
-        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
-        host.session.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
-        QTRY_COMPARE(viewer.session.displayId(), 1u);
-        QCOMPARE(controls.viewer(), window.data());
-        QCOMPARE(pages->currentWidget(), login.data());
-        DesktopTransportTest::startTestPlayer(controls);
-        host.session.sendFrame(fixture(), rtpTime(videoClockUs()), true);
-        QTRY_VERIFY(DesktopTransportTest::testPlayer(controls)->received > 0);
-        QCOMPARE(pages->currentIndex(), 0);
-        QVERIFY(!login->isVisible());
-        if (!earlyLoginEvent)
-            QVERIFY(QMetaObject::invokeMethod(login, "loggedIn"));
-        QCOMPARE(pages->currentIndex(), 0);
-        QCOMPARE(controls.viewer(), window.data());
-        QCOMPARE(remoteWindows(), QList<QWidget *>{window.data()});
-        auto *player = DesktopTransportTest::testPlayer(controls);
-        player->presented(player->stamp);
-        QSignalSpy input(&host.session, &DesktopSession::inputReceived);
-        QTRY_VERIFY(DesktopTransportTest::displayReady(viewer.session));
-        viewer.session.sendInput(keyEvent(InputKind::KeyDown, 4, 0, 'A'));
-        QTRY_VERIFY(!input.isEmpty() && input.last()[0].value<InputEvent>().kind == InputKind::KeyDown);
-        window->close();
-        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
-        QTRY_VERIFY(window.isNull() && login.isNull());
-
-        port = 3389;
-        viewer.session.view(peer, true);
-        QTRY_COMPARE(viewer.session.state(), DesktopSession::WindowsSignIn);
-        QVERIFY(controls.viewer());
-        controls.viewer()->close();
-        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
-    }
-
-    void windowsSignInCancellation_data()
-    {
-        QTest::addColumn<bool>("revoke");
-        QTest::newRow("cancel-login") << false;
-        QTest::newRow("forget-device") << true;
-    }
-
-    void windowsSignInCancellation()
-    {
-        QFETCH(bool, revoke);
-        const auto noCodecs = [] { return VideoCodecCapabilities{}; };
-        Node viewer(loop(), noCodecs), host(loop(), noCodecs);
-        viewer.trust(host);
-        host.trust(viewer);
-        DesktopTransportTest::windowsDesktopProbe(host.session, [] { return 3389; });
-        auto peer = host.target();
-        peer.windowsSignIn = peer.initialMediaPrefs = true;
-        QSignalSpy login(&viewer.session, &DesktopSession::windowsSignInRequired);
-        viewer.session.view(peer, true);
-        QTRY_COMPARE(login.count(), 1);
-        if (revoke) {
-            QString error;
-            QVERIFY(host.store.forget(viewer.store.publicKey(), error));
-        } else {
-            viewer.session.stop();
-        }
-        QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
-        QTRY_COMPARE(viewer.session.state(), DesktopSession::Idle);
-        QCOMPARE(login.count(), 1);
-    }
-
     void windowsVirtualDisplayFirstFrame()
     {
         if (!qEnvironmentVariableIsSet("WWMM_TEST_WINDOWS_VIRTUAL_CAPTURE"))
@@ -4231,9 +4217,6 @@ class DesktopTest final : public QObject
     {
         const auto capabilities = [] { return VideoCodecCapabilities{true, true, true, true}; };
         Node viewer(loop(), capabilities), host(loop(), capabilities);
-#ifdef Q_OS_WIN
-        DesktopTransportTest::windowsDesktopProbe(host.session, [] { return 0; });
-#endif
         viewer.probe.setReceiving(false);
         viewer.probe.setScope(NetworkScope::PrivateRouted);
         host.probe.setScope(NetworkScope::PrivateRouted);
@@ -4257,7 +4240,7 @@ class DesktopTest final : public QObject
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
                                    [&](auto info) { endpointInfo = info; });
         QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, localOS() == DesktopOS::windows ? 23u : 22u);
+        QCOMPARE(endpointInfo->desktopVersion, 22u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());

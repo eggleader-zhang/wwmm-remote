@@ -1,5 +1,6 @@
 #include "native_desktop.h"
 #include "graphics_capture.h"
+#include "display_target.h"
 #include "pointer.h"
 #include "video_device.h"
 #include "video_packets.h"
@@ -18,6 +19,7 @@
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
 #include <QScopeGuard>
+#include <QHash>
 #include <QtEndian>
 #include <algorithm>
 #include <array>
@@ -586,6 +588,59 @@ ComPtr<IMFVideoSampleAllocatorEx> encoderSurfaces(Gpu &gpu, Transform &encoder, 
     check(pool->InitializeSampleAllocatorEx(2, maxEncoderSurfaces, attrs.Get(), raw.Get()), "分配编码纹理失败");
     return pool;
 }
+// The sign-in desktop has no Windows.Graphics.Capture picker or consent UI.
+// Copy its displayed pixels into the existing encoder only while Winlogon is active.
+class ConsoleBitmap {
+  public:
+    explicit ConsoleBitmap(RECT bounds) : rect_(bounds)
+    {
+        const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        dc_ = CreateCompatibleDC(nullptr);
+        bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
+        if (dc_ && bitmap_)
+            original_ = SelectObject(dc_, bitmap_);
+    }
+    ~ConsoleBitmap()
+    {
+        if (original_) SelectObject(dc_, original_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (dc_) DeleteDC(dc_);
+    }
+    HRESULT copy(ID3D11DeviceContext *context, ID3D11Texture2D *texture)
+    {
+        if (!original_ || !pixels_)
+            return E_OUTOFMEMORY;
+        const int width = rect_.right - rect_.left, height = rect_.bottom - rect_.top;
+        HDC screen = GetDC(nullptr);
+        const bool copied = screen && BitBlt(dc_, 0, 0, width, height, screen, rect_.left, rect_.top, SRCCOPY);
+        CURSORINFO cursor{sizeof(cursor)};
+        ICONINFO icon{};
+        if (copied && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) && GetIconInfo(cursor.hCursor, &icon)) {
+            DrawIconEx(dc_, cursor.ptScreenPos.x - rect_.left - int(icon.xHotspot),
+                       cursor.ptScreenPos.y - rect_.top - int(icon.yHotspot), cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+            if (icon.hbmMask) DeleteObject(icon.hbmMask);
+            if (icon.hbmColor) DeleteObject(icon.hbmColor);
+        }
+        if (screen) ReleaseDC(nullptr, screen);
+        if (!copied || !GdiFlush())
+            return E_ACCESSDENIED;
+        context->UpdateSubresource(texture, 0, nullptr, pixels_, UINT(width * 4), 0);
+        return S_OK;
+    }
+  private:
+    RECT rect_{};
+    HDC dc_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ original_{};
+    void *pixels_{};
+};
+
 class WinCapture final : public DesktopCapture
 {
     EncodedFrame output_;
@@ -601,6 +656,7 @@ class WinCapture final : public DesktopCapture
     std::atomic_bool stopped_{false}, refresh_{true};
     std::atomic_int requestedRate_{0};
     std::atomic<qint64> responsiveUntil_{0};
+    std::function<bool()> lockScreenActive_;
     std::thread thread_;
     void run()
     {
@@ -621,12 +677,19 @@ class WinCapture final : public DesktopCapture
         GraphicsCapture wgc;
         ComPtr<ID3D11Texture2D> desktop;
         QSize inputSize;
-        if (showCursor_ && gpu.output) {
+        std::unique_ptr<ConsoleBitmap> bitmap;
+        if (lockScreenActive_) {
+            check(lockScreenActive_() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
+            const auto r = gpu.screen.DesktopCoordinates;
+            inputSize = QSize(r.right - r.left, r.bottom - r.top);
+            bitmap = std::make_unique<ConsoleBitmap>(r);
+            desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
+        } else if (showCursor_ && gpu.output) {
             const auto hr = gpu.output->DuplicateOutput(gpu.device.Get(), &dup);
             if (hr != DXGI_ERROR_UNSUPPORTED && hr != E_NOTIMPL)
                 check(hr, "无法复制当前用户的桌面");
         }
-        if (!dup) {
+        if (!dup && !bitmap) {
             SIZE source{};
             const auto hr = wgc.start(gpu.device.Get(), gpu.screen.Monitor, showCursor_, source);
             if (!showCursor_ && cursorUnavailable_ && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
@@ -698,8 +761,15 @@ class WinCapture final : public DesktopCapture
             const DWORD timeout = responding || (!idle && actualFps > videoFps) ? 1 : (idle ? 32 : 4);
             DXGI_OUTDUPL_FRAME_INFO info{};
             ComPtr<IDXGIResource> resource;
-            auto hr = dup ? dup->AcquireNextFrame(timeout, &info, &resource)
-                          : wgc.copyNext(gpu.context.Get(), desktop.Get(), timeout);
+            HRESULT hr;
+            if (bitmap) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                check(lockScreenActive_() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
+                hr = bitmap->copy(gpu.context.Get(), desktop.Get());
+            } else {
+                hr = dup ? dup->AcquireNextFrame(timeout, &info, &resource)
+                         : wgc.copyNext(gpu.context.Get(), desktop.Get(), timeout);
+            }
             if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
                 check(hr, "当前桌面或显示器已改变，请重新共享");
                 dirty = havePicture = true;
@@ -770,11 +840,11 @@ class WinCapture final : public DesktopCapture
   public:
     WinCapture(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
                std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
-               VideoCodec codec, VideoChroma chroma)
+               VideoCodec codec, VideoChroma chroma, std::function<bool()> lockScreenActive = {})
         : output_(std::move(output)), failure_(std::move(failure)), display_(display), quality_(quality),
           codec_(codec), chroma_(chroma), showCursor_(showCursor), cursorUnavailable_(std::move(cursorUnavailable)),
           fps_(validFrameRate(fps) ? fps : videoFps), frameRateFallback_(std::move(frameRateFallback)),
-          thread_([this] {
+          lockScreenActive_(std::move(lockScreenActive)), thread_([this] {
               try {
                   run();
               } catch (const Failure &failure) {
@@ -1184,6 +1254,35 @@ class WinPlayer final : public DesktopPlayer
 } // namespace
 
 namespace {
+struct WindowsMonitorList {
+    QList<DesktopDisplay> displays;
+    QHash<QString, DisplayOutput> outputs;
+};
+
+QHash<QString, DisplayOutput> displaySources()
+{
+    QHash<QString, DisplayOutput> result;
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS)
+        return result;
+    std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr) != ERROR_SUCCESS)
+        return result;
+    for (UINT32 i = 0; i < paths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                         path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        const auto name = QString::fromWCharArray(source.viewGdiDeviceName);
+        const auto kind = windowsTargetOutput(path[i].targetInfo);
+        if (!result.contains(name) || kind == DisplayOutput::Physical ||
+            (result.value(name) == DisplayOutput::OtherVirtual && kind == DisplayOutput::WwmmVirtual))
+            result.insert(name, kind);
+    }
+    return result;
+}
+
 BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
 {
     MONITORINFOEXW info{};
@@ -1205,10 +1304,36 @@ BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
                 break;
             }
         }
+        auto &list = *reinterpret_cast<WindowsMonitorList *>(param);
+        const auto source = QString::fromWCharArray(info.szDevice);
+        auto output = list.outputs.value(source, DisplayOutput::Physical);
+        if (!list.outputs.contains(source)) {
+            for (DWORD i = 0; ; ++i) {
+                DISPLAY_DEVICEW adapter{};
+                adapter.cb = sizeof(adapter);
+                if (!EnumDisplayDevicesW(nullptr, i, &adapter, 0))
+                    break;
+                if (lstrcmpiW(adapter.DeviceName, info.szDevice) != 0)
+                    continue;
+                const auto description = QString::fromWCharArray(adapter.DeviceString);
+                const auto hardware = QString::fromWCharArray(adapter.DeviceID);
+                if (hardware.contains(QStringLiteral("WWMMVirtualDisplay"), Qt::CaseInsensitive) ||
+                    description == QStringLiteral("WWMM Virtual Display"))
+                    output = DisplayOutput::WwmmVirtual;
+                else if (description.contains(QStringLiteral("Remote Display Adapter"), Qt::CaseInsensitive) ||
+                         hardware.contains(QStringLiteral("RDPIDD"), Qt::CaseInsensitive))
+                    output = DisplayOutput::Remote;
+                else if (description.contains(QStringLiteral("Virtual Display"), Qt::CaseInsensitive))
+                    output = DisplayOutput::OtherVirtual;
+                break;
+            }
+            if (persistent.contains(QStringLiteral("DISPLAY#WWM0001#"), Qt::CaseInsensitive))
+                output = DisplayOutput::WwmmVirtual;
+        }
         auto r = info.rcMonitor;
-        reinterpret_cast<QList<DesktopDisplay> *>(param)->append(
+        list.displays.append(
             {quintptr(monitor), name, QSize(int(r.right - r.left), int(r.bottom - r.top)),
-             bool(info.dwFlags & MONITORINFOF_PRIMARY), persistent});
+             bool(info.dwFlags & MONITORINFOF_PRIMARY), persistent, output});
     }
     return TRUE;
 }
@@ -1216,9 +1341,9 @@ BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
 
 QList<DesktopDisplay> desktopDisplays()
 {
-    QList<DesktopDisplay> displays;
-    EnumDisplayMonitors(nullptr, nullptr, collectMonitor, reinterpret_cast<LPARAM>(&displays));
-    return displays;
+    WindowsMonitorList list{{}, displaySources()};
+    EnumDisplayMonitors(nullptr, nullptr, collectMonitor, reinterpret_cast<LPARAM>(&list));
+    return list.displays;
 }
 
 VideoCodecCapabilities localVideoCapabilities()
@@ -1266,5 +1391,13 @@ std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present
                                           VideoCodec codec, VideoChroma chroma)
 {
     return std::make_unique<WinPlayer>(view, std::move(present), std::move(failure), codec, chroma);
+}
+
+std::unique_ptr<DesktopCapture> captureConsoleLock(EncodedFrame output, MediaError error, quint64 display,
+                                                  VideoQuality quality, VideoCodec codec, VideoChroma chroma,
+                                                  std::function<bool()> active)
+{
+    return std::make_unique<WinCapture>(std::move(output), std::move(error), display, quality, true,
+                                        nullptr, videoFps, nullptr, codec, chroma, std::move(active));
 }
 } // namespace wwmm
