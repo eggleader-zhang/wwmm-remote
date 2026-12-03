@@ -1262,9 +1262,17 @@ void DesktopControls::updateHostDisplays()
             retainHeadless_ = virtualDisplayMode() == VirtualDisplayMode::AutoWhenEmpty;
             if (!startVirtualDisplay()) return session_.stop(virtualDisplayError_);
         }
-        if (console_->size().isValid()) virtualDisplayWait_.stop();
         if (!console_->error().isEmpty()) return session_.stop(console_->error());
-        const QSize dimensions = console_->size().isValid() ? console_->size() : QSize(1920, 1080);
+        QSize dimensions = console_->size();
+        if (dimensions.isEmpty()) {
+            const auto &displays = session_.displays();
+            const auto previous = std::find_if(displays.cbegin(), displays.cend(), [](const auto &screen) {
+                return screen.id == lockDisplayId && !screen.pixels.isEmpty();
+            });
+            dimensions = previous == displays.cend() ? QSize(1920, 1080) : previous->pixels;
+        } else {
+            virtualDisplayWait_.stop();
+        }
         session_.updateHostDisplays({{lockDisplayId, tr("Windows 锁屏"), dimensions, true, {}, DisplayOutput::SignIn}});
         return;
     }

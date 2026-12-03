@@ -13,6 +13,8 @@ inline constexpr quint64 lockDisplayId = UINT64_MAX;
 WindowsSessionState sessionState(DWORD id);
 HostDesktop currentHostDesktop();
 bool consoleLockAvailable(DWORD owner, DWORD console);
+// 将锁屏工作线程绑定到经核验的当前 Winlogon 输入桌面。
+bool attachWinlogonDesktop();
 QString processImage(DWORD pid);
 QString installedConsoleHost();
 #endif

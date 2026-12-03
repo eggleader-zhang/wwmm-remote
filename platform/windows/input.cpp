@@ -1,4 +1,5 @@
 #include "native_input.h"
+#include "console_session.h"
 #include <QAbstractNativeEventFilter>
 #include <QBuffer>
 #include <QCoreApplication>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace wwmm {
 namespace {
@@ -167,15 +169,41 @@ INPUT moveTo(ScreenPoint p, const RECT &rect)
 class WinInput final : public InputSink {
     HMONITOR monitor_;
     std::function<bool()> active_;
+    DWORD *lastError_;
+
+    bool monitorInfo(MONITORINFO &info)
+    {
+        if (GetMonitorInfoW(monitor_, &info)) return true;
+        if (!active_) return false;
+        monitor_ = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        SetLastError(ERROR_SUCCESS);
+        if (GetMonitorInfoW(monitor_, &info)) return true;
+        if (lastError_) *lastError_ = GetLastError();
+        return false;
+    }
+
     bool send(UINT n, INPUT *events) const
     {
-        return (!active_ || active_()) && SendInput(n, events, sizeof(INPUT)) == n;
+        if (active_ && !active_()) return false;
+        SetLastError(ERROR_SUCCESS);
+        const UINT sent = SendInput(n, events, sizeof(INPUT));
+        if (sent == n) return true;
+        DWORD error = GetLastError();
+        if (active_ && attachWinlogonDesktop() && active_()) {
+            // 已送达的按键或文本不能重复注入。
+            SetLastError(ERROR_SUCCESS);
+            if (SendInput(n - sent, events + sent, sizeof(INPUT)) == n - sent) return true;
+            error = GetLastError();
+        }
+        if (lastError_) *lastError_ = error;
+        return false;
     }
 
   public:
-    explicit WinInput(quint64 display, std::function<bool()> active = {})
+    explicit WinInput(quint64 display, std::function<bool()> active = {}, DWORD *lastError = nullptr)
         : monitor_(display ? reinterpret_cast<HMONITOR>(quintptr(display))
-                           : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)), active_(std::move(active))
+                           : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)),
+          active_(std::move(active)), lastError_(lastError)
     {
     }
     bool key(quint8 usage, bool down, bool) override
@@ -216,7 +244,7 @@ class WinInput final : public InputSink {
     bool pointer(ScreenPoint p, MouseButton b, InputKind kind) override
     {
         MONITORINFO info{sizeof(MONITORINFO)};
-        const bool positioned = GetMonitorInfoW(monitor_, &info) != FALSE;
+        const bool positioned = monitorInfo(info);
         if (!positioned && kind != InputKind::ButtonUp)
             return false;
         INPUT events[2] = {moveTo(p, info.rcMonitor), {}};
@@ -240,7 +268,7 @@ class WinInput final : public InputSink {
     bool wheel(ScreenPoint p, qint16 x, qint16 y, bool pixels) override
     {
         MONITORINFO info{sizeof(MONITORINFO)};
-        if (!GetMonitorInfoW(monitor_, &info))
+        if (!monitorInfo(info))
             return false;
         INPUT events[3] = {moveTo(p, info.rcMonitor), {}, {}};
         UINT n = 1;
@@ -337,9 +365,9 @@ std::unique_ptr<InputSink> createInputSink(quint64 display)
     return std::make_unique<WinInput>(display);
 }
 
-std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active)
+std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active, DWORD *lastError)
 {
-    return std::make_unique<WinInput>(display, std::move(active));
+    return std::make_unique<WinInput>(display, std::move(active), lastError);
 }
 
 std::optional<CursorShape> captureSystemCursor(quint64 &lastToken)

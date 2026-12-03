@@ -114,7 +114,7 @@ def main():
         targets.extend(["wwmm_vdd_setup", "wwmm_session_host"])
     subprocess.run(["cmake", "--build", build, "--target", *targets, "--parallel",
                     str(min(os.cpu_count() or 2, 8))], check=True)
-    subprocess.run(["ctest", "--test-dir", build, "-R", "^wwmm_console_mock$",
+    subprocess.run(["ctest", "--test-dir", build, "-R", "^wwmm_ci_smoke$",
                     "--no-tests=error", "--output-on-failure"], check=True)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     version = re.search(r"^CMAKE_PROJECT_VERSION:STATIC=([\d.]+)$", cache, re.MULTILINE).group(1)

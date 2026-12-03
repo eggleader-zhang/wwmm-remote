@@ -23,6 +23,7 @@
 #include <QDir>
 #include <QMenu>
 #include <QNetworkDatagram>
+#include <QPalette>
 #include <QPointer>
 #include <QProcess>
 #include <QSaveFile>
@@ -100,9 +101,20 @@ struct Node {
         QString e;
         QVERIFY(store.remember(other.store.publicKey(), "Peer", e));
     }
-    NearbyDevice target()
+    NearbyDevice target(bool allowSocketPair = false)
     {
-        const auto endpoints = probe.endpoints();
+        auto endpoints = probe.endpoints();
+#ifdef Q_OS_UNIX
+        if (allowSocketPair && endpoints.isEmpty()) {
+            const auto links = probe.links();
+            QTcpServer listener;
+            // 独立确认系统无法监听回环端口后，才交给本地套接字对传输。
+            if (!links.isEmpty() && !listener.listen(links.first().address))
+                endpoints.append({links.first(), 0});
+        }
+#else
+        Q_UNUSED(allowSocketPair);
+#endif
         if (endpoints.isEmpty()) {
             QTest::qFail(qPrintable(probe.listenIssue()), __FILE__, __LINE__);
             return {};
@@ -778,12 +790,16 @@ class DesktopTest final : public QObject
         QTRY_VERIFY(server->bytesAvailable() > 4);
         QCOMPARE(server->readAll(), consolePacket('I', packInput(event)));
         QCOMPARE(changes, 2);
-        const auto reason = QStringLiteral("锁屏没有可用的显示输出。");
+        const auto reason = QStringLiteral("Windows 锁屏无法注入远程输入（error:5）。");
         const auto errorPacket = consolePacket('E', reason.toUtf8());
         server->write(errorPacket + errorPacket);
         QTRY_COMPARE(client->error(), reason);
         QCOMPARE(changes, 3);
         server.reset();
+        QTRY_VERIFY(!client->size().isValid());
+        client->poll();
+        QCOMPARE(client->error(), reason);
+        QCOMPARE(changes, 3);
         client.reset();
         int rejections = 0;
         auto rejected = DesktopTransportTest::mockBridge(server, [](qintptr, QString *detail) {
@@ -1166,6 +1182,11 @@ class DesktopTest final : public QObject
     void viewerRedrawsAfterRestore()
     {
         DesktopViewer viewer;
+        const auto *video = viewer.findChild<QWidget *>("videoContainer");
+        QVERIFY(video && video->parentWidget());
+        const auto *picturePage = video->parentWidget();
+        QVERIFY(picturePage->autoFillBackground());
+        QCOMPARE(picturePage->palette().color(QPalette::Window), QColor(Qt::black));
         viewer.show();
         QTRY_VERIFY(viewer.inputSurface()->isExposed());
         const QSize original = viewer.size();
@@ -2623,15 +2644,19 @@ class DesktopTest final : public QObject
         Node viewer, host;
         viewer.trust(host);
         host.trust(viewer);
-        auto device = host.target();
+        auto device = host.target(true);
         device.desktop = DesktopAccess::ViewOnly;
+        QSignalSpy denied(&viewer.session, &DesktopSession::notice);
         viewer.session.view(device, true);
         QCOMPARE(viewer.session.state(), DesktopSession::Idle);
+        QCOMPARE(denied.size(), 1);
+        QCOMPARE(denied.first().first().toString(), DesktopSession::tr("对方不支持所选的桌面模式。"));
         device.desktop = advertised ? DesktopAccess::Control : DesktopAccess::Unspecified;
+        QVERIFY(device.canRequestDesktop(true));
         QList<InputEvent> received;
         connect(&host.session, &DesktopSession::inputReceived, this,
                 [&](const InputEvent &e) { received << e; });
-        viewer.session.view(device, true);
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, device, 0, true, true));
         QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
         QVERIFY(host.session.interactive());
         auto key = keyEvent(InputKind::KeyDown, 6, 1, 'C');
@@ -4511,15 +4536,16 @@ class DesktopTest final : public QObject
         a.trust(b);
         b.trust(c);
         QSignalSpy closed(&a.session, &DesktopSession::notice);
-        a.session.view(b.target());
+        const auto peerB = b.target(true);
+        QVERIFY(DesktopTransportTest::startViewer(a, b, peerB, 0, false));
         QTRY_VERIFY(!closed.isEmpty());
         QTRY_COMPARE(b.session.state(), DesktopSession::Idle);
         b.trust(a);
-        a.session.view(b.target());
+        QVERIFY(DesktopTransportTest::startViewer(a, b, peerB, 0, false));
         QTRY_COMPARE(b.session.state(), DesktopSession::Requested);
         b.session.stop();
         QTRY_COMPARE(a.session.state(), DesktopSession::Idle);
-        b.session.view(a.target());
+        QVERIFY(DesktopTransportTest::startViewer(b, a, a.target(true), 0, false));
         QTRY_COMPARE(a.session.state(), DesktopSession::Requested);
         a.session.accept();
         QTRY_COMPARE(b.session.state(), DesktopSession::Viewing);

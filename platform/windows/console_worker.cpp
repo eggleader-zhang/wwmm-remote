@@ -15,7 +15,7 @@
 namespace wwmm {
 QString processSid(HANDLE process);
 QString tokenSid(HANDLE token);
-std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active);
+std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active, DWORD *lastError = nullptr);
 std::unique_ptr<DesktopCapture> captureConsoleLock(EncodedFrame, MediaError, quint64, VideoQuality,
                                                   VideoCodec, VideoChroma, std::function<bool()>);
 namespace {
@@ -51,16 +51,62 @@ bool enrolledClient(HANDLE pipe, DWORD &owner)
            digest == users.value(sid + "/previousHash").toByteArray();
 }
 
-bool readBytes(HANDLE pipe, char *data, DWORD bytes)
+constexpr DWORD pipeIoTimeout = 1800;
+
+void cancelPipeIo(HANDLE pipe, OVERLAPPED &ov)
 {
-    const auto deadline = GetTickCount64() + 1800;
-    while (bytes) {
-        DWORD available = 0;
-        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || GetTickCount64() >= deadline)
+    // 取消可能与正常完成同时发生，两种情况都要等内核释放缓冲区和 OVERLAPPED。
+    DWORD transferred = 0;
+    CancelIoEx(pipe, &ov);
+    GetOverlappedResult(pipe, &ov, &transferred, TRUE);
+}
+
+bool finishPipeIo(HANDLE pipe, OVERLAPPED &ov, BOOL completed, DWORD timeout, DWORD &transferred)
+{
+    if (!completed) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        if (WaitForSingleObject(ov.hEvent, timeout) != WAIT_OBJECT_0) {
+            cancelPipeIo(pipe, ov);
             return false;
-        if (!available) { Sleep(10); continue; }
+        }
+    }
+    return GetOverlappedResult(pipe, &ov, &transferred, TRUE) != FALSE;
+}
+
+bool connectPipe(HANDLE pipe, DWORD console)
+{
+    Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!event.value) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = event.value;
+    if (ConnectNamedPipe(pipe, &ov)) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_PIPE_CONNECTED) return true;
+    if (error != ERROR_IO_PENDING) return false;
+    while (console == WTSGetActiveConsoleSessionId()) {
+        const DWORD wait = WaitForSingleObject(event.value, 250);
+        if (wait == WAIT_OBJECT_0) {
+            DWORD transferred = 0;
+            return GetOverlappedResult(pipe, &ov, &transferred, TRUE) != FALSE;
+        }
+        if (wait != WAIT_TIMEOUT) break;
+    }
+    cancelPipeIo(pipe, ov);
+    return false;
+}
+
+bool readBytes(HANDLE pipe, char *data, DWORD bytes, ULONGLONG deadline = GetTickCount64() + pipeIoTimeout)
+{
+    Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!event.value) return false;
+    while (bytes) {
+        const auto now = GetTickCount64();
+        if (now >= deadline) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = event.value;
         DWORD got = 0;
-        if (!ReadFile(pipe, data, std::min(bytes, available), &got, nullptr) || !got) return false;
+        const BOOL completed = ReadFile(pipe, data, bytes, nullptr, &ov);
+        if (!finishPipeIo(pipe, ov, completed, DWORD(deadline - now), got) || !got) return false;
         bytes -= got;
         data += got;
     }
@@ -82,8 +128,21 @@ class LockConnection {
     LockConnection(HANDLE pipe, DWORD owner, DWORD console)
         : pipe_(pipe), owner_(owner), console_(console) {}
 
-    bool active() const { return consoleLockAvailable(owner_, console_); }
     void run(const QByteArray &hello)
+    {
+        attachWinlogonDesktop();
+        serve(hello);
+        if (errorSent_) {
+            // 客户端读到诊断后会关闭管道。限时丢弃在途命令，避免主动断开时清掉未读诊断。
+            const auto deadline = GetTickCount64() + pipeIoTimeout;
+            char discarded[1024];
+            while (readBytes(pipe_, discarded, sizeof(discarded), deadline)) {}
+        }
+    }
+
+  private:
+    bool active() const { return consoleLockAvailable(owner_, console_); }
+    void serve(const QByteArray &hello)
     {
         HeadlessWorkspace workspace;
         if (hello.size() != 8 || hello[0] != 'H' ||
@@ -125,10 +184,11 @@ class LockConnection {
         qToBigEndian(quint16(monitor.pixels.width()), dimensions.data());
         qToBigEndian(quint16(monitor.pixels.height()), dimensions.data() + 2);
         if (!send('D', dimensions)) return;
+        DWORD lastInputError = ERROR_SUCCESS;
         std::unique_ptr<InputSink> sink;
         std::unique_ptr<HostInput> keys;
         if (hello[2]) {
-            sink = createConsoleLockInput(monitor.id, [this] { return active(); });
+            sink = createConsoleLockInput(monitor.id, [this] { return active(); }, &lastInputError);
             keys = std::make_unique<HostInput>(DesktopOS(hello[1]), DesktopOS::windows, *sink);
         }
         std::unique_ptr<DesktopCapture> capture;
@@ -137,7 +197,7 @@ class LockConnection {
             if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &bytes, nullptr)) break;
             if (!bytes) { Sleep(25); continue; }
             const auto msg = command(pipe_);
-            if (msg.isEmpty() || !active()) break;
+            if (msg.isEmpty() || failed_ || !active()) break;
             if (msg[0] == 'C' && msg.size() == 8) {
                 const auto quality = VideoQuality(qint8(msg[5]));
                 const auto codec = VideoCodec(msg[6]);
@@ -152,35 +212,53 @@ class LockConnection {
                     meta.resize(9);
                     qToBigEndian(stamp, meta.data() + 4);
                     meta[8] = char(key);
-                    if (!send('F', meta + frame)) failed_ = true;
+                    send('F', meta + frame);
                 }, [this](QString reason) {
                     if (active()) send('E', reason.toUtf8());
                     failed_ = true;
                 }, monitor.id, quality, codec, chroma, [this] { return active(); });
-            } else if (msg == "R" && capture) {
-                capture->refresh();
+            } else if (msg == "R") {
+                if (capture) capture->refresh();
             } else if (msg[0] == 'I' && keys) {
-                if (!capture) continue;
                 const auto event = readInput(msg.mid(1));
-                if (!event || !active() || !keys->apply(*event)) break;
+                if (!event || !active()) break;
+                if (!capture) continue;
+                lastInputError = ERROR_SUCCESS;
+                if (!keys->apply(*event)) {
+                    if (active())
+                        send('E', QStringLiteral("Windows 锁屏无法注入远程输入（error:%1）。").arg(lastInputError).toUtf8());
+                    break;
+                }
             } else {
                 break;
             }
         }
     }
-  private:
     bool send(char op, const QByteArray &data)
     {
         std::lock_guard guard(write_);
+        if (failed_ || !writeEvent_.value) return false;
         const auto packet = consolePacket(op, data);
+        OVERLAPPED ov{};
+        ov.hEvent = writeEvent_.value;
         DWORD written = 0;
-        return WriteFile(pipe_, packet.constData(), DWORD(packet.size()), &written, nullptr) &&
-               written == DWORD(packet.size());
+        const BOOL completed = WriteFile(pipe_, packet.constData(), DWORD(packet.size()), nullptr, &ov);
+        if (!finishPipeIo(pipe_, ov, completed, pipeIoTimeout, written) || written != DWORD(packet.size())) {
+            failed_ = true;
+            return false;
+        }
+        if (op == 'E') {
+            errorSent_ = true;
+            failed_ = true;
+        }
+        return true;
     }
     HANDLE pipe_;
     DWORD owner_, console_;
     std::atomic_bool failed_{false};
     std::mutex write_;
+    Handle writeEvent_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    bool errorSent_ = false;
 };
 }
 
@@ -194,13 +272,13 @@ void runConsoleWorker()
             L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GRGW;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) return;
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
     const auto name = (QStringLiteral("\\\\.\\pipe\\") + consolePipeName).toStdWString();
-    Handle pipe{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    Handle pipe{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1, 262144, 65536, 1000, &security)};
     LocalFree(descriptor);
     if (pipe.value == INVALID_HANDLE_VALUE) { Sleep(500); return; }
     while (console == WTSGetActiveConsoleSessionId()) {
-        if (!ConnectNamedPipe(pipe.value, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) break;
+        if (!connectPipe(pipe.value, console) || console != WTSGetActiveConsoleSessionId()) break;
         DWORD owner = 0;
         const auto hello = command(pipe.value);
         if (hello.size() == 8 && hello[0] == 'H' && enrolledClient(pipe.value, owner))

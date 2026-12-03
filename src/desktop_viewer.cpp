@@ -1830,6 +1830,10 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     // 原生渲染器独占视频表面，Qt 控件布置在视频区之外。
     pages_ = new QStackedWidget(this);
     picturePage_ = new QWidget(pages_);
+    auto picturePalette = picturePage_->palette();
+    picturePalette.setColor(QPalette::Window, Qt::black);
+    picturePage_->setPalette(picturePalette);
+    picturePage_->setAutoFillBackground(true);
     auto *grid = new QGridLayout(picturePage_);
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setSpacing(0);

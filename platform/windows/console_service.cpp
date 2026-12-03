@@ -2,6 +2,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QSettings>
 #include <sddl.h>
 #include <string>
@@ -46,13 +47,28 @@ HANDLE launchWorker(DWORD console, HANDLE job)
     const auto path = QDir::toNativeSeparators(location).toStdWString();
     const auto folder = path.substr(0, path.find_last_of(L'\\'));
     HANDLE own = nullptr, primary = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &own))
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &own) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &own))
         return nullptr;
+    TOKEN_PRIVILEGES tcb{}, previous{};
+    tcb.PrivilegeCount = 1;
+    tcb.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    DWORD size = 0;
+    const bool adjusted = LookupPrivilegeValueW(nullptr, SE_TCB_NAME, &tcb.Privileges[0].Luid) &&
+                          AdjustTokenPrivileges(own, FALSE, &tcb, sizeof(previous), &previous, &size) &&
+                          GetLastError() == ERROR_SUCCESS;
+    const auto release = qScopeGuard([&] {
+        if (adjusted && previous.PrivilegeCount)
+            AdjustTokenPrivileges(own, FALSE, &previous, 0, nullptr, nullptr);
+        CloseHandle(own);
+    });
     const bool duplicated = DuplicateTokenEx(own, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
                                              TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT, nullptr, SecurityIdentification,
                                              TokenPrimary, &primary);
-    CloseHandle(own);
     if (!duplicated) return nullptr;
+    // 受限环境可能拒绝 UIAccess，仍按原有权限启动锁屏进程。
+    DWORD uiAccess = 1;
+    SetTokenInformation(primary, TokenUIAccess, &uiAccess, sizeof(uiAccess));
     STARTUPINFOW startup{sizeof(startup)};
     wchar_t desktop[] = L"WinSta0\\Winlogon";
     startup.lpDesktop = desktop;

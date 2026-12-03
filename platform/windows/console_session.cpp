@@ -5,14 +5,17 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <QDir>
+#include <cwchar>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #endif
 
 namespace wwmm {
 #ifdef Q_OS_WIN
 namespace {
 using ProcessHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
+using DesktopHandle = std::unique_ptr<std::remove_pointer_t<HDESK>, decltype(&CloseDesktop)>;
 
 std::optional<WTSINFOEX_LEVEL1_W> information(DWORD id)
 {
@@ -28,16 +31,18 @@ std::optional<WTSINFOEX_LEVEL1_W> information(DWORD id)
     return result;
 }
 
-bool onSignInDesktop()
+bool isWinlogonDesktop(HDESK desk)
 {
-    auto desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (!desk) return false;
     wchar_t name[64]{};
     DWORD bytes = 0;
-    const bool match = GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &bytes) &&
-                       _wcsicmp(name, L"Winlogon") == 0;
-    CloseDesktop(desk);
-    return match;
+    return desk && GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &bytes) &&
+           std::wcscmp(name, L"Winlogon") == 0;
+}
+
+bool onSignInDesktop()
+{
+    const DesktopHandle desk(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS), CloseDesktop);
+    return isWinlogonDesktop(desk.get());
 }
 
 QString queryProcessImage(HANDLE process)
@@ -107,6 +112,25 @@ bool consoleLockAvailable(DWORD owner, DWORD console)
     }
     WTSFreeMemory(sessions);
     return mayShowConsoleLock(state, false, true, sole, true);
+}
+
+bool attachWinlogonDesktop()
+{
+    constexpr ACCESS_MASK access = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEMENU |
+                                   DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL | DESKTOP_JOURNALPLAYBACK |
+                                   DESKTOP_JOURNALRECORD | DESKTOP_SWITCHDESKTOP;
+    DesktopHandle desk(OpenInputDesktop(0, FALSE, access), CloseDesktop);
+    if (!desk) desk.reset(OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED));
+    if (!isWinlogonDesktop(desk.get())) return false;
+    if (!SetThreadDesktop(desk.get()))
+        return isWinlogonDesktop(GetThreadDesktop(GetCurrentThreadId()));
+
+    // 线程正在使用的句柄不能关闭。换绑后关闭旧句柄，最后的绑定随锁屏工作进程退出而释放。
+    if (GetThreadDesktop(GetCurrentThreadId()) == desk.get()) {
+        static thread_local DesktopHandle bound(nullptr, CloseDesktop);
+        bound.swap(desk);
+    }
+    return true;
 }
 
 QString processImage(DWORD pid)
