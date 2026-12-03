@@ -6,7 +6,9 @@
 #include <QMimeData>
 #include <cmath>
 #include "native_desktop.h"
+#include "software_video_frame.h"
 #include "windows_session_policy.h"
+#include "../platform/macos/presentation.h"
 #include "../platform/windows/console_bridge.h"
 #include "../platform/windows/console_session.h"
 #include <QLocalServer>
@@ -1071,6 +1073,88 @@ class DesktopTest final : public QObject
         QTRY_COMPARE(host.session.state(), DesktopSession::Idle);
         QVERIFY(DesktopTransportTest::offscreenShareHasNoNativeResources(controls));
         QSettings().remove("desktop/virtualDisplayMode");
+    }
+
+    void metalPresentationFeedback()
+    {
+        for (bool visible : {false, true}) {
+            QVERIFY(!confirmsMetalPresentation(false, visible, 0, true));
+            QVERIFY(!confirmsMetalPresentation(false, visible, -1, false));
+            QVERIFY(confirmsMetalPresentation(false, visible, 1, false));
+        }
+        QVERIFY(!confirmsMetalPresentation(true, true, 0, false));
+        QVERIFY(confirmsMetalPresentation(true, true, 0, true));
+        QVERIFY(confirmsMetalPresentation(true, true, 1, false));
+        QVERIFY(!confirmsMetalPresentation(true, false, 0, true));
+        QVERIFY(!confirmsMetalPresentation(true, false, 1, false));
+    }
+
+    void softwareDisplayAperture()
+    {
+        const QSize coded{1920, 1088}, picture{1920, 1080};
+        const QRect full(QPoint{}, coded), visible(QPoint{}, picture), offset(0, 8, 1920, 1080);
+        QCOMPARE(softwareDisplayArea(coded, picture, offset, full), offset);
+        QCOMPARE(softwareDisplayArea(coded, picture, {0, 9, 1920, 1080}, offset), offset);
+        QCOMPARE(softwareDisplayArea(coded, picture, full, {}), visible);
+        QCOMPARE(softwareDisplayArea(coded, picture, {}, {}), visible);
+    }
+
+    void softwareYuvFrame_data()
+    {
+        QTest::addColumn<bool>("planar");
+        QTest::addColumn<bool>("bottomUp");
+        QTest::newRow("nv12") << false << false;
+        QTest::newRow("iyuv") << true << false;
+        QTest::newRow("nv12-negative-stride") << false << true;
+        QTest::newRow("iyuv-negative-stride") << true << true;
+    }
+
+    void softwareYuvFrame()
+    {
+        QFETCH(bool, planar);
+        QFETCH(bool, bottomUp);
+        QByteArray data;
+        auto plane = [&](QByteArray hex, int pitch) {
+            const auto rows = QByteArray::fromHex(hex);
+            for (qsizetype pos = 0; pos < rows.size(); pos += pitch)
+                data.append(rows.constData() + (bottomUp ? rows.size() - pitch - pos : pos), pitch);
+        };
+        // 可见区域从奇数行列起步，跨越四个色度块；行尾和最后一行都不应上屏。
+        plane("10101010eeeeeeee" "10103f3feeeeeeee" "ebeb2020eeeeeeee" "51515151eeeeeeee", 8);
+        if (planar) {
+            plane("8066eeee" "80f0eeee", 4);
+            plane("80f0eeee" "8076eeee", 4);
+        } else {
+            plane("808066f0eeeeeeee" "8080f076eeeeeeee", 8);
+        }
+        SoftwareVideoFrame frame{planar ? SoftwarePixelFormat::IYUV : SoftwarePixelFormat::NV12,
+                                 {4, 4}, {1, 1, 3, 2}, bottomUp ? -8 : 8};
+        std::array<quint8, 24> output{};
+        const std::span bytes(reinterpret_cast<const quint8 *>(data.constData()), size_t(data.size()));
+        QVERIFY(frame.copyBgra(bytes, output));
+        const auto expected = QByteArray::fromHex("000000ff 0001ffff 0001ffff ffffffff ff0001ff ff0001ff");
+        QCOMPARE(QByteArrayView(reinterpret_cast<const char *>(output.data()), output.size()), expected);
+        const auto used = bytes.size() - (planar ? 2 : 4);
+        QVERIFY(frame.copyBgra(bytes.first(used), output));
+        QVERIFY(!frame.copyBgra(bytes.first(used - 1), output));
+        QVERIFY(!frame.copyBgra(bytes, std::span(output).first(23)));
+        frame.visible = {3, 0, 2, 2};
+        QVERIFY(!frame.copyBgra(bytes, output));
+    }
+
+    void softwareRgbFrame()
+    {
+        SoftwareVideoFrame frame{SoftwarePixelFormat::RGB32, {2, 2}, {1, 0, 1, 2}, -12};
+        const std::array<quint8, 24> bytes{0, 0, 0, 0, 1, 2, 3, 255, 9, 9, 9, 9,
+                                           0, 0, 0, 0, 4, 5, 6, 255, 9, 9, 9, 9};
+        std::array<quint8, 8> output{};
+        const std::array<quint8, 8> expected{4, 5, 6, 255, 1, 2, 3, 255};
+        QVERIFY(frame.copyBgra(bytes, output));
+        QCOMPARE(output, expected);
+        frame.stride = -4;
+        QVERIFY(!frame.copyBgra(bytes, output));
+        frame.visible = {};
+        QVERIFY(!frame.copyBgra({}, output));
     }
 
     void presentationOcclusion_data()

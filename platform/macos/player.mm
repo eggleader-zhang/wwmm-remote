@@ -1,23 +1,26 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include "display_classify.h"
+#include "presentation.h"
 #include "video_decoder.h"
 #include <atomic>
 #include <mutex>
 
-static NSArray<NSNotificationName> *windowOcclusionNotifications()
+static NSArray<NSNotificationName> *windowPresentationNotifications()
 {
     return @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidMiniaturizeNotification,
-             NSWindowDidDeminiaturizeNotification];
+             NSWindowDidDeminiaturizeNotification, NSWindowDidChangeScreenNotification];
 }
 
 @interface WWMMMetalView : NSView
 - (BOOL)isPresentationOccluded;
-- (void)setOcclusionHandler:(std::function<void(bool)>)handler;
+- (BOOL)isOnVirtualDisplay;
+- (void)setPresentationHandler:(std::function<void(bool, bool)>)handler;
 @end
 @implementation WWMMMetalView {
     __weak NSWindow *observedWindow_;
-    std::function<void(bool)> occlusionChanged_;
+    std::function<void(bool, bool)> presentationChanged_;
 }
 - (NSView *)hitTest:(NSPoint)point
 {
@@ -34,32 +37,39 @@ static NSArray<NSNotificationName> *windowOcclusionNotifications()
 - (BOOL)isPresentationOccluded
 {
     NSWindow *window = self.window;
-    return !window || !window.isVisible || window.isMiniaturized ||
+    return !window.screen || !window.isVisible || window.isMiniaturized ||
            !(window.occlusionState & NSWindowOcclusionStateVisible) || self.isHiddenOrHasHiddenAncestor;
 }
-- (void)updateOcclusion:(NSNotification *)notification
+- (BOOL)isOnVirtualDisplay
 {
-    if (occlusionChanged_)
-        occlusionChanged_([self isPresentationOccluded]);
+    NSScreen *screen = self.window.screen;
+    CGDirectDisplayID displayId = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    return displayId && wwmm::classifyMacDisplay(displayId, QString::fromNSString(screen.localizedName)) !=
+                            wwmm::DisplayOutput::Physical;
 }
-- (void)setOcclusionHandler:(std::function<void(bool)>)handler
+- (void)updatePresentation:(NSNotification *)notification
 {
-    occlusionChanged_ = std::move(handler);
-    [self updateOcclusion:nil];
+    if (presentationChanged_)
+        presentationChanged_([self isPresentationOccluded], [self isOnVirtualDisplay]);
 }
-- (void)stopObservingWindowOcclusion
+- (void)setPresentationHandler:(std::function<void(bool, bool)>)handler
+{
+    presentationChanged_ = std::move(handler);
+    [self updatePresentation:nil];
+}
+- (void)stopObservingWindow
 {
     if (NSWindow *window = observedWindow_) {
-        for (NSNotificationName name in windowOcclusionNotifications())
+        for (NSNotificationName name in windowPresentationNotifications())
             [NSNotificationCenter.defaultCenter removeObserver:self name:name object:window];
         observedWindow_ = nil;
     }
 }
 - (void)viewWillMoveToWindow:(NSWindow *)newWindow
 {
-    [self stopObservingWindowOcclusion];
-    if (occlusionChanged_)
-        occlusionChanged_(true);
+    [self stopObservingWindow];
+    if (presentationChanged_)
+        presentationChanged_(true, false);
     [super viewWillMoveToWindow:newWindow];
 }
 - (void)viewDidMoveToWindow
@@ -67,25 +77,25 @@ static NSArray<NSNotificationName> *windowOcclusionNotifications()
     [super viewDidMoveToWindow];
     if (NSWindow *window = self.window) {
         observedWindow_ = window;
-        for (NSNotificationName name in windowOcclusionNotifications())
-            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateOcclusion:)
+        for (NSNotificationName name in windowPresentationNotifications())
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updatePresentation:)
                                                        name:name object:window];
     }
-    [self updateOcclusion:nil];
+    [self updatePresentation:nil];
 }
 - (void)viewDidHide
 {
     [super viewDidHide];
-    [self updateOcclusion:nil];
+    [self updatePresentation:nil];
 }
 - (void)viewDidUnhide
 {
     [super viewDidUnhide];
-    [self updateOcclusion:nil];
+    [self updatePresentation:nil];
 }
 - (void)dealloc
 {
-    [self stopObservingWindowOcclusion];
+    [self stopObservingWindow];
 }
 - (void)renewGState
 {
@@ -132,13 +142,14 @@ struct Render {
     unsigned pictureGeneration = 0, visibilityGeneration = 0;
     quint32 stamp = 0;
     VideoViewport viewport;
-    bool dirty = false, scheduled = false;
+    bool dirty = false, scheduled = false, virtualDisplay = false;
     PresentedFrame presented;
     MediaError failure;
-    void updateOcclusion(bool hidden)
+    void updateWindow(bool hidden, bool onVirtual)
     {
         // 持有 pictureMutex 时更新，防止旧的绘制结果覆盖新的窗口状态。
         ++visibilityGeneration;
+        virtualDisplay = onVirtual;
         occluded.store(hidden, std::memory_order_relaxed);
     }
     ~Render()
@@ -197,6 +208,7 @@ void scheduleDisplay(std::shared_ptr<Render> r)
           CVPixelBufferRef image;
           quint32 stamp;
           unsigned generation, visibilityGeneration;
+          bool onVirtual;
           VideoViewport viewport;
           {
               std::lock_guard guard(r->pictureMutex);
@@ -209,6 +221,7 @@ void scheduleDisplay(std::shared_ptr<Render> r)
               stamp = r->stamp;
               generation = r->pictureGeneration;
               visibilityGeneration = r->visibilityGeneration;
+              onVirtual = r->virtualDisplay;
               viewport = r->viewport;
               r->dirty = false;
           }
@@ -263,24 +276,33 @@ void scheduleDisplay(std::shared_ptr<Render> r)
                   [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
               [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
               [enc endEncoding];
-              std::weak_ptr<Render> weak = r;
+              const auto confirm = [weak = std::weak_ptr<Render>(r), reported = std::make_shared<std::atomic_bool>(false),
+                                    onVirtual, visibilityGeneration, generation, stamp](double presentedTime, bool completed) {
+                  if (auto renderer = weak.lock()) {
+                      std::lock_guard callback(renderer->callbackMutex);
+                      if (renderer->stopped || generation != renderer->generation || !renderer->presented)
+                          return;
+                      {
+                          std::lock_guard picture(renderer->pictureMutex);
+                          const bool sameWindow = visibilityGeneration == renderer->visibilityGeneration;
+                          const bool visible = sameWindow && !renderer->occluded.load(std::memory_order_relaxed);
+                          if (!confirmsMetalPresentation(onVirtual, visible, presentedTime, completed) ||
+                              reported->exchange(true))
+                              return;
+                          if (!onVirtual && sameWindow && renderer->occluded.exchange(false, std::memory_order_relaxed))
+                              scheduleDisplay(renderer);
+                      }
+                      renderer->presented(stamp);
+                  }
+              };
               [dst addPresentedHandler:^(id<MTLDrawable> d) {
-                if (d.presentedTime <= 0)
-                    return;
-                if (auto renderer = weak.lock()) {
-                    {
-                        std::lock_guard guard(renderer->pictureMutex);
-                        if (visibilityGeneration == renderer->visibilityGeneration &&
-                            generation == renderer->generation &&
-                            renderer->occluded.exchange(false, std::memory_order_relaxed))
-                            scheduleDisplay(renderer);
-                    }
-                    std::lock_guard guard(renderer->callbackMutex);
-                    if (renderer->presented && generation == renderer->generation)
-                        renderer->presented(stamp);
-                }
+                const auto time = d.presentedTime;
+                if (time > 0)
+                    confirm(time, false);
               }];
               [cb addCompletedHandler:^(id<MTLCommandBuffer> command) {
+                if (onVirtual && command.status == MTLCommandBufferStatusCompleted)
+                    confirm(0, true);
                 if (command.status == MTLCommandBufferStatusError && !r->stopped && generation == r->generation)
                     r->failure(QStringLiteral("Metal 无法呈现解码画面。"));
                 CFRelease(y);
@@ -353,10 +375,10 @@ class MacPlayer final : public DesktopPlayer
         view_ = [[WWMMMetalView alloc] initWithFrame:host.bounds];
         view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         view_.wantsLayer = YES;
-        [view_ setOcclusionHandler:[weak = std::weak_ptr<Render>(r)](bool hidden) {
+        [view_ setPresentationHandler:[weak = std::weak_ptr<Render>(r)](bool hidden, bool onVirtual) {
             if (auto renderer = weak.lock()) {
                 std::lock_guard guard(renderer->pictureMutex);
-                renderer->updateOcclusion(hidden);
+                renderer->updateWindow(hidden, onVirtual);
                 if (!hidden) {
                     renderer->dirty = true;
                     scheduleDisplay(renderer);
@@ -404,9 +426,10 @@ class MacPlayer final : public DesktopPlayer
     void setViewport(VideoViewport viewport) override
     {
         const bool hidden = !view_ || [view_ isPresentationOccluded];
+        const bool onVirtual = [view_ isOnVirtualDisplay];
         std::lock_guard guard(render_->pictureMutex);
-        if (hidden || render_->occluded.load(std::memory_order_relaxed))
-            render_->updateOcclusion(hidden);
+        if (hidden || render_->occluded.load(std::memory_order_relaxed) || onVirtual != render_->virtualDisplay)
+            render_->updateWindow(hidden, onVirtual);
         render_->viewport = viewport;
         render_->dirty = true;
         scheduleDisplay(render_);
@@ -418,9 +441,9 @@ class MacPlayer final : public DesktopPlayer
     }
     ~MacPlayer() override
     {
-        render_->stopped = true;
         {
             std::lock_guard guard(render_->callbackMutex);
+            render_->stopped = true;
             render_->presented = {};
         }
         decoder_.reset();

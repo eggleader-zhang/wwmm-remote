@@ -178,6 +178,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 完整更新日志见 [`docs/releases/`](docs/releases/) 目录：
 
+- [v2.6.4](docs/releases/v2.6.4.md) 修复 macOS 查看端在虚拟屏上无法确认首帧和使用键鼠的问题，Windows 查看端缺少硬解时可自动切换到 H.264 软件播放。
 - [v2.6.3](docs/releases/v2.6.3.md) 修复 Windows 锁屏键鼠输入失效和 macOS 查看端闪白，短暂重连时保留锁屏分辨率。
 - [v2.6.2](docs/releases/v2.6.2.md) 修复普通用户接入 Windows 锁屏时的会话服务身份校验误报，校验失败时显示具体原因。
 - [v2.6.1](docs/releases/v2.6.1.md) 改善 macOS 共享时的屏幕唤醒和合盖选屏，虚拟屏创建失败会自动重试，两端均可查看失败原因。
