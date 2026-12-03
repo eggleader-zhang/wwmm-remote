@@ -55,8 +55,12 @@ namespace wwmm {
 namespace {
 constexpr quint8 leftControl = 224, leftGui = 227, tab = 43, capsLockUsage = 57;
 constexpr auto legacyVideoFormatSetting = "desktop/videoFormat";
-constexpr auto virtualDisplayStartedEmpty = "startedWithoutDisplays";
 constexpr int virtualDisplayWaitLimit = 25;
+#ifdef Q_OS_MACOS
+constexpr int displayWakeWaitLimit = 25;
+constexpr int macVirtualDisplayRetryLimit = 2;
+constexpr auto macDisplayWakeFailure = QT_TR_NOOP("macOS 显示器未能唤醒，请唤醒共享端屏幕后重试。");
+#endif
 constexpr int captureFailureLimit = 10;
 constexpr int settleMotionMs = 180;
 
@@ -648,6 +652,18 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         ++virtualDisplayWaitAttempts_;
         updateHostDisplays();
     });
+#ifdef Q_OS_MACOS
+    displayWakeWait_.setInterval(100);
+    displayWakeWait_.setTimerType(Qt::PreciseTimer);
+    connect(&displayWakeWait_, &QTimer::timeout, this, [this] {
+        ++displayWakeWaitAttempts_;
+        updateHostDisplays();
+    });
+    macVirtualDisplayRetry_.setSingleShot(true);
+    macVirtualDisplayRetry_.setTimerType(Qt::PreciseTimer);
+    macVirtualDisplayRetry_.setInterval(350);
+    connect(&macVirtualDisplayRetry_, &QTimer::timeout, this, &DesktopControls::updateHostDisplays);
+#endif
     settleMotion_.setSingleShot(true);
     connect(&settleMotion_, &QTimer::timeout, this, [this] {
         if (!capture_)
@@ -883,6 +899,12 @@ void DesktopControls::endMedia(bool keepViewer)
     virtualDisplayWaitAttempts_ = 0;
     virtualDisplayAttempted_ = false;
     virtualDisplayError_.clear();
+#ifdef Q_OS_MACOS
+    displayWakeWait_.stop();
+    displayWakeWaitAttempts_ = 0;
+    macVirtualDisplayRetry_.stop();
+    macVirtualDisplayRetries_ = 0;
+#endif
 #ifdef Q_OS_WIN
     sessionPoll_.stop();
     retriedAttach_ = false;
@@ -1118,7 +1140,7 @@ void DesktopControls::updateState()
     case DesktopSession::Sharing:
         if (!privacyBar_) {
             if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
-                sleepGuard_ = createShareSleepGuard();
+                sleepGuard_ = createShareSleepGuard([this] { updateHostDisplays(); });
                 if (hasLaptopBattery()) {
                     lastLidClosed_ = isLidClosed();
                     lidPoll_.start();
@@ -1181,8 +1203,8 @@ void DesktopControls::addTransferBar()
 
 bool DesktopControls::startVirtualDisplay()
 {
-    // 同一次虚拟屏需求只尝试创建一次，避免失败或超时引起反复创建。
     virtualDisplayAttempted_ = true;
+    virtualDisplayError_.clear();
     const auto status = virtualDisplayDriverStatus();
     if (!status.supported || !status.installed) {
         virtualDisplayError_ = status.requiresInstall
@@ -1193,6 +1215,11 @@ bool DesktopControls::startVirtualDisplay()
     const auto size = virtualDisplayPreferredSize();
 #ifdef Q_OS_MACOS
     const bool hiDPI = effectiveVirtualDisplayHiDPI(size, virtualDisplayHiDPI());
+    // 枚举拓扑后屏幕仍可能再次休眠，创建前再检查一次。
+    if (sleepGuard_ && sleepGuard_->isDisplayAsleep()) {
+        virtualDisplayError_ = tr(macDisplayWakeFailure);
+        return false;
+    }
 #else
     constexpr bool hiDPI = false;
 #endif
@@ -1285,75 +1312,85 @@ void DesktopControls::updateHostDisplays()
     virtualDisplayWaitAttempts_ = 0;
     virtualDisplayAttempted_ = false;
     auto displays = std::move(plan.screens);
-    auto virtualScreen = std::find_if(displays.begin(), displays.end(), [](const auto &d) {
-        return d.output == DisplayOutput::WwmmVirtual;
-    });
     const bool preferVirtual = mode == VirtualDisplayMode::AlwaysOnShare;
-#else
-    auto displays = desktopDisplays();
-    const auto mode = virtualDisplayMode();
-    const bool virtualActive = virtualDisplay_ && virtualDisplay_->isActive();
-    auto virtualId = virtualActive ? virtualDisplay_->displayId() : 0;
-    const auto findVirtualScreen = [&displays](quint64 id) {
-        return id ? std::find_if(displays.begin(), displays.end(), [id](const auto &d) { return d.id == id; })
-                  : displays.end();
-    };
-    auto virtualScreen = findVirtualScreen(virtualId);
-    // Windows 无屏启动时可能先枚举到虚拟屏，稍后才能确认其句柄。
-    const bool headlessIdPending = virtualActive && !virtualId &&
-        virtualDisplayWait_.property(virtualDisplayStartedEmpty).toBool();
-    const bool hasPhysicalDisplays =
-        (!headlessIdPending && std::any_of(displays.cbegin(), displays.cend(),
-                                          [virtualId](const auto &d) { return d.id != virtualId; })) ||
-        (virtualDisplay_ && virtualDisplay_->isMirroringBuiltIn());
-    const auto plan = planVirtualDisplay(mode, hasPhysicalDisplays, isLidClosed(), hasExternalPhysicalDisplay(virtualId));
-
-    bool discardVirtualDisplay = !plan.needVirtualDisplay;
-    if (virtualDisplayWait_.isActive()) {
-        const bool ready = virtualActive && (virtualScreen != displays.end() || (headlessIdPending && !displays.isEmpty()));
-        if (plan.needVirtualDisplay && !ready && virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit)
-            return;
-        virtualDisplayWait_.stop();
-        virtualDisplayWaitAttempts_ = 0;
-        discardVirtualDisplay = discardVirtualDisplay || !ready;
-    }
-    if (!plan.needVirtualDisplay) {
-        virtualDisplayAttempted_ = false;
-        virtualDisplayError_.clear();
-    }
-    if (discardVirtualDisplay && virtualDisplay_) {
-        virtualDisplay_->destroy();
-        virtualDisplay_.reset();
-        displays = desktopDisplays();
-        if (virtualId)
-            displays.removeIf([virtualId](const auto &d) { return d.id == virtualId; });
-        virtualId = 0;
-        virtualScreen = displays.end();
-        if (!plan.needVirtualDisplay && displays.isEmpty()) {
-            // 给系统一次刷新拓扑的机会，避免恢复物理屏时因列表暂时为空而断开共享。
-            topology_.start();
-            return;
+#elif defined(Q_OS_MACOS)
+    const bool asleep = sleepGuard_ && sleepGuard_->isDisplayAsleep();
+    if (asleep && displayWakeWaitAttempts_ < displayWakeWaitLimit) {
+        if (!displayWakeWait_.isActive()) {
+            virtualDisplayWait_.stop();
+            virtualDisplayWaitAttempts_ = 0;
+            displayWakeWait_.start();
+            sleepGuard_->wakeDisplay();
         }
-    }
-    if (plan.needVirtualDisplay && !virtualDisplayAttempted_ && startVirtualDisplay()) {
-        virtualDisplayWait_.setProperty(virtualDisplayStartedEmpty, displays.isEmpty());
         return;
     }
-    if (virtualDisplay_ && virtualScreen != displays.end()) {
-        const bool mirrorChanged = plan.mirrorBuiltIn ? virtualDisplay_->setMirrorBuiltIn(true)
-            : virtualDisplay_->isMirroringBuiltIn() && virtualDisplay_->setMirrorBuiltIn(false);
-        if (mirrorChanged) {
-            displays = desktopDisplays();
-            virtualScreen = findVirtualScreen(virtualId);
+    displayWakeWait_.stop();
+    const auto mode = virtualDisplayMode();
+    const auto current = session_.displayId();
+    const auto virtualId = virtualDisplay_ ? virtualDisplay_->displayId() : 0;
+    const bool mirroring = virtualDisplay_ && virtualDisplay_->isMirroringBuiltIn();
+    auto plan = macDisplayPlan(desktopDisplays(), mode, isLidClosed(), hasExternalPhysicalDisplay(virtualId),
+                               mirroring, current);
+    // 超时后复核系统状态，仍在休眠时提交显示配置会阻塞界面和心跳。
+    const bool wakeTimedOut = asleep && sleepGuard_->isDisplayAsleep();
+    if (!wakeTimedOut)
+        displayWakeWaitAttempts_ = 0;
+    if (plan.attach) {
+        if (macVirtualDisplayRetry_.isActive())
+            return;
+        if (!virtualDisplay_) {
+            if (startVirtualDisplay())
+                return;
+        } else if (wakeTimedOut) {
+            virtualDisplayError_ = tr(macDisplayWakeFailure);
+        } else if (virtualDisplayWaitAttempts_ < virtualDisplayWaitLimit) {
+            if (!virtualDisplayWait_.isActive())
+                virtualDisplayWait_.start();
+            return;
+        } else {
+            virtualDisplayError_ = tr("等待 macOS 激活 WWMM 虚拟显示器超时。");
+        }
+        virtualDisplayWait_.stop();
+        virtualDisplayWaitAttempts_ = 0;
+        virtualDisplay_.reset();
+        if (macVirtualDisplayRetries_ >= macVirtualDisplayRetryLimit)
+            return session_.stop(tr("macOS 虚拟显示器重试 %1 次后仍未就绪。%2")
+                                     .arg(macVirtualDisplayRetries_).arg(virtualDisplayError_));
+        ++macVirtualDisplayRetries_;
+        macVirtualDisplayRetry_.start();
+        return;
+    }
+    if (wakeTimedOut)
+        return session_.stop(tr(macDisplayWakeFailure));
+    macVirtualDisplayRetry_.stop();
+    macVirtualDisplayRetries_ = 0;
+    virtualDisplayWait_.stop();
+    virtualDisplayWaitAttempts_ = 0;
+    virtualDisplayAttempted_ = false;
+    if (virtualDisplay_ && !plan.needVirtualDisplay && (mode == VirtualDisplayMode::Disabled || virtualId != current)) {
+        virtualDisplay_.reset();
+        topology_.start();
+        return;
+    }
+    if (plan.mirrorBuiltIn || mirroring) {
+        const auto ready = std::find_if(plan.screens.cbegin(), plan.screens.cend(), [virtualId](const auto &d) {
+            return d.output == DisplayOutput::WwmmVirtual && (!virtualId || d.id == virtualId);
+        });
+        if (ready != plan.screens.cend()) {
+            if (!virtualDisplay_)
+                virtualDisplay_ = useExistingMacVirtualDisplay(ready->id);
+            if (virtualDisplay_->setMirrorBuiltIn(plan.mirrorBuiltIn)) {
+                topology_.start();
+                return;
+            }
         }
     }
-    if (displays.isEmpty() && plan.needVirtualDisplay && !virtualDisplayError_.isEmpty()) {
-        const auto reason = virtualDisplayError_;
-        return session_.stop(reason);
-    }
-
+    auto displays = std::move(plan.screens);
     const bool preferVirtual = plan.preferVirtualDisplay;
 #endif
+    const auto virtualScreen = std::find_if(displays.begin(), displays.end(), [](const auto &d) {
+        return d.output == DisplayOutput::WwmmVirtual;
+    });
     if (preferVirtual && !session_.displayId() && virtualScreen != displays.end()) {
         // 首次选屏时锁定虚拟屏，随后发布完整拓扑，保留手动切换和已保存的物理屏偏好。
         std::rotate(displays.begin(), virtualScreen, std::next(virtualScreen));
@@ -1401,6 +1438,11 @@ void DesktopControls::switchDisplay(bool formatOnly)
     if (session_.state() == DesktopSession::Sharing) {
         if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
             return;
+#ifdef Q_OS_MACOS
+        // 自动模式切回物理屏后，重新过滤仅为上一次选择保留的虚拟屏。
+        if (!formatOnly && virtualDisplayMode() == VirtualDisplayMode::AutoWhenEmpty)
+            topology_.start();
+#endif
         if (privacyBar_)
             privacyBar_->placeOnScreen(screenForDisplay(session_.displayId()));
         QString name;

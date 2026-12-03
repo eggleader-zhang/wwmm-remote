@@ -2,6 +2,7 @@
 #include "desktop_display.h"
 #include <QSize>
 #include <QString>
+#include <functional>
 #include <memory>
 
 namespace wwmm {
@@ -16,6 +17,17 @@ struct VirtualDisplayPlan {
 
 VirtualDisplayPlan planVirtualDisplay(VirtualDisplayMode mode, bool hasPhysicalDisplays,
                                       bool lidClosed, bool hasExternalPhysical);
+
+struct MacDisplayPlan {
+    QList<DesktopDisplay> screens;
+    bool needVirtualDisplay = false;
+    bool attach = false;
+    bool preferVirtualDisplay = false;
+    bool mirrorBuiltIn = false;
+};
+
+MacDisplayPlan macDisplayPlan(const QList<DesktopDisplay> &outputs, VirtualDisplayMode mode, bool lidClosed,
+                              bool hasExternalPhysical, bool mirroringBuiltIn = false, quint64 current = 0);
 
 struct WindowsDisplayPlan {
     QList<DesktopDisplay> screens;
@@ -70,12 +82,18 @@ class VirtualDisplayController {
 };
 
 std::unique_ptr<VirtualDisplayController> createVirtualDisplayController();
+#ifdef Q_OS_MACOS
+// 复用系统中已有的 WWMM 虚拟屏，仅管理本次共享的镜像配置。
+std::unique_ptr<VirtualDisplayController> useExistingMacVirtualDisplay(quint64 displayId);
+#endif
 
 class ShareSleepGuard {
   public:
     virtual ~ShareSleepGuard() = default;
+    virtual bool isDisplayAsleep() const { return false; }
+    virtual void wakeDisplay() {}
 };
 
 // Windows 的休眠请求归属于调用线程，共享守卫须在同一线程创建和销毁。
-std::unique_ptr<ShareSleepGuard> createShareSleepGuard();
+std::unique_ptr<ShareSleepGuard> createShareSleepGuard(std::function<void()> onDisplayWake = {});
 } // 命名空间 wwmm

@@ -24,6 +24,8 @@ QByteArray portMessage(char op, quint16 port)
 
 int desktopVersion(const NearbyDevice &peer)
 {
+    if (peer.stopReason)
+        return 23;
     if (peer.initialMediaPrefs)
         return 22;
     if (peer.capsLockState)
@@ -358,6 +360,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     cursorShapeProtocol_ = version >= 20;
     capsLockProtocol_ = version >= 21;
     initialMediaPrefsProtocol_ = version >= 22;
+    stopReasonProtocol_ = version >= 23;
     captureCursor_ = !cursorProtocol_ || preferCursor_;
     macKeyboardProtocol_ = version >= 15 && withInput && platform_ == DesktopOS::windows && os == DesktopOS::macOS;
 }
@@ -442,7 +445,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
         codecProtocol_ = false;
         frameRateProtocol_ = false;
         rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = false;
-        capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
+        capsLockProtocol_ = initialMediaPrefsProtocol_ = stopReasonProtocol_ = false;
         macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
         captureCursor_ = true;
     }
@@ -663,6 +666,8 @@ void DesktopSession::handle(const QByteArray &data)
     }
     if (data == "X")
         return stop(tr("对方已结束本次桌面会话。"));
+    if (stopReasonProtocol_ && op == 'X' && data.size() > 1)
+        return stop(QString::fromUtf8(QByteArrayView(data).sliced(1)));
     if (data == "D" && adaptive_ && (state_ == Viewing || state_ == Sharing || state_ == Waiting))
         return interrupt(tr("对方的局域网连接已中断。"));
     if (data == "N")
@@ -682,7 +687,9 @@ void DesktopSession::handle(const QByteArray &data)
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
     const int baseSize = controlOffer ? 4 : 3;
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
-    const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 && data[baseSize] == 22;
+    const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 &&
+                                        (data[baseSize] == 22 || data[baseSize] == 23);
+    const bool stopReasonOffer = initialMediaPrefsOffer && data[baseSize] == 23;
     const bool legacyCodecOffer = modern && data.size() == baseSize + 4 &&
                                   data[baseSize] >= 19 && data[baseSize] <= 21;
     const bool codecOffer = (initialMediaPrefsOffer || legacyCodecOffer) &&
@@ -723,6 +730,7 @@ void DesktopSession::handle(const QByteArray &data)
         frameRateProtocol_ = frameRateOffer;
         codecProtocol_ = codecOffer;
         initialMediaPrefsProtocol_ = initialMediaPrefsOffer;
+        stopReasonProtocol_ = stopReasonOffer;
         if (codecOffer) {
             formatLimit_ = qMin(localFormatLimit(true), Format(quint8(data[baseSize + 2])));
             format_ = preferredFormat_ = qMin(formatLimit_, Format(quint8(data[baseSize + 3])));
@@ -746,10 +754,11 @@ void DesktopSession::handle(const QByteArray &data)
                macKeysOffer == macKeyboardProtocol_ && cursorOffer == cursorProtocol_ && rttOffer == rttProtocol_ &&
                frameRateOffer == frameRateProtocol_ && codecOffer == codecProtocol_ &&
                cursorShapeOffer == cursorShapeProtocol_ && capsLockOffer == capsLockProtocol_ &&
-               initialMediaPrefsOffer == initialMediaPrefsProtocol_ &&
+               initialMediaPrefsOffer == initialMediaPrefsProtocol_ && (!stopReasonOffer || stopReasonProtocol_) &&
                (!cursorOffer || (data[baseSize + 1] != 0) == captureCursor_) &&
                ((!interactive_ && (op == 'Y' || op == 'y')) ||
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
+        stopReasonProtocol_ = stopReasonOffer;
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[3]));
         if (codecOffer) {
@@ -1127,9 +1136,17 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     const bool resume = transportLost && !host_ && (state_ == Viewing || retrying_) &&
                         store_.peers().contains(selected_);
     const bool targetUnreachable = transportLost && !host_ && state_ == Connecting;
-    const auto last = transportLost && adaptive_ ? "D" : (state_ == Requested && reason.isEmpty() ? "N" : "X");
+    const auto noticeText = reason.isEmpty() ? tr("本次桌面会话已结束。") : reason;
+    QByteArray last = transportLost && adaptive_ ? "D" : (state_ == Requested && reason.isEmpty() ? "N" : "X");
     auto *channel = std::exchange(control_, nullptr);
     if (channel) {
+        if (!transportLost && stopReasonProtocol_ && last == "X" && !reason.isEmpty()) {
+            // 控制帧最多 255 字节，操作码占一字节，末尾只保留完整字符。
+            auto detail = reason.toUtf8().left(254);
+            while (!detail.isValidUtf8())
+                detail.chop(1);
+            last += detail;
+        }
         channel->disconnect(this);
         channel->finish(last);
     }
@@ -1162,7 +1179,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     hardwareFrameRateLimit_ = 120;
     frameRateDisplay_ = {};
     rttProtocol_ = cursorProtocol_ = cursorShapeProtocol_ = cursorUnavailable_ = false;
-    capsLockProtocol_ = initialMediaPrefsProtocol_ = false;
+    capsLockProtocol_ = initialMediaPrefsProtocol_ = stopReasonProtocol_ = false;
     remoteCapsLock_.reset();
     macKeyboardProtocol_ = adaptive_ = rich_ = extended_ = false;
     displayReady_ = needDisplayIdr_ = listing_ = false;
@@ -1187,6 +1204,6 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
         emit frameRateChanged();
     if (!resume)
         emit ended(targetUnreachable);
-    emit notice(reason.isEmpty() ? tr("本次桌面会话已结束。") : reason);
+    emit notice(noticeText);
 }
 } // namespace wwmm

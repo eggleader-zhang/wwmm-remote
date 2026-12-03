@@ -382,6 +382,11 @@ struct DesktopTransportTest final : VideoLink {
 
     static bool offscreenShareHasNoNativeResources(const DesktopControls &controls)
     {
+#ifdef Q_OS_MACOS
+        if (controls.displayWakeWait_.isActive() || controls.displayWakeWaitAttempts_ ||
+            controls.macVirtualDisplayRetry_.isActive() || controls.macVirtualDisplayRetries_)
+            return false;
+#endif
         return !controls.sleepGuard_ && !controls.virtualDisplay_ && !controls.virtualDisplayAttempted_ &&
                !controls.virtualDisplayWait_.isActive() && !controls.lidPoll_.isActive() &&
                !controls.lastLidClosed_.has_value() && !controls.capture_;
@@ -902,6 +907,42 @@ class DesktopTest final : public QObject
                  automatic);
         QCOMPARE(planVirtualDisplay(VirtualDisplayMode::AlwaysOnShare, hasPhysicalDisplays, lidClosed, hasExternalPhysical),
                  always);
+    }
+
+    void macDisplayPlan()
+    {
+        const DesktopDisplay builtIn{1, "内置屏", {1920, 1200}, true, "internal"};
+        const DesktopDisplay external{2, "外接屏", {2560, 1440}, false, "external"};
+        const DesktopDisplay own{3, "WWMM Virtual Display", {1920, 1080}, false, "wwmm", DisplayOutput::WwmmVirtual};
+        const DesktopDisplay uu{4, "UU Remote", {1920, 1080}, true, "uu", DisplayOutput::OtherVirtual};
+        const auto automatic = VirtualDisplayMode::AutoWhenEmpty;
+        const auto always = VirtualDisplayMode::AlwaysOnShare;
+        const auto disabled = VirtualDisplayMode::Disabled;
+        const auto check = [](const MacDisplayPlan &plan, const QList<DesktopDisplay> &screens,
+                              bool needVirtual, bool attach, bool mirror) {
+            QCOMPARE(plan.screens, screens);
+            QCOMPARE(plan.needVirtualDisplay, needVirtual);
+            QCOMPARE(plan.attach, attach);
+            QCOMPARE(plan.preferVirtualDisplay, needVirtual);
+            QCOMPARE(plan.mirrorBuiltIn, mirror);
+        };
+        check(wwmm::macDisplayPlan({builtIn}, automatic, false, false), {builtIn}, false, false, false);
+        check(wwmm::macDisplayPlan({uu, builtIn, own, external}, automatic, false, true),
+              {builtIn, external}, false, false, false);
+        check(wwmm::macDisplayPlan({external, own, uu}, automatic, true, true, false, own.id),
+              {external, own}, false, false, false);
+        check(wwmm::macDisplayPlan({uu}, automatic, false, false), {}, true, true, false);
+        check(wwmm::macDisplayPlan({uu, own}, automatic, false, false), {own}, true, false, false);
+        check(wwmm::macDisplayPlan({builtIn, uu}, automatic, true, false), {}, true, true, true);
+        check(wwmm::macDisplayPlan({builtIn, uu, own}, automatic, true, false), {own}, true, false, true);
+        check(wwmm::macDisplayPlan({}, automatic, true, false), {}, true, true, true);
+        // 开盖时内置屏可能仍在镜像组中，此时保留正在采集的虚拟屏并解除镜像。
+        check(wwmm::macDisplayPlan({own}, automatic, false, false, true, own.id), {own}, false, false, false);
+        check(wwmm::macDisplayPlan({external, uu}, always, false, true), {external}, true, true, false);
+        check(wwmm::macDisplayPlan({builtIn, own, uu}, always, true, false), {builtIn, own}, true, false, true);
+        check(wwmm::macDisplayPlan({uu, own, external}, disabled, false, true, false, own.id),
+              {external}, false, false, false);
+        check(wwmm::macDisplayPlan({uu, own}, disabled, true, false), {}, false, false, false);
     }
 
 #ifdef Q_OS_MACOS
@@ -3139,6 +3180,8 @@ class DesktopTest final : public QObject
         QTest::addColumn<bool>("withInput");
         QTest::addColumn<VideoQuality>("requestedQuality");
         QTest::addColumn<int>("requestedFps");
+        QTest::newRow("v23-control") << 23 << true << VideoQuality::QHD << 120;
+        QTest::newRow("v23-view-only") << 23 << false << VideoQuality::UHD << 30;
         QTest::newRow("v22-control") << 22 << true << VideoQuality::QHD << 120;
         QTest::newRow("v22-view-only") << 22 << false << VideoQuality::UHD << 30;
         QTest::newRow("v22-explicit-defaults") << 22 << true << VideoQuality::FullHD << videoFps;
@@ -3153,7 +3196,7 @@ class DesktopTest final : public QObject
         QFETCH(int, requestedFps);
         const auto links = loop();
         QVERIFY(!links.isEmpty());
-        const bool negotiated = version == 22;
+        const bool negotiated = version >= 22;
         const auto quality = negotiated ? requestedQuality : VideoQuality::FullHD;
         const int fps = negotiated ? requestedFps : videoFps;
         const auto capabilities = [] { return VideoCodecCapabilities{}; };
@@ -3165,6 +3208,7 @@ class DesktopTest final : public QObject
         NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
         peer.capsLockState = true;
         peer.initialMediaPrefs = negotiated;
+        peer.stopReason = version == 23;
         auto &view = viewer.session, &share = host.session;
         connect(&share, &DesktopSession::changed, this, [&] {
             if (share.state() == DesktopSession::Connecting)
@@ -3246,6 +3290,58 @@ class DesktopTest final : public QObject
         view.stop();
         QTRY_COMPARE(share.state(), DesktopSession::Idle);
         QVERIFY(!share.supportsInitialMediaPrefs() && !view.supportsInitialMediaPrefs());
+    }
+
+    void stopReasonPropagatesToViewer_data()
+    {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<bool>("withInput");
+        QTest::addColumn<QString>("reason");
+        QTest::addColumn<QString>("wireReason");
+        const auto failure = QStringLiteral("无法创建 macOS 虚拟显示器（已重试），请检查显示状态后重试。");
+        const auto prefix = QString(84, u'屏');
+        const auto exact = QString(250, u'A') + QStringLiteral("😀");
+        QTest::newRow("v23-chinese") << 23 << true << failure << failure;
+        QTest::newRow("v23-split-chinese") << 23 << false << (prefix + failure) << prefix;
+        QTest::newRow("v23-split-emoji") << 23 << true << (prefix + QStringLiteral("😀")) << prefix;
+        QTest::newRow("v23-full-frame") << 23 << false << (exact + failure) << exact;
+        QTest::newRow("v23-normal-stop") << 23 << true << QString{} << QString{};
+        QTest::newRow("v22-single-byte") << 22 << true << failure << QString{};
+    }
+
+    void stopReasonPropagatesToViewer()
+    {
+        QFETCH(int, version);
+        QFETCH(bool, withInput);
+        QFETCH(QString, reason);
+        QFETCH(QString, wireReason);
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        Node viewer(links), host(links);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.initialMediaPrefs = true;
+        peer.stopReason = version == 23;
+        auto &view = viewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, version, withInput));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QSignalSpy wire(DesktopTransportTest::control(view), &TrustedChannel::message);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QSignalSpy hostNotices(&share, &DesktopSession::notice);
+        QSignalSpy viewerNotices(&view, &DesktopSession::notice);
+        share.stop(reason);
+        QTRY_COMPARE(view.state(), DesktopSession::Idle);
+        QCOMPARE(share.state(), DesktopSession::Idle);
+        QCOMPARE(hostNotices.size(), 1);
+        QCOMPARE(hostNotices.first().first().toString(), reason.isEmpty() ? QStringLiteral("本次桌面会话已结束。") : reason);
+        QCOMPARE(viewerNotices.size(), 1);
+        QCOMPARE(viewerNotices.first().first().toString(),
+                 wireReason.isEmpty() ? QStringLiteral("对方已结束本次桌面会话。") : wireReason);
+        QVERIFY(!wire.isEmpty());
+        QCOMPARE(wire.last().first().toByteArray(), QByteArray("X") + wireReason.toUtf8());
     }
 
     void rejectsInvalidInitialMediaPrefsReply_data()
@@ -4240,7 +4336,7 @@ class DesktopTest final : public QObject
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
                                    [&](auto info) { endpointInfo = info; });
         QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, 22u);
+        QCOMPARE(endpointInfo->desktopVersion, 23u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());

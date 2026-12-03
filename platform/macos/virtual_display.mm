@@ -1,6 +1,7 @@
 #include "virtual_display.h"
+#include "display_classify.h"
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/ps/IOPSKeys.h>
@@ -9,7 +10,9 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <algorithm>
+#include <atomic>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <optional>
 #include <unistd.h>
 #include <utility>
@@ -84,6 +87,7 @@ std::optional<QList<CGDirectDisplayID>> onlineDisplays()
 
 class MacVirtualDisplayController final : public VirtualDisplayController {
   public:
+    explicit MacVirtualDisplayController(quint64 displayId = 0) : displayId_(displayId) {}
     ~MacVirtualDisplayController() override { destroy(); }
     bool isActive() const override { return displayId_ != 0; }
     quint64 displayId() const override { return displayId_; }
@@ -108,10 +112,6 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
             descriptor.name = @"WWMM Virtual Display";
             descriptor.vendorID = virtualDisplayVendorId;
             descriptor.productID = virtualDisplayProductId;
-            // 同一用户的虚拟屏使用固定标识，使会话可以沿用已保存的选屏偏好。
-            descriptor.serialNum = unsigned(getuid()) + 1;
-            if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
-                descriptor.serialNumber = descriptor.serialNum;
             descriptor.redPrimary = CGPointMake(0.640, 0.330);
             descriptor.greenPrimary = CGPointMake(0.300, 0.600);
             descriptor.bluePrimary = CGPointMake(0.150, 0.060);
@@ -142,9 +142,16 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
             CGVirtualDisplaySettings *settings = [classes.settings new];
             settings.hiDPI = config.hiDPI ? 1 : 0;
             settings.modes = modes;
-            CGVirtualDisplay *display = [[classes.display alloc] initWithDescriptor:descriptor];
+            CGVirtualDisplay *display = nil;
+            // 首选固定序列号以保留选屏偏好，旧屏尚未拔出时再尝试备用序列号。
+            for (unsigned offset = 1; offset <= 3 && !display; ++offset) {
+                descriptor.serialNum = unsigned(getuid()) + offset;
+                if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
+                    descriptor.serialNumber = descriptor.serialNum;
+                display = [[classes.display alloc] initWithDescriptor:descriptor];
+            }
             if (!display)
-                return fail(error, QStringLiteral("macOS 无法创建虚拟显示器。"));
+                return fail(error, QStringLiteral("macOS 无法创建 WWMM 虚拟显示器，已尝试默认和备用序列号。"));
             if (![display applySettings:settings] || !display.displayID)
                 return fail(error, QStringLiteral("macOS 无法应用虚拟显示器的显示模式。"));
             displayId_ = display.displayID;
@@ -156,7 +163,7 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
     bool setMirrorBuiltIn(bool enabled) override
     {
         const auto virtualId = CGDirectDisplayID(displayId_);
-        if (!virtualId)
+        if (!virtualId || !CGDisplayIsActive(virtualId) || CGDisplayIsAsleep(virtualId))
             return false;
 
         QList<CGDirectDisplayID> builtins;
@@ -226,23 +233,103 @@ class MacVirtualDisplayController final : public VirtualDisplayController {
 
 class MacShareSleepGuard final : public ShareSleepGuard {
   public:
-    MacShareSleepGuard()
+    explicit MacShareSleepGuard(std::function<void()> onDisplayWake)
+        : onWake_(std::make_shared<std::function<void()>>(std::move(onDisplayWake)))
     {
-        active_ = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
-                                              CFSTR("WWMM Remote desktop sharing"), &assertion_) == kIOReturnSuccess;
+        const auto asleep = asleep_;
+        const std::weak_ptr<std::function<void()>> wake = onWake_;
+        NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
+        sleepObserver_ = [center addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil
+                                        usingBlock:^(NSNotification *) { asleep->store(true); }];
+        wakeObserver_ = [center addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
+                                       usingBlock:^(NSNotification *) {
+            asleep->store(false);
+            // 通知可来自其他线程，守卫销毁后排队的唤醒事件随之失效。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (auto callback = wake.lock(); callback && *callback)
+                    (*callback)();
+            });
+        }];
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                    CFSTR("WWMM Remote desktop sharing"), &displayAssertion_);
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+                                    CFSTR("WWMM Remote desktop sharing"), &systemAssertion_);
+        wakeDisplay();
     }
 
     ~MacShareSleepGuard() override
     {
-        if (active_)
-            IOPMAssertionRelease(assertion_);
+        onWake_.reset();
+        NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
+        [center removeObserver:sleepObserver_];
+        [center removeObserver:wakeObserver_];
+        for (auto assertion : {wakeAssertion_, systemAssertion_, displayAssertion_})
+            if (assertion != kIOPMNullAssertionID)
+                IOPMAssertionRelease(assertion);
+    }
+
+    bool isDisplayAsleep() const override
+    {
+        const auto online = onlineDisplays();
+        if (!online || online->isEmpty())
+            return asleep_->load();
+        bool allAsleep = true;
+        for (auto id : *online) {
+            if (CGDisplayIsAsleep(id))
+                continue;
+            if (CGDisplayIsActive(id))
+                return false;
+            allAsleep = false;
+        }
+        return allAsleep || asleep_->load();
+    }
+
+    void wakeDisplay() override
+    {
+        const auto previous = wakeAssertion_;
+        if (IOPMAssertionDeclareUserActivity(CFSTR("WWMM Remote wake display"), kIOPMUserActiveLocal,
+                                             &wakeAssertion_) != kIOReturnSuccess)
+            wakeAssertion_ = previous;
     }
 
   private:
-    IOPMAssertionID assertion_ = kIOPMNullAssertionID;
-    bool active_ = false;
+    std::shared_ptr<std::atomic_bool> asleep_ = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<std::function<void()>> onWake_;
+    id sleepObserver_ = nil, wakeObserver_ = nil;
+    IOPMAssertionID displayAssertion_ = kIOPMNullAssertionID, systemAssertion_ = kIOPMNullAssertionID;
+    IOPMAssertionID wakeAssertion_ = kIOPMNullAssertionID;
 };
 } // 匿名命名空间
+
+DisplayOutput classifyMacDisplay(CGDirectDisplayID id, const QString &name)
+{
+    if ((CGDisplayVendorNumber(id) == virtualDisplayVendorId && CGDisplayModelNumber(id) == virtualDisplayProductId) ||
+        name.compare(QStringLiteral("WWMM Virtual Display"), Qt::CaseInsensitive) == 0)
+        return DisplayOutput::WwmmVirtual;
+
+    using CreateInfo = CFDictionaryRef (*)(CGDirectDisplayID);
+    static const auto createInfo =
+        reinterpret_cast<CreateInfo>(dlsym(RTLD_DEFAULT, "CoreDisplay_DisplayCreateInfoDictionary"));
+    if (const auto info = createInfo ? createInfo(id) : nullptr) {
+        NSDictionary *properties = (__bridge NSDictionary *)info;
+        const auto flag = [properties](NSString *key) {
+            NSNumber *value = properties[key];
+            return [value isKindOfClass:NSNumber.class] && value.boolValue;
+        };
+        NSString *device = properties[@"CGDisplayCADeviceName"];
+        const bool isVirtual = flag(@"kCGDisplayIsVirtualDevice") || flag(@"kCGDisplayIsAirPlay") ||
+            ([device isKindOfClass:NSString.class] &&
+             QString::fromNSString(device).startsWith(QStringLiteral("Virtual-"), Qt::CaseInsensitive));
+        CFRelease(info);
+        if (isVirtual)
+            return DisplayOutput::OtherVirtual;
+    }
+    if (!CGDisplayIsBuiltin(id) && (name.contains(QStringLiteral("Virtual Display"), Qt::CaseInsensitive) ||
+                                    name.contains(QStringLiteral("UURemote"), Qt::CaseInsensitive) ||
+                                    name.contains(QStringLiteral("UU Remote"), Qt::CaseInsensitive)))
+        return DisplayOutput::OtherVirtual;
+    return DisplayOutput::Physical;
+}
 
 VirtualDisplayDriverStatus virtualDisplayDriverStatus()
 {
@@ -302,10 +389,20 @@ bool hasExternalPhysicalDisplay(quint64 excludeDisplayId)
     const auto online = onlineDisplays();
     if (!online)
         return false;
-    return std::any_of(online->cbegin(), online->cend(), [excludeDisplayId](CGDirectDisplayID id) {
-        return id != excludeDisplayId && !CGDisplayIsBuiltin(id) &&
-               (CGDisplayVendorNumber(id) != virtualDisplayVendorId || CGDisplayModelNumber(id) != virtualDisplayProductId);
-    });
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    for (auto id : *online) {
+        if (id == excludeDisplayId || !CGDisplayIsActive(id) || CGDisplayIsAsleep(id) || CGDisplayIsBuiltin(id))
+            continue;
+        QString name;
+        for (NSScreen *screen in screens)
+            if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == id) {
+                name = QString::fromNSString(screen.localizedName);
+                break;
+            }
+        if (classifyMacDisplay(id, name) == DisplayOutput::Physical)
+            return true;
+    }
+    return false;
 }
 
 bool isClamshellKeepAwakeEnabled()
@@ -349,8 +446,13 @@ std::unique_ptr<VirtualDisplayController> createVirtualDisplayController()
     return std::make_unique<MacVirtualDisplayController>();
 }
 
-std::unique_ptr<ShareSleepGuard> createShareSleepGuard()
+std::unique_ptr<VirtualDisplayController> useExistingMacVirtualDisplay(quint64 displayId)
 {
-    return std::make_unique<MacShareSleepGuard>();
+    return std::make_unique<MacVirtualDisplayController>(displayId);
+}
+
+std::unique_ptr<ShareSleepGuard> createShareSleepGuard(std::function<void()> onDisplayWake)
+{
+    return std::make_unique<MacShareSleepGuard>(std::move(onDisplayWake));
 }
 } // 命名空间 wwmm

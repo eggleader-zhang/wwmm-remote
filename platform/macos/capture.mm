@@ -1,6 +1,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <AppKit/AppKit.h>
 #import <ColorSync/ColorSync.h>
+#include "display_classify.h"
 #include "video_encoder.h"
 #include "video_packets.h"
 #include <atomic>
@@ -197,7 +198,8 @@ QList<DesktopDisplay> desktopDisplays()
     QList<DesktopDisplay> displays;
     for (NSScreen *screen in NSScreen.screens) {
         auto id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
-        if (!id || CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay)
+        if (!id || !CGDisplayIsActive(id) || CGDisplayIsAsleep(id) ||
+            CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay)
             continue;
         const auto rect = screen.frame;
         QString persistent;
@@ -205,10 +207,11 @@ QList<DesktopDisplay> desktopDisplays()
             persistent = QString::fromNSString(CFBridgingRelease(CFUUIDCreateString(nullptr, uuid)));
             CFRelease(uuid);
         }
-        displays.append({id, QString::fromNSString(screen.localizedName),
+        const auto name = QString::fromNSString(screen.localizedName);
+        displays.append({id, name,
                          QSize(qRound(rect.size.width * screen.backingScaleFactor),
                                qRound(rect.size.height * screen.backingScaleFactor)),
-                         id == CGMainDisplayID(), persistent});
+                         id == CGMainDisplayID(), persistent, classifyMacDisplay(id, name)});
     }
     return displays;
 }

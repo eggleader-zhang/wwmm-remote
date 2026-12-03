@@ -209,6 +209,7 @@ class DesktopSession final : public QObject {
     bool hostScreenLocked_ = false;
     void offerHostData();
     bool initialMediaPrefsProtocol_ = false;
+    bool stopReasonProtocol_ = false;
     std::optional<VideoQuality> initialQuality_;
     std::optional<int> initialFrameRate_;
     VideoQuality quality_ = VideoQuality::FullHD, qualityLimit_ = VideoQuality::FullHD;

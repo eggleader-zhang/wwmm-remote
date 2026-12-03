@@ -18,6 +18,32 @@ QSize preferredSizeOrDefault(QSize size)
 }
 } // 匿名命名空间
 
+MacDisplayPlan macDisplayPlan(const QList<DesktopDisplay> &outputs, VirtualDisplayMode mode, bool lidClosed,
+                              bool hasExternalPhysical, bool mirroringBuiltIn, quint64 current)
+{
+    // 内置屏加入镜像组后不再单独枚举，开盖时仍可恢复为物理输出。
+    const bool hasPhysicalOutput = mirroringBuiltIn || std::any_of(outputs.cbegin(), outputs.cend(),
+        [](const auto &d) { return d.output == DisplayOutput::Physical; });
+    const bool hasUsablePhysical = hasExternalPhysical || (!lidClosed && hasPhysicalOutput);
+    const bool hasWwmmVirtual = std::any_of(outputs.cbegin(), outputs.cend(),
+        [](const auto &d) { return d.output == DisplayOutput::WwmmVirtual; });
+    MacDisplayPlan plan;
+    plan.needVirtualDisplay = mode == VirtualDisplayMode::AlwaysOnShare ||
+                              (mode == VirtualDisplayMode::AutoWhenEmpty && !hasUsablePhysical);
+    plan.attach = plan.needVirtualDisplay && !hasWwmmVirtual;
+    plan.preferVirtualDisplay = plan.needVirtualDisplay;
+    plan.mirrorBuiltIn = plan.needVirtualDisplay && lidClosed && !hasExternalPhysical;
+    const bool includePhysical = mode != VirtualDisplayMode::AutoWhenEmpty || !plan.mirrorBuiltIn;
+    for (const auto &screen : outputs) {
+        if (screen.output == DisplayOutput::Physical && includePhysical)
+            plan.screens.append(screen);
+        else if (screen.output == DisplayOutput::WwmmVirtual &&
+                 (plan.needVirtualDisplay || (mode == VirtualDisplayMode::AutoWhenEmpty && screen.id == current)))
+            plan.screens.append(screen);
+    }
+    return plan;
+}
+
 WindowsDisplayPlan windowsDisplayPlan(const QList<DesktopDisplay> &outputs, VirtualDisplayMode mode,
                                       quint64 current)
 {

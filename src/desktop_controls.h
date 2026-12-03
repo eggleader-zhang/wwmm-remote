@@ -91,6 +91,10 @@ class DesktopControls final : public QWidget {
     QTimer *focusTimer_;
     QTimer settleMotion_, topology_, frameTimer_, cursorTimer_, virtualDisplayWait_;
     QTimer lidPoll_;
+#ifdef Q_OS_MACOS
+    QTimer displayWakeWait_, macVirtualDisplayRetry_;
+    int displayWakeWaitAttempts_ = 0, macVirtualDisplayRetries_ = 0;
+#endif
 #ifdef Q_OS_WIN
     QTimer sessionPoll_;
     std::unique_ptr<ConsoleBridge> console_;

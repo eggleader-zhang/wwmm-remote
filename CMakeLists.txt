@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 2.6.0 LANGUAGES C CXX)
+project(WWMMRemote VERSION 2.6.1 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -149,8 +149,8 @@ if(BUILD_TESTING)
     target_link_libraries(wwmm_desktop_tests PRIVATE wwmm_widgets Qt6::Test)
     add_test(NAME wwmm_readonly_desktop COMMAND wwmm_desktop_tests)
     add_test(NAME wwmm_console_mock COMMAND wwmm_desktop_tests windowsConsoleHandoff windowsConsoleIsolation
-             windowsMonitorHotplug windowsConsolePipe virtualDisplaySettings virtualDisplayPlan
-             offscreenShareSkipsVirtualDisplay controlConsentAndDelivery rememberedAccess noTrustNoScreen)
+             windowsMonitorHotplug windowsConsolePipe virtualDisplaySettings virtualDisplayPlan macDisplayPlan
+             stopReasonPropagatesToViewer offscreenShareSkipsVirtualDisplay controlConsentAndDelivery rememberedAccess noTrustNoScreen)
     set_tests_properties(wwmm_console_mock PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 75)
     set_tests_properties(wwmm_readonly_desktop wwmm_lan_and_ui wwmm_pairing_and_discovery PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)

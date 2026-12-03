@@ -214,6 +214,7 @@ private:
             if (status == ERROR_SUCCESS && instance && instance->dwPropertyCount <= 32 && instance->keys &&
                 instance->values) {
                 port = instance->wPort;
+                // 系统返回完整的 TXT 键值表，stopr 等能力字段统一由发现层解析。
                 for (DWORD i = 0; i < instance->dwPropertyCount; ++i)
                     if (instance->keys[i] && instance->values[i])
                         fields.insert(QString::fromWCharArray(instance->keys[i]).toLower(),

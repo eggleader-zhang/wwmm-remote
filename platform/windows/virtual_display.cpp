@@ -410,7 +410,7 @@ std::unique_ptr<VirtualDisplayController> createVirtualDisplayController()
     return std::make_unique<WindowsVirtualDisplayController>();
 }
 
-std::unique_ptr<ShareSleepGuard> createShareSleepGuard()
+std::unique_ptr<ShareSleepGuard> createShareSleepGuard(std::function<void()>)
 {
     return std::make_unique<WindowsShareSleepGuard>();
 }
