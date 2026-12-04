@@ -1546,7 +1546,7 @@ void DevicesPanel::openManualPairDialog()
         const auto input = address->text().trimmed();
         const auto endpoint = parseEndpoint(input);
         const auto scope = probe_.scope();
-        const bool reachable = endpoint && selectLink(endpoint->address, probe_.links(), scope).has_value();
+        const bool reachable = endpoint && selectOutboundLink(endpoint->address, probe_.links(), scope).has_value();
         if (resetHint) {
             QString message;
             if (!input.isEmpty() && !endpoint)
@@ -1631,7 +1631,7 @@ void DevicesPanel::openEditEndpointDialog()
     const auto validEndpoint = [this, input]() -> std::optional<Endpoint> {
         const auto endpoint = parseEndpoint(input->text());
         if (endpoint && (isPrivateAddress(endpoint->address) ||
-                         selectLink(endpoint->address, probe_.links(), probe_.scope())))
+                         selectOutboundLink(endpoint->address, probe_.links(), probe_.scope())))
             return endpoint;
         return {};
     };
@@ -1676,7 +1676,7 @@ QByteArray DevicesPanel::selectedKey() const
 std::optional<Endpoint> DevicesPanel::reachableEndpoint(const QByteArray &key) const
 {
     const auto endpoint = store_.savedEndpoint(key);
-    if (endpoint && selectLink(endpoint->address, probe_.links(), probe_.scope()))
+    if (endpoint && selectOutboundLink(endpoint->address, probe_.links(), probe_.scope()))
         return endpoint;
     return {};
 }
@@ -1720,7 +1720,7 @@ void DevicesPanel::refreshList()
         if (online.contains(it.key()))
             continue;
         const auto saved = store_.savedEndpoint(it.key());
-        const bool reachable = saved && selectLink(saved->address, links, probe_.scope());
+        const bool reachable = saved && selectOutboundLink(saved->address, links, probe_.scope());
         append(it.key(), *it, reachable ? tr("手动地址") : tr("离线"),
                reachable ? Group::ManualAddress : Group::Offline, saved);
     }

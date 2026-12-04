@@ -14,10 +14,9 @@ Pairing::Pairing(LanProbe &probe, DeviceStore &store, QString name, int lifetime
     auto checkNetwork = [this] {
         if ((!probe_.receiving() || probe_.endpoints() != offeredOn_) && (server_ || derivingOffer_))
             cancelOffer();
-        const auto links = probe_.links();
-        if (inbound_ && !links.contains(*inboundLink_))
+        if (inbound_ && !probe_.links().contains(*inboundLink_))
             inbound_->stop(tr("局域网接口已改变。"));
-        if (outbound_ && !links.contains(*outboundLink_))
+        if (outbound_ && !probe_.hasLink(*outboundLink_))
             outbound_->stop(tr("局域网接口已改变。"));
     };
     connect(&probe_, &LanProbe::endpointsChanged, this, checkNetwork);
@@ -104,7 +103,7 @@ void Pairing::cancelOffer()
 
 bool Pairing::reachable(const NearbyDevice &target) const
 {
-    return target.endpoint.port && probe_.links().contains(target.link) &&
+    return target.endpoint.port && probe_.hasLink(target.link) &&
            isAllowedPeer(target.endpoint.address, target.link, probe_.scope());
 }
 
@@ -160,22 +159,29 @@ void Pairing::pairEndpoint(const Endpoint &endpoint, const QString &code)
 {
     if (busy())
         return;
-    const auto link = selectLink(endpoint.address, probe_.links(), probe_.scope());
+    const auto link = selectOutboundLink(endpoint.address, probe_.links(), probe_.scope());
     if (store_.publicKey().isEmpty() || !validPairCode(code) || !endpoint.port || !link) {
         emit notice(tr("请检查设备地址、当前网络范围和 8 位配对码。"));
         return;
     }
     auto *socket = lookup_ = new QTcpSocket(this);
-    probe_.queryEndpoint(socket, endpoint, *link, [this, socket, endpoint, link = *link, code](auto info) {
+    probe_.queryEndpoint(socket, endpoint, *link,
+                         [this, socket, endpoint, link = *link, code](const EndpointQueryResult &result) {
         if (lookup_ != socket)
             return;
         lookup_ = nullptr;
-        if (!info || info->pairingIdentity.size() != 32) {
-            emit notice(tr("未取得配对身份，请确认对方已开启手动地址配对。"));
+        if (const auto *failure = std::get_if<EndpointQueryFailure>(&result)) {
+            emit notice(failure->message());
             emit stateChanged();
             return;
         }
-        startPair({{}, {}, info->os, endpoint, link}, code, info->pairingIdentity);
+        const auto &info = std::get<EndpointInfo>(result);
+        if (info.pairingIdentity.isEmpty()) {
+            emit notice(tr("对方未开启配对码，请让对方生成后重试。"));
+            emit stateChanged();
+            return;
+        }
+        startPair({{}, {}, info.os, endpoint, link}, code, info.pairingIdentity);
     });
     emit stateChanged();
 }

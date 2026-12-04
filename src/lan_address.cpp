@@ -80,6 +80,13 @@ bool matchesInterface(const QString &zone, const LanAddress &link)
     return zone.isEmpty() || zone == link.interfaceName || zone == QString::number(link.interfaceIndex);
 }
 
+bool isInLinkSubnet(const QHostAddress &peer, const LanAddress &link)
+{
+    const int bits = isV4(link.address) ? 32 : 128;
+    return peer.protocol() == link.address.protocol() && link.prefixLength > 0 && link.prefixLength <= bits
+           && unscoped(peer).isInSubnet(unscoped(link.address), link.prefixLength);
+}
+
 std::tuple<int, LanMedium, int> routePreference(const QHostAddress &peer, PrivateRange target, const LanAddress &link)
 {
     const auto local = privateRange(link.address);
@@ -222,13 +229,8 @@ QString formatEndpoint(const Endpoint &endpoint)
 
 bool isOnLink(const QHostAddress &peer, const LanAddress &link)
 {
-    const int bits = isV4(link.address) ? 32 : 128;
-    if (!isUnicast(peer) || link.prefixLength <= 0 || link.prefixLength > bits
-        || peer.protocol() != link.address.protocol() || peer.isLoopback() != link.address.isLoopback())
-        return false;
-    if (!matchesInterface(peer.scopeId(), link))
-        return false;
-    if (!unscoped(peer).isInSubnet(unscoped(link.address), link.prefixLength))
+    if (!isUnicast(peer) || peer.isLoopback() != link.address.isLoopback()
+        || !matchesInterface(peer.scopeId(), link) || !isInLinkSubnet(peer, link))
         return false;
     if (isV4(peer) && link.prefixLength < 31) {
         const quint32 hostMask = std::numeric_limits<quint32>::max() >> link.prefixLength;
@@ -241,6 +243,9 @@ bool isOnLink(const QHostAddress &peer, const LanAddress &link)
 
 bool isAllowedPeer(const QHostAddress &peer, const LanAddress &link, NetworkScope scope)
 {
+    if (scope == NetworkScope::PrivateRouted && isSystemRouteLink(link))
+        return peer.protocol() == link.address.protocol() && isPrivateAddress(peer)
+               && !peer.isLinkLocal() && peer.scopeId().isEmpty();
     if (isOnLink(peer, link))
         return true;
     if (scope != NetworkScope::PrivateRouted || peer.protocol() != link.address.protocol()
@@ -277,7 +282,7 @@ std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAd
         return {};
     auto bestRank = std::tuple{-1, LanMedium::Unknown, 0};
     for (const auto &link : links) {
-        if (!isAllowedPeer(peer, link, scope)) {
+        if (isSystemRouteLink(link) || !isAllowedPeer(peer, link, scope)) {
             if (isV4(peer) && isV4(link.address) && link.prefixLength > 0
                 && peer.isInSubnet(link.address, link.prefixLength))
                 return {};
@@ -298,6 +303,44 @@ std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAd
     return ambiguous ? std::nullopt : best;
 }
 
+LanAddress systemRouteLink(QAbstractSocket::NetworkLayerProtocol protocol)
+{
+    return {QHostAddress(protocol == QAbstractSocket::IPv6Protocol ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4),
+            0, 0, QStringLiteral("route"), false, LanMedium::Unknown};
+}
+
+bool isSystemRouteLink(const LanAddress &link)
+{
+    return link.interfaceIndex == 0 && (link.address == QHostAddress::AnyIPv4 || link.address == QHostAddress::AnyIPv6);
+}
+
+std::optional<LanAddress> selectOutboundLink(const QHostAddress &peer, const QList<LanAddress> &links,
+                                             NetworkScope scope)
+{
+    bool matchedIPv4Subnet = false;
+    for (const auto &link : links) {
+        if (isOnLink(peer, link))
+            return selectLink(peer, links, NetworkScope::DirectLinkOnly);
+        if (isV4(peer) && isInLinkSubnet(peer, link))
+            matchedIPv4Subnet = true;
+    }
+    // 拒绝直连 IPv4 子网中的网络地址和广播地址，避免交给系统路由。
+    if (matchedIPv4Subnet)
+        return {};
+    if (!peer.scopeId().isEmpty())
+        return selectLink(peer, links, scope);
+    if (scope != NetworkScope::PrivateRouted)
+        return {};
+    const auto protocol = peer.protocol();
+    const auto route = systemRouteLink(protocol);
+    if (!isAllowedPeer(peer, route, scope))
+        return {};
+    const bool hasLocalLink = std::any_of(links.cbegin(), links.cend(), [protocol](const LanAddress &link) {
+        return link.address.protocol() == protocol && !link.address.isLinkLocal() && !isSystemRouteLink(link);
+    });
+    return hasLocalLink ? std::optional(route) : std::nullopt;
+}
+
 QHostAddress socketAddress(QHostAddress address, const LanAddress &link)
 {
     if (address.protocol() == QAbstractSocket::IPv6Protocol && address.isLinkLocal())
@@ -307,7 +350,8 @@ QHostAddress socketAddress(QHostAddress address, const LanAddress &link)
 
 bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope)
 {
-    if (!isAllowedBindAddress(link.address, scope))
+    const bool systemRoute = scope == NetworkScope::PrivateRouted && isSystemRouteLink(link);
+    if (!systemRoute && !isAllowedBindAddress(link.address, scope))
         return false;
     const bool v4 = isV4(link.address);
 #ifdef Q_OS_WIN
@@ -320,6 +364,8 @@ bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope)
     if (::setsockopt(fd, level, v4 ? IP_TTL : IPV6_UNICAST_HOPS,
                      reinterpret_cast<const char *>(&hops), sizeof(hops)) != 0)
         return false;
+    if (systemRoute)
+        return true;
 #ifdef Q_OS_MACOS
     const unsigned int index = link.interfaceIndex;
     const int option = v4 ? IP_BOUND_IF : IPV6_BOUND_IF;
@@ -354,7 +400,8 @@ bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope)
 bool bindLanClient(QTcpSocket &socket, const LanAddress &link, NetworkScope scope)
 {
     socket.setProxy(QNetworkProxy::NoProxy);
-    if (!isAllowedBindAddress(link.address, scope) || !socket.bind(socketAddress(link.address, link), 0))
+    const bool systemRoute = scope == NetworkScope::PrivateRouted && isSystemRouteLink(link);
+    if ((!systemRoute && !isAllowedBindAddress(link.address, scope)) || !socket.bind(socketAddress(link.address, link), 0))
         return false;
     if (pinToLink(socket.socketDescriptor(), link, scope))
         return true;

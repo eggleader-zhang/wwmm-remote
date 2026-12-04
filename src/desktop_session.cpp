@@ -341,7 +341,7 @@ void DesktopSession::view(const NearbyDevice &peer, bool withInput)
 
 void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput)
 {
-    const auto link = selectLink(endpoint.address, probe_.links(), probe_.scope());
+    const auto link = selectOutboundLink(endpoint.address, probe_.links(), probe_.scope());
     if (!endpoint.port || !link) {
         emit notice(tr("在当前网络范围内无法确定桌面地址或接口。"));
         return;
@@ -354,7 +354,7 @@ std::optional<Endpoint> DesktopSession::reconnectEndpoint() const
     if (selected_.isEmpty() || !store_.peers().contains(selected_))
         return {};
     const auto endpoint = store_.savedEndpoint(selected_);
-    if (endpoint && selectLink(endpoint->address, probe_.links(), probe_.scope()))
+    if (endpoint && selectOutboundLink(endpoint->address, probe_.links(), probe_.scope()))
         return endpoint;
     return {};
 }
@@ -389,7 +389,7 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
         emit notice(tr("设备的配对记录已改变。请重新选中设备。"));
         return;
     }
-    if (!peer.endpoint.port || !probe_.links().contains(peer.link) || !isAllowedPeer(peer.endpoint.address, peer.link, probe_.scope())) {
+    if (!peer.endpoint.port || !probe_.hasLink(peer.link) || !isAllowedPeer(peer.endpoint.address, peer.link, probe_.scope())) {
         emit notice(tr("对方的局域网地址已失效。设备重新上线后请再连接。"));
         return;
     }
@@ -420,12 +420,14 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
     };
     if (!queryEndpoint)
         return dial();
-    probe_.queryEndpoint(new QTcpSocket(channel), peer.endpoint, peer.link, [this, channel, withInput, dial](auto info) {
+    probe_.queryEndpoint(new QTcpSocket(channel), peer.endpoint, peer.link,
+                         [this, channel, withInput, dial](const EndpointQueryResult &result) {
         if (control_ != channel)
             return;
-        if (!info)
-            return interrupt(tr("无法取得对方的桌面协议信息。"));
-        setPeerProtocol(info->os, info->desktopVersion, withInput);
+        if (const auto *failure = std::get_if<EndpointQueryFailure>(&result))
+            return interrupt(failure->message());
+        const auto &info = std::get<EndpointInfo>(result);
+        setPeerProtocol(info.os, info.desktopVersion, withInput);
         dial();
     });
 }
@@ -477,7 +479,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
     connect(control_, &TrustedChannel::authenticated, this, [this, socket] {
         selected_ = control_->peerKey();
         remote_.address = socket->peerAddress();
-        if (!probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()) ||
+        if (!probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()) ||
             !store_.peers().contains(selected_))
             return stop(tr("对方已离开局域网或信任已撤销。"));
         if (!host_) {
@@ -513,7 +515,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
 
 bool DesktopSession::prepareNetwork()
 {
-    if (!probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
+    if (!probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
         return false;
     network_ = std::make_unique<Network>(this, host_, link_, probe_.scope(), mediaFactory_);
     if (!network_->port)
@@ -799,7 +801,7 @@ void DesktopSession::accept(bool rememberDevice)
 
 void DesktopSession::startSharing(bool rememberDevice)
 {
-    if (!probe_.receiving() || !probe_.links().contains(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope())
+    if (!probe_.receiving() || !probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope())
         || !store_.peers().contains(selected_))
         return stop(tr("无法在当前局域网共享桌面。"));
     QString reason;
@@ -1096,7 +1098,7 @@ void DesktopSession::check()
         return stop(tr("设备信任或接收开关已改变。"));
     if (!control_)
         return;
-    if (!probe_.links().contains(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope())))
+    if (!probe_.hasLink(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope())))
         return interrupt(tr("本机局域网接口已改变。"));
     if (state_ == Connecting && stateClock_.elapsed() > 7000)
         return interrupt(tr("桌面连接超时。"));

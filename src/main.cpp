@@ -121,10 +121,16 @@ int main(int argc, char **argv)
     controlCenter->setMenuRole(QAction::ApplicationSpecificRole);
     auto *aboutRole = applicationMenu->addAction(QObject::tr("关于 WWMM Remote"));
     aboutRole->setMenuRole(QAction::AboutRole);
-    // 禁用原生退出项，防止远控时误按 Command-Q 退出应用。
     auto *quitRole = applicationMenu->addAction(QObject::tr("退出"));
     quitRole->setMenuRole(QAction::QuitRole);
-    quitRole->setEnabled(false);
+    QObject::connect(quitRole, &QAction::triggered, &app, &QCoreApplication::quit);
+    const auto updateQuitRole = [quitRole] {
+        quitRole->setEnabled(wwmm::shouldAllowQuitShortcut(QApplication::activeWindow()));
+    };
+    QObject::connect(&app, &QApplication::focusWindowChanged, quitRole, updateQuitRole);
+    QObject::connect(&app, &QApplication::focusChanged, quitRole, updateQuitRole);
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, quitRole, updateQuitRole);
+    updateQuitRole();
     std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store, &appMenu));
     QObject::connect(controlCenter, &QAction::triggered, window.get(), [owner = window.get()] {
         wwmm::openDevicesWindow(*owner);

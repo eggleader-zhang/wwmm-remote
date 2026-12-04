@@ -366,13 +366,19 @@ struct DesktopTransportTest final : VideoLink {
     quint16 port;
     std::function<bool(const QByteArray &)> send;
     const qint64 *clock = nullptr;
+    Endpoint destination{};
     using VideoLink::bufferUsage;
     using VideoLink::onRtp;
+    using VideoLink::sampleReception;
     using VideoLink::sendFeedback;
     using VideoLink::tick;
-    void acceptWire(QByteArray wire)
+    bool acceptWire(QByteArray wire)
     {
-        receiveDatagram(wire.data(), int(wire.size()));
+        return receiveDatagram(wire.data(), int(wire.size()));
+    }
+    void acceptWireFrom(QByteArray wire, const Endpoint &source)
+    {
+        receiveFrom(wire.data(), int(wire.size()), source);
     }
 
     static void factory(DesktopSession &session, DesktopSession::MediaFactory make)
@@ -428,6 +434,17 @@ struct DesktopTransportTest final : VideoLink {
 #ifdef Q_OS_UNIX
     struct SocketPair {
         int fd[2]{-1, -1};
+        bool openDatagrams()
+        {
+            if (::socketpair(AF_UNIX, SOCK_DGRAM, 0, fd) != 0)
+                return false;
+            // 放大本地套接字对的接收缓冲，以容纳视频发送器的一批 RTP 包。
+            const int receiveBuffer = 64 * 1024;
+            for (const auto socket : fd)
+                if (::setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer)) != 0)
+                    return false;
+            return true;
+        }
         ~SocketPair()
         {
             for (int socket : fd)
@@ -487,7 +504,7 @@ struct DesktopTransportTest final : VideoLink {
             if (!server->adopt(stream.fd[0]) || !client->adopt(stream.fd[1]))
                 return false;
             auto datagrams = std::make_shared<SocketPair>();
-            if (exchangeVideo && ::socketpair(AF_UNIX, SOCK_DGRAM, 0, datagrams->fd) != 0)
+            if (exchangeVideo && !datagrams->openDatagrams())
                 return false;
             const auto media = [datagrams](bool sending, QObject *parent) {
                 auto *link = new DesktopTransportTest(sending, parent);
@@ -516,7 +533,11 @@ struct DesktopTransportTest final : VideoLink {
 
   private:
     quint16 openSocket(const LanAddress &, NetworkScope) override { return port; }
-    bool writeDatagram(const QByteArray &wire) override { return send(wire); }
+    bool writeDatagram(const QByteArray &wire, const Endpoint &peer) override
+    {
+        destination = peer;
+        return send(wire);
+    }
     qint64 nowMs() const override { return clock ? *clock : VideoLink::nowMs(); }
 };
 
@@ -1923,7 +1944,7 @@ class DesktopTest final : public QObject
 #ifdef Q_OS_UNIX
             auto localMedia = std::make_shared<DesktopTransportTest::SocketPair>();
             if (!loopback) {
-                QVERIFY(::socketpair(AF_UNIX, SOCK_DGRAM, 0, localMedia->fd) == 0);
+                QVERIFY(localMedia->openDatagrams());
                 const int capacity = 256 * 1024;
                 for (int fd : localMedia->fd)
                     QVERIFY(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity)) == 0);
@@ -2640,6 +2661,84 @@ class DesktopTest final : public QObject
         QTest::qWait(100);
         QVERIFY(frames.isEmpty());
     }
+
+    void routedVideoStartupFeedback()
+    {
+        constexpr auto scope = NetworkScope::PrivateRouted;
+        const auto route = systemRouteLink(QAbstractSocket::IPv4Protocol);
+        const QByteArray keys(60, 'r');
+        DesktopTransportTest host(true), viewer(false);
+        QList<QByteArray> feedback;
+        viewer.send = [&feedback](const QByteArray &wire) {
+            feedback.append(wire);
+            return true;
+        };
+        QCOMPARE(viewer.bind(route), quint16(0));
+        QVERIFY(host.bind(route, scope) && viewer.bind(route, scope));
+        QVERIFY(host.connectPeer({QHostAddress("10.0.0.2"), viewer.port}, keys));
+        QVERIFY(viewer.connectPeer({QHostAddress("10.0.1.2"), host.port}, keys));
+        QCOMPARE(feedback.size(), 1);
+        QVERIFY(feedback.first().size() > 12);
+        QCOMPARE(quint8(feedback.first().at(1)), quint8(206));
+
+        auto forged = feedback.first();
+        forged.back() ^= 1;
+        QVERIFY(!host.acceptWire(forged));
+        QVERIFY(host.acceptWire(feedback.first()));
+        QVERIFY(!host.acceptWire(feedback.first()));
+        for (int i = 0; i < 10; ++i)
+            viewer.sampleReception();
+        QCOMPARE(feedback.size(), 11);
+        viewer.sampleReception();
+        QCOMPARE(feedback.size(), 11);
+        QVERIFY(host.acceptWire(feedback.last()));
+    }
+
+    void routedVideoLearnsAuthenticatedUdpPort()
+    {
+        constexpr auto scope = NetworkScope::PrivateRouted;
+        const auto route = systemRouteLink(QAbstractSocket::IPv4Protocol);
+        DesktopTransportTest host(true), viewer(false);
+        QVERIFY(host.bind(route, scope) && viewer.bind(route, scope));
+        const Endpoint original{QHostAddress("10.0.0.2"), viewer.port};
+        const Endpoint mapped{original.address, quint16(viewer.port + 1)};
+        const Endpoint publicSource{QHostAddress("203.0.113.9"), mapped.port};
+        const QByteArray keys(60, 'r');
+        QByteArray feedback;
+        viewer.send = [&feedback](const QByteArray &wire) {
+            feedback = wire;
+            return true;
+        };
+        host.send = [&viewer](const QByteArray &wire) { return viewer.acceptWire(wire); };
+        QVERIFY(host.connectPeer(original, keys));
+        QVERIFY(viewer.connectPeer({QHostAddress("10.0.1.2"), host.port}, keys));
+        const auto authenticatedPli = feedback;
+        QVERIFY(!authenticatedPli.isEmpty());
+
+        QSignalSpy requests(&host, &VideoLink::keyframeNeeded), frames(&viewer, &VideoLink::frameReady);
+        auto forged = authenticatedPli;
+        forged.back() ^= 1;
+        host.acceptWireFrom(forged, mapped);
+        host.acceptWireFrom(authenticatedPli, publicSource);
+        QVERIFY(requests.isEmpty());
+        const auto picture = fixture();
+        QVERIFY(!picture.isEmpty());
+        host.submit(picture, 9000);
+        QTRY_COMPARE(frames.size(), 1);
+        QCOMPARE(frames.first()[1].toUInt(), 9000u);
+        QCOMPARE(host.destination, original);
+
+        host.acceptWireFrom(authenticatedPli, mapped);
+        QCOMPARE(requests.size(), 1);
+        host.acceptWireFrom(authenticatedPli, original);
+        QCOMPARE(requests.size(), 1);
+        host.submit(picture, 18000);
+        QTRY_COMPARE(frames.size(), 2);
+        QCOMPARE(frames.last()[1].toUInt(), 18000u);
+        QCOMPARE(nalUnits(frames.last()[0].toByteArray()), nalUnits(picture));
+        QCOMPARE(host.destination, mapped);
+    }
+
     void twoProcessesOnLan()
     {
         if (!qEnvironmentVariableIsSet("WWMM_TEST_DESKTOP_LAN"))
@@ -4470,11 +4569,12 @@ class DesktopTest final : public QObject
             QCOMPARE(view.state(), DesktopSession::Idle);
         }
         view.setRemoteCursorVisible(false);
-        std::optional<EndpointInfo> endpointInfo;
+        std::optional<EndpointQueryResult> queryResult;
         viewer.probe.queryEndpoint(new QTcpSocket(&viewer.probe), endpoint, listener.link,
-                                   [&](auto info) { endpointInfo = info; });
-        QTRY_VERIFY(endpointInfo.has_value());
-        QCOMPARE(endpointInfo->desktopVersion, 23u);
+                                   [&](EndpointQueryResult result) { queryResult = std::move(result); });
+        QTRY_VERIFY(queryResult.has_value());
+        QVERIFY(std::holds_alternative<EndpointInfo>(*queryResult));
+        QCOMPARE(std::get<EndpointInfo>(*queryResult).desktopVersion, 23u);
         view.viewEndpoint(hostKey, endpoint, true);
         QTRY_COMPARE(share.state(), DesktopSession::Requested);
         QVERIFY(share.interactive() && !share.dataLink().ready());

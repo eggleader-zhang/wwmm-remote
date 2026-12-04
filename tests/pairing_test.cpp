@@ -444,7 +444,7 @@ struct DesktopTransportTest {
 
           private:
             quint16 openSocket(const LanAddress &, NetworkScope) override { return 3511; }
-            bool writeDatagram(const QByteArray &) override { return true; }
+            bool writeDatagram(const QByteArray &, const Endpoint &) override { return true; }
         };
         const auto media = [](bool sender, QObject *parent) { return new TestVideoLink(sender, parent); };
         share.mediaFactory_ = view.mediaFactory_ = media;
@@ -879,6 +879,33 @@ class PairTest : public QObject
         QVERIFY(!reopened.savedEndpoint(key));
         QVERIFY(reopened.remember(key, host.name, error));
         QVERIFY(!reopened.savedEndpoint(key));
+    }
+
+    void manualEndpointProbeNotices()
+    {
+        Node client("手动连接端"), host("接收端");
+        QString error;
+        QVERIFY2(client.store.open(error), qPrintable(error));
+        QVERIFY(!client.links.isEmpty());
+        const auto local = client.links.first().address;
+        QSignalSpy notices(&client.pairing, &Pairing::notice);
+        const auto code = QStringLiteral("12345678");
+        QTcpServer listener;
+        listener.setProxy(QNetworkProxy::NoProxy);
+        QVERIFY2(listener.listen(local, 0), qPrintable(listener.errorString()));
+        const auto closedPort = listener.serverPort();
+        listener.close();
+        client.pairing.pairEndpoint({local, closedPort}, code);
+        QTRY_COMPARE(notices.size(), 1);
+        QCOMPARE(notices.takeFirst().first().toString(), QStringLiteral("对方拒绝连接，请核对地址和端口，并确认对方已开启接收。"));
+        QVERIFY(!client.pairing.busy());
+
+        QVERIFY(host.open());
+        client.pairing.pairEndpoint(host.target().endpoint, code);
+        QTRY_COMPARE(notices.size(), 1);
+        QCOMPARE(notices.takeFirst().first().toString(), QStringLiteral("对方未开启配对码，请让对方生成后重试。"));
+        QVERIFY(!client.pairing.busy());
+        QVERIFY(client.store.peers().isEmpty());
     }
 
     void endpointSettingsFollowTrust()
@@ -1672,6 +1699,24 @@ class PairTest : public QObject
         QTRY_VERIFY(!hasVisibleAppWindow());
     }
 
+    void quitShortcutFollowsActiveWindow()
+    {
+        QWidget controlCenter;
+        QWidget controlChild(&controlCenter);
+        QDialog settings(&controlCenter);
+        DesktopViewer viewer;
+        QWidget videoChild(&viewer);
+        QDialog viewerDialog(&viewer);
+
+        QVERIFY(shouldAllowQuitShortcut(nullptr));
+        QVERIFY(shouldAllowQuitShortcut(&controlCenter));
+        QVERIFY(shouldAllowQuitShortcut(&controlChild));
+        QVERIFY(shouldAllowQuitShortcut(&settings));
+        QVERIFY(shouldAllowQuitShortcut(&viewerDialog));
+        QVERIFY(!shouldAllowQuitShortcut(&viewer));
+        QVERIFY(!shouldAllowQuitShortcut(&videoChild));
+    }
+
     void deviceVersionAndAbout()
     {
         Node node("版本测试");
@@ -2083,7 +2128,7 @@ class PairTest : public QObject
         QVERIFY(!confirm->isEnabled() && hint->text().contains("不在直连局域网内"));
         allowRouted->click();
         QCOMPARE(node.probe.scope(), NetworkScope::PrivateRouted);
-        QVERIFY(scope->isChecked() && !confirm->isEnabled() && hint->text().contains("虚拟网卡"));
+        QVERIFY(scope->isChecked() && confirm->isEnabled() && hint->text().isEmpty());
         scope->trigger();
         QCOMPARE(node.probe.scope(), NetworkScope::DirectLinkOnly);
         QVERIFY(!allowRouted->isChecked());
@@ -2128,9 +2173,9 @@ class PairTest : public QObject
         confirm->click();
         QCOMPARE(confirm->text(), QStringLiteral("取消配对"));
         QTRY_VERIFY(!client.pairing.busy());
-        QVERIFY(hint->text().contains("未取得配对身份"));
+        QCOMPARE(hint->text(), QStringLiteral("对方未开启配对码，请让对方生成后重试。"));
         client.probe.refresh();
-        QVERIFY(hint->text().contains("未取得配对身份"));
+        QCOMPARE(hint->text(), QStringLiteral("对方未开启配对码，请让对方生成后重试。"));
 
         QSignalSpy paired(&client.pairing, &Pairing::pairedWithEndpoint);
         host.pairing.offer();

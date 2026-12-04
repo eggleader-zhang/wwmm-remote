@@ -17,6 +17,11 @@ constexpr int maxInbound = 16;
 constexpr QByteArrayView endpointTag("WWMMep01");
 constexpr quint8 desktopVersion = 23;
 constexpr int maxInfoSize = probeMessageSize + 1 + 32;
+
+bool isEndpointExtensionSize(int size)
+{
+    return size == 0 || size == 1 || size == maxInfoSize - probeMessageSize;
+}
 }
 
 QByteArray endpointProbeRequest()
@@ -44,7 +49,7 @@ std::optional<EndpointInfo> readEndpointInfo(const QByteArray &reply, const QByt
     if (reply.size() < probeMessageSize || !QByteArrayView(nonce).startsWith(endpointTag))
         return {};
     const int extra = quint8(reply[7]);
-    if (reply.size() != probeMessageSize + extra || (extra != 0 && extra != 1 && extra != 33))
+    if (reply.size() != probeMessageSize + extra || !isEndpointExtensionSize(extra))
         return {};
     auto header = reply.first(probeMessageSize);
     header[7] = 0;
@@ -53,6 +58,21 @@ std::optional<EndpointInfo> readEndpointInfo(const QByteArray &reply, const QByt
         return {};
     const auto version = extra ? quint8(reply[probeMessageSize]) : quint8(0);
     return EndpointInfo{*os, version, extra == 33 ? reply.last(32) : QByteArray{}};
+}
+
+QString EndpointQueryFailure::message() const
+{
+    switch (error) {
+    case EndpointQueryError::Refused:
+        return LanProbe::tr("对方拒绝连接，请核对地址和端口，并确认对方已开启接收。");
+    case EndpointQueryError::Timeout:
+        return LanProbe::tr("连接或等待对方响应超时，请确认对方在线并检查网络。");
+    case EndpointQueryError::NetworkError:
+        return LanProbe::tr("探测连接失败（%1）。").arg(detail);
+    case EndpointQueryError::InvalidReply:
+        return LanProbe::tr("对方未返回有效的 WWMM Remote 响应，请核对地址和端口。");
+    }
+    return {};
 }
 
 LanProbe::LanProbe(NetworkProvider networks, quint16 port, DesktopOS os, QObject *parent)
@@ -94,6 +114,18 @@ QList<LanAddress> LanProbe::links() const
     return result;
 }
 
+bool LanProbe::hasLink(const LanAddress &link) const
+{
+    if (!isSystemRouteLink(link))
+        return links().contains(link);
+    if (scope_ != NetworkScope::PrivateRouted)
+        return false;
+    const auto current = links();
+    return std::any_of(current.cbegin(), current.cend(), [protocol = link.address.protocol()](const LanAddress &local) {
+        return local.address.protocol() == protocol && !local.address.isLinkLocal();
+    });
+}
+
 void LanProbe::setScope(NetworkScope scope)
 {
     if (scope == scope_)
@@ -122,7 +154,7 @@ void LanProbe::refresh()
         !isSignalConnected(QMetaMethod::fromSignal(&LanProbe::networkRefreshed)))
         return;
     const auto links = this->links();
-    if (outgoingLink_ && !links.contains(*outgoingLink_))
+    if (outgoingLink_ && !hasLink(*outgoingLink_))
         fail(tr("本机网络已改变，请重新检测。"));
     const auto previous = endpoints();
     const auto previousIssue = listenIssue_;
@@ -239,11 +271,11 @@ void LanProbe::closeInbound(QTcpSocket *socket)
 }
 
 void LanProbe::queryEndpoint(QTcpSocket *socket, const Endpoint &endpoint, const LanAddress &link,
-                             std::function<void(std::optional<EndpointInfo>)> finished)
+                             std::function<void(EndpointQueryResult)> finished)
 {
     auto *timer = new QTimer(socket);
     timer->start(timeoutMs);
-    auto finish = [this, socket, timer, finished = std::move(finished)](std::optional<EndpointInfo> info) {
+    auto finish = [this, socket, timer, finished = std::move(finished)](EndpointQueryResult result) {
         // 写入也可能同步触发套接字错误，只有第一个结果能完成查询。
         if (!timer->isActive())
             return;
@@ -252,31 +284,61 @@ void LanProbe::queryEndpoint(QTcpSocket *socket, const Endpoint &endpoint, const
         socket->disconnect(timer);
         socket->abort();
         socket->deleteLater();
-        finished(std::move(info));
+        finished(std::move(result));
     };
-    if (!endpoint.port || !links().contains(link) || !isAllowedPeer(endpoint.address, link, scope_)
-        || !bindLanClient(*socket, link, scope_))
-        return finish({});
+    const auto networkChanged = EndpointQueryFailure{EndpointQueryError::NetworkError, tr("本机网络或目标地址已改变")};
+    const auto invalidReply = EndpointQueryFailure{EndpointQueryError::InvalidReply};
+    const auto timeout = EndpointQueryFailure{EndpointQueryError::Timeout};
+    const auto socketFailure = [socket, finish] {
+        finish(EndpointQueryFailure{EndpointQueryError::NetworkError, socket->errorString()});
+    };
+    if (!endpoint.port || !hasLink(link) || !isAllowedPeer(endpoint.address, link, scope_))
+        return finish(networkChanged);
+    if (!bindLanClient(*socket, link, scope_))
+        return socketFailure();
     const auto request = endpointProbeRequest();
     socket->setReadBufferSize(maxInfoSize + 1);
-    connect(socket, &QTcpSocket::connected, timer, [socket, request, finish] {
+    connect(socket, &QTcpSocket::connected, timer, [socket, request, socketFailure] {
         if (socket->write(request) != probeMessageSize)
-            finish({});
+            socketFailure();
     });
-    connect(socket, &QTcpSocket::readyRead, timer, [this, socket, link, nonce = request.last(probeNonceSize), finish] {
-        const auto header = socket->peek(probeMessageSize);
+    connect(socket, &QTcpSocket::readyRead, timer,
+            [this, socket, link, nonce = request.last(probeNonceSize), finish, invalidReply, networkChanged] {
+        auto header = socket->peek(probeMessageSize);
         if (header.size() != probeMessageSize)
             return;
-        const int size = probeMessageSize + quint8(header[7]);
-        if (size > maxInfoSize || socket->bytesAvailable() > size
-            || !links().contains(link) || !isAllowedPeer(socket->peerAddress(), link, scope_))
-            return finish({});
-        if (socket->bytesAvailable() == size)
-            finish(readEndpointInfo(socket->readAll(), nonce));
+        const int extra = quint8(header[7]);
+        const int size = probeMessageSize + extra;
+        if (!isEndpointExtensionSize(extra) || socket->bytesAvailable() > size)
+            return finish(invalidReply);
+        if (!hasLink(link) || !isAllowedPeer(socket->peerAddress(), link, scope_))
+            return finish(networkChanged);
+        if (socket->bytesAvailable() < size) {
+            header[7] = '\0';
+            if (!readProbeReply(header, nonce))
+                finish(invalidReply);
+            return;
+        }
+        if (auto info = readEndpointInfo(socket->readAll(), nonce))
+            finish(std::move(*info));
+        else
+            finish(invalidReply);
     });
-    connect(socket, &QTcpSocket::errorOccurred, timer, [finish] { finish({}); });
-    connect(this, &LanProbe::scopeChanged, timer, [finish] { finish({}); });
-    connect(timer, &QTimer::timeout, timer, [finish] { finish({}); });
+    connect(socket, &QTcpSocket::errorOccurred, timer,
+            [finish, socketFailure, timeout, invalidReply](QAbstractSocket::SocketError error) {
+        switch (error) {
+        case QAbstractSocket::ConnectionRefusedError:
+            return finish(EndpointQueryFailure{EndpointQueryError::Refused});
+        case QAbstractSocket::SocketTimeoutError:
+            return finish(timeout);
+        case QAbstractSocket::RemoteHostClosedError:
+            return finish(invalidReply);
+        default:
+            return socketFailure();
+        }
+    });
+    connect(this, &LanProbe::scopeChanged, timer, [finish, networkChanged] { finish(networkChanged); });
+    connect(timer, &QTimer::timeout, timer, [finish, timeout] { finish(timeout); });
     socket->connectToHost(socketAddress(endpoint.address, link), endpoint.port);
 }
 
@@ -289,7 +351,7 @@ void LanProbe::check(const QString &destination)
         emit checkFailed(tr("请输入有效的 IPv4 或 IPv6 地址。端口范围为 1–65535。"));
         return;
     }
-    const auto link = selectLink(endpoint->address, links(), scope_);
+    const auto link = selectOutboundLink(endpoint->address, links(), scope_);
     if (!link) {
         emit checkFailed(scope_ == NetworkScope::DirectLinkOnly
                              ? tr("目标须在本机直连网段内。多个接口重叠时，IPv6 可用 %接口 指定本机接口。")
@@ -320,7 +382,7 @@ void LanProbe::check(const QString &destination)
             fail(tr("对方未返回有效的 WWMM Remote 检测响应。"));
             return;
         }
-        if (!links().contains(*outgoingLink_) || !isAllowedPeer(socket->peerAddress(), *outgoingLink_, scope_)) {
+        if (!hasLink(*outgoingLink_) || !isAllowedPeer(socket->peerAddress(), *outgoingLink_, scope_)) {
             fail(tr("本机网络已改变，请重新检测。"));
             return;
         }

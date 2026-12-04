@@ -43,9 +43,10 @@ private:
   friend struct DesktopTransportTest;
   VideoLink(bool sender, QObject *parent, quint16 initialSequence);
   virtual quint16 openSocket(const LanAddress &link, NetworkScope scope);
-  virtual bool writeDatagram(const QByteArray &wire);
+  virtual bool writeDatagram(const QByteArray &wire, const Endpoint &peer);
   virtual qint64 nowMs() const;
-  void receiveDatagram(char *wire, int wireSize);
+  void receiveFrom(char *wire, int wireSize, const Endpoint &source);
+  bool receiveDatagram(char *wire, int wireSize);
   struct BufferUsage {
       size_t pending, history;
       qsizetype frames, fragments, bytes;
@@ -54,10 +55,10 @@ private:
   void pumpAudio();
   void receive();
   void tick();
-  void onRtp(QByteArrayView data, int wireSize);
+  bool onRtp(QByteArrayView data, int wireSize);
   void reportReception(quint16 seq, quint32 stamp);
   void sampleReception();
-  void onFeedback(QByteArrayView data);
+  bool onFeedback(QByteArrayView data);
   void deliver();
   void sendFeedback(bool pli, quint16 seq = 0, quint16 mask = 0);
   struct Impl;

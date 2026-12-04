@@ -559,8 +559,9 @@ QByteArray SessionData::listen(const LanAddress &link, QHostAddress peer, QByteA
     connect(server_, &QTcpServer::newConnection, this, [this, scope] {
         while (server_ && server_->hasPendingConnections()) {
             auto *socket = server_->nextPendingConnection();
-            if (channel_ || socket->peerAddress() != remote_ || !isAllowedPeer(socket->peerAddress(), link_, scope) ||
-                !pinToLink(socket->socketDescriptor(), link_, scope)) {
+            const auto source = socket->peerAddress();
+            if (channel_ || (scope == NetworkScope::DirectLinkOnly && source != remote_) ||
+                !isAllowedPeer(source, link_, scope) || !pinToLink(socket->socketDescriptor(), link_, scope)) {
                 socket->abort();
                 socket->deleteLater();
                 continue;

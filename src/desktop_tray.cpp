@@ -2,6 +2,7 @@
 #include "auto_start.h"
 #include "desktop_session.h"
 #include "desktop_update.h"
+#include "desktop_viewer.h"
 #include "devices_panel.h"
 #include "release_version.h"
 #include <QAction>
@@ -95,6 +96,11 @@ bool shouldShowDevicesOnActivate()
             return false;
     }
     return true;
+}
+
+bool shouldAllowQuitShortcut(const QWidget *activeWindow)
+{
+    return !activeWindow || !qobject_cast<const DesktopViewer *>(activeWindow->window());
 }
 
 void showDevicesWindow(QWidget &window)

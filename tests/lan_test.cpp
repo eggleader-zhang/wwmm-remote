@@ -53,6 +53,22 @@ QString target(const LanProbe &probe)
     const auto endpoint = probe.endpoints().first();
     return formatEndpoint({endpoint.link.address, endpoint.port});
 }
+
+int socketHopLimit(qintptr descriptor, bool v4)
+{
+    int hops = -1;
+#ifdef Q_OS_WIN
+    const auto fd = static_cast<SOCKET>(descriptor);
+    int size = sizeof(hops);
+#else
+    const auto fd = static_cast<int>(descriptor);
+    socklen_t size = sizeof(hops);
+#endif
+    if (::getsockopt(fd, v4 ? IPPROTO_IP : IPPROTO_IPV6, v4 ? IP_TTL : IPV6_UNICAST_HOPS,
+                     reinterpret_cast<char *>(&hops), &size) != 0)
+        return -1;
+    return hops;
+}
 }
 
 class LanTest : public QObject {
@@ -306,6 +322,81 @@ private slots:
         QCOMPARE(refreshes.size(), 1);
     }
 
+    void outboundLinkPolicy()
+    {
+        constexpr auto routed = NetworkScope::PrivateRouted;
+        const LanAddress ethernet{QHostAddress("192.168.1.10"), 24, 4, "en0", false, LanMedium::Ethernet};
+        const LanAddress wifi{QHostAddress("192.168.1.20"), 24, 5, "en1", false, LanMedium::Wifi};
+        const LanAddress secondEthernet{QHostAddress("192.168.1.30"), 24, 6, "en2", false, LanMedium::Ethernet};
+        const LanAddress otherSubnet{QHostAddress("10.0.0.10"), 24, 7, "en3", false, LanMedium::Ethernet};
+        const QHostAddress directPeer("192.168.1.42"), routedPeer("10.1.0.42");
+        const auto route4 = systemRouteLink(QAbstractSocket::IPv4Protocol);
+        const auto route6 = systemRouteLink(QAbstractSocket::IPv6Protocol);
+
+        QCOMPARE(selectOutboundLink(directPeer, {wifi, ethernet}), std::optional(ethernet));
+        QCOMPARE(selectOutboundLink(directPeer, {wifi, ethernet}, routed), std::optional(ethernet));
+        QVERIFY(!selectOutboundLink(directPeer, {ethernet, secondEthernet, otherSubnet}, routed));
+        for (const char *ip : {"192.168.1.0", "192.168.1.255"})
+            QVERIFY(!selectOutboundLink(QHostAddress(ip), {otherSubnet, ethernet}, routed));
+        const LanAddress pointToPoint{QHostAddress("10.0.1.0"), 31, 8, "utun2", true, LanMedium::Tunnel};
+        QCOMPARE(selectOutboundLink(QHostAddress("10.0.1.1"), {pointToPoint}, routed), std::optional(pointToPoint));
+
+        QVERIFY(!selectOutboundLink(routedPeer, {wifi, ethernet}));
+        QCOMPARE(selectOutboundLink(routedPeer, {wifi, ethernet, secondEthernet, otherSubnet}, routed), std::optional(route4));
+        QVERIFY(!selectOutboundLink(routedPeer, {}, routed));
+        QVERIFY(!selectOutboundLink(routedPeer, {route4}, routed));
+        QVERIFY(!selectLink(routedPeer, {route4}, routed));
+        const LanAddress autoIp{QHostAddress("169.254.10.10"), 24, 4, "en0"};
+        QVERIFY(!selectOutboundLink(routedPeer, {autoIp}, routed));
+        for (const char *ip : {"8.8.8.8", "169.254.1.2", "127.0.0.1", "::ffff:10.1.0.42"}) {
+            QVERIFY2(!selectOutboundLink(QHostAddress(ip), {ethernet, otherSubnet}, routed), ip);
+            QVERIFY2(!isAllowedPeer(QHostAddress(ip), route4, routed), ip);
+        }
+        QVERIFY(isAllowedPeer(routedPeer, route4, routed));
+        QVERIFY(!isAllowedPeer(routedPeer, route4));
+
+        const LanAddress ula{QHostAddress("fd11:22::1"), 64, 4, "en0"};
+        const LanAddress otherUla{QHostAddress("fd11:33::1"), 64, 5, "en1"};
+        const LanAddress linkLocal{QHostAddress("fe80::1"), 64, 4, "en0"};
+        const QHostAddress routedPeer6("fd11:33::2"), scopedPeer6("fd11:33::2%en0");
+        QCOMPARE(selectOutboundLink(routedPeer6, {ula, linkLocal}, routed), std::optional(route6));
+        QCOMPARE(selectOutboundLink(scopedPeer6, {otherUla, ula}, routed), std::optional(ula));
+        QVERIFY(!selectOutboundLink(scopedPeer6, {otherUla}, routed));
+        QVERIFY(!selectOutboundLink(routedPeer6, {linkLocal, ethernet}, routed));
+        QVERIFY(!selectOutboundLink(QHostAddress("fe80:1::2"), {ula, linkLocal}, routed));
+        QVERIFY(isAllowedPeer(routedPeer6, route6, routed));
+        for (const char *ip : {"fd11:33::2%en0", "fe80::2", "2001:db8::1", "::1", "::ffff:10.1.0.42"})
+            QVERIFY2(!isAllowedPeer(QHostAddress(ip), route6, routed), ip);
+    }
+
+    void systemRouteAvailability()
+    {
+        const auto v4 = systemRouteLink(QAbstractSocket::IPv4Protocol);
+        const auto v6 = systemRouteLink(QAbstractSocket::IPv6Protocol);
+        QCOMPARE(v4.address, QHostAddress(QHostAddress::AnyIPv4));
+        QCOMPARE(v6.address, QHostAddress(QHostAddress::AnyIPv6));
+        const LanAddress lan{QHostAddress("192.168.1.10"), 24, 4, "en0"};
+        const LanAddress ula{QHostAddress("fd11:33::1"), 64, 4, "en0"};
+        const LanAddress linkLocal{QHostAddress("fe80::1"), 64, 4, "en0"};
+        QList<LanAddress> links{lan, ula, linkLocal, v4, v6};
+        LanProbe probe([&links] { return links; });
+        for (const auto &link : {v4, v6}) {
+            QVERIFY(isSystemRouteLink(link));
+            QVERIFY(!isAllowedBindAddress(link.address, NetworkScope::PrivateRouted));
+            QVERIFY(!probe.hasLink(link));
+        }
+        QVERIFY(!isSystemRouteLink(lan));
+        probe.setScope(NetworkScope::PrivateRouted);
+        QCOMPARE(probe.links(), QList<LanAddress>({lan, ula, linkLocal}));
+        QVERIFY(probe.hasLink(lan));
+        QVERIFY(probe.hasLink(v4));
+        QVERIFY(probe.hasLink(v6));
+        links = {linkLocal, v4, v6};
+        QVERIFY(!probe.hasLink(lan));
+        QVERIFY(!probe.hasLink(v4));
+        QVERIFY(!probe.hasLink(v6));
+    }
+
     void directions_data()
     {
         QTest::addColumn<DesktopOS>("from");
@@ -354,6 +445,57 @@ private slots:
                                   reinterpret_cast<char *>(&hops), &size), 0);
             QCOMPARE(hops, scope == NetworkScope::PrivateRouted ? 32 : 1);
         }
+    }
+
+    void systemRouteHopLimit_data() { unicastHopLimits_data(); }
+
+    void systemRouteHopLimit()
+    {
+        QFETCH(bool, v4);
+        if (!testLink(v4 ? QHostAddress::LocalHost : QHostAddress::LocalHostIPv6).interfaceIndex)
+            QSKIP("本机未启用该协议族的回环接口");
+#ifdef Q_OS_WIN
+        WSADATA data{};
+        QCOMPARE(WSAStartup(MAKEWORD(2, 2), &data), 0);
+        const auto cleanup = qScopeGuard([] { WSACleanup(); });
+#endif
+        const auto fd = ::socket(v4 ? AF_INET : AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+#ifdef Q_OS_WIN
+        QVERIFY(fd != INVALID_SOCKET);
+        const auto closeSocket = qScopeGuard([fd] { closesocket(fd); });
+#else
+        QVERIFY(fd >= 0);
+        const auto closeSocket = qScopeGuard([fd] { ::close(fd); });
+#endif
+        const auto route = systemRouteLink(v4 ? QAbstractSocket::IPv4Protocol : QAbstractSocket::IPv6Protocol);
+        QVERIFY(!pinToLink(static_cast<qintptr>(fd), route));
+        QVERIFY(pinToLink(static_cast<qintptr>(fd), route, NetworkScope::PrivateRouted));
+        QCOMPARE(socketHopLimit(static_cast<qintptr>(fd), v4), 32);
+    }
+
+    void systemRouteClientConnection_data() { unicastHopLimits_data(); }
+
+    void systemRouteClientConnection()
+    {
+        QFETCH(bool, v4);
+        const QHostAddress loop(v4 ? QHostAddress::LocalHost : QHostAddress::LocalHostIPv6);
+        if (!testLink(loop).interfaceIndex)
+            QSKIP("本机未启用该协议族的回环接口");
+        const auto route = systemRouteLink(loop.protocol());
+        QTcpServer server;
+        server.setProxy(QNetworkProxy::NoProxy);
+        QVERIFY2(server.listen(loop, 0), qPrintable(server.errorString()));
+        QTcpSocket socket;
+        QVERIFY(!bindLanClient(socket, route));
+        QVERIFY2(bindLanClient(socket, route, NetworkScope::PrivateRouted), qPrintable(socket.errorString()));
+        QCOMPARE(socket.localAddress(), route.address);
+        QCOMPARE(socket.proxy().type(), QNetworkProxy::NoProxy);
+        QCOMPARE(socketHopLimit(socket.socketDescriptor(), v4), 32);
+        socket.connectToHost(loop, server.serverPort());
+        QVERIFY2(socket.waitForConnected(1000), qPrintable(socket.errorString()));
+        QTRY_VERIFY(server.hasPendingConnections());
+        QCOMPARE(socket.localAddress(), loop);
+        QCOMPARE(socketHopLimit(socket.socketDescriptor(), v4), 32);
     }
 
     void directions()

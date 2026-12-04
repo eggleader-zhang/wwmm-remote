@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QObject>
 #include <functional>
+#include <variant>
 
 class QTcpServer;
 class QTcpSocket;
@@ -24,6 +25,16 @@ struct EndpointInfo {
     QByteArray pairingIdentity;
 };
 
+enum class EndpointQueryError { Refused, Timeout, NetworkError, InvalidReply };
+
+struct EndpointQueryFailure {
+    EndpointQueryError error;
+    QString detail{};
+    QString message() const;
+};
+
+using EndpointQueryResult = std::variant<EndpointInfo, EndpointQueryFailure>;
+
 QByteArray endpointProbeRequest();
 QByteArray endpointProbeReply(const QByteArray &request, const EndpointInfo &info);
 std::optional<EndpointInfo> readEndpointInfo(const QByteArray &reply, const QByteArray &nonce);
@@ -37,6 +48,7 @@ public:
     ~LanProbe() override;
     QList<LocalEndpoint> endpoints() const;
     QList<LanAddress> links() const;
+    bool hasLink(const LanAddress &link) const;
     NetworkScope scope() const { return scope_; }
     void setScope(NetworkScope scope);
     QString listenIssue() const { return listenIssue_; }
@@ -49,7 +61,7 @@ public:
     void setPairingIdentity(const QByteArray &key) { pairingIdentity_ = key; }
     // 接管调用方新建的套接字，完成查询后安排销毁。
     void queryEndpoint(QTcpSocket *socket, const Endpoint &endpoint, const LanAddress &link,
-                       std::function<void(std::optional<EndpointInfo>)> finished);
+                       std::function<void(EndpointQueryResult)> finished);
 
 signals:
     void scopeChanged(wwmm::NetworkScope scope);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAbstractSocket>
 #include <QHostAddress>
 #include <QList>
 #include <QNetworkInterface>
@@ -45,6 +46,10 @@ bool isAllowedPeer(const QHostAddress &peer, const LanAddress &link,
                    NetworkScope scope = NetworkScope::DirectLinkOnly);
 std::optional<LanAddress> selectLink(const QHostAddress &peer, const QList<LanAddress> &links,
                                      NetworkScope scope = NetworkScope::DirectLinkOnly);
+LanAddress systemRouteLink(QAbstractSocket::NetworkLayerProtocol protocol);
+bool isSystemRouteLink(const LanAddress &link);
+std::optional<LanAddress> selectOutboundLink(const QHostAddress &peer, const QList<LanAddress> &links,
+                                             NetworkScope scope = NetworkScope::DirectLinkOnly);
 QHostAddress socketAddress(QHostAddress address, const LanAddress &link);
 bool pinToLink(qintptr descriptor, const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);
 bool bindLanClient(QTcpSocket &socket, const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);

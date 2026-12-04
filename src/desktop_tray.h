@@ -2,6 +2,7 @@
 #include <QMenu>
 #include <QSystemTrayIcon>
 
+class QWidget;
 #ifdef Q_OS_MACOS
 class QWindow;
 #endif
@@ -12,6 +13,7 @@ class DesktopUpdate;
 
 bool hasVisibleAppWindow();
 bool shouldShowDevicesOnActivate();
+bool shouldAllowQuitShortcut(const QWidget *activeWindow);
 #ifdef Q_OS_MACOS
 void setMacDockVisible(bool visible);
 void setMacNonActivatingPanel(QWindow *window);
