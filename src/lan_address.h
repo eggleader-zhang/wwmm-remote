@@ -2,6 +2,7 @@
 
 #include <QHostAddress>
 #include <QList>
+#include <QNetworkInterface>
 #include <QString>
 #include <optional>
 
@@ -31,6 +32,8 @@ struct Endpoint {
     bool operator==(const Endpoint &) const = default;
 };
 
+bool isTunnelInterface(QNetworkInterface::InterfaceFlags flags, QNetworkInterface::InterfaceType type,
+                       const QString &name, const QString &label);
 QList<LanAddress> systemLanAddresses(NetworkScope scope = NetworkScope::DirectLinkOnly);
 bool preferLanAddress(const LanAddress &a, const LanAddress &b);
 std::optional<Endpoint> parseEndpoint(QString text);

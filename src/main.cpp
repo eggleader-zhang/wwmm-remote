@@ -104,6 +104,13 @@ int main(int argc, char **argv)
     }
     QSettings settings;
     wwmm::LanProbe probe;
+    const auto privateRoutedSetting = QStringLiteral("network/allowPrivateRouted");
+    if (settings.value(privateRoutedSetting, false).toBool())
+        probe.setScope(wwmm::NetworkScope::PrivateRouted);
+    QObject::connect(&probe, &wwmm::LanProbe::scopeChanged, &app,
+                     [&settings, privateRoutedSetting](wwmm::NetworkScope scope) {
+        settings.setValue(privateRoutedSetting, scope == wwmm::NetworkScope::PrivateRouted);
+    });
     probe.setReceiving(settings.value(QStringLiteral("diagnostics/receive"), true).toBool());
     wwmm::DeviceStore store(directory, wwmm::systemVault(directory));
 #ifdef Q_OS_MACOS

@@ -14,10 +14,12 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
+#include <QFormLayout>
 #include <QFrame>
 #include <QFutureWatcher>
 #include <QGridLayout>
@@ -66,6 +68,7 @@ constexpr int onlineRole = Qt::UserRole + 3;
 constexpr int accessBadgeRole = Qt::UserRole + 4;
 constexpr int pairedRole = Qt::UserRole + 5;
 constexpr int connectionRole = Qt::UserRole + 6;
+constexpr int manualAddressRole = Qt::UserRole + 7;
 constexpr int pairCodeLength = 8;
 constexpr int pairCodeLifetime = 120;
 constexpr auto directPairingSetting = "pairing/allowDirectAccess";
@@ -235,6 +238,27 @@ bool isPairCodeDigit(QChar ch)
 bool isPairCode(const QString &code)
 {
     return code.size() == pairCodeLength && std::all_of(code.cbegin(), code.cend(), isPairCodeDigit);
+}
+
+void normalizePairCode(QLineEdit &input, const QString &text)
+{
+    QString clean;
+    clean.reserve(pairCodeLength);
+    const int position = input.cursorPosition();
+    int cursor = 0;
+    for (qsizetype i = 0; i < text.size() && clean.size() < pairCodeLength; ++i) {
+        const auto digit = text.at(i);
+        if (isPairCodeDigit(digit)) {
+            clean += digit;
+            if (i < position)
+                ++cursor;
+        }
+    }
+    if (clean != text) {
+        const QSignalBlocker block(input);
+        input.setText(clean);
+        input.setCursorPosition(cursor);
+    }
 }
 
 QLabel *label(QWidget *parent)
@@ -1009,6 +1033,12 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     offer_->setObjectName("offerCode");
     offer_->setCheckable(true);
     header->addWidget(offer_);
+    manualPair_ = new ToolbarButton(ToolbarButton::Icon::Text, toolbar);
+    manualPair_->setObjectName("manualPairButton");
+    manualPair_->setText(tr("按地址配对"));
+    manualPair_->setToolTip(tr("通过 IP 地址和配对码连接无法自动发现的设备"));
+    header->addWidget(manualPair_);
+    connect(manualPair_, &QPushButton::clicked, this, &DevicesPanel::openManualPairDialog);
 
     settingsMenu_->setObjectName("settingsMenu");
     settingsMenu_->menuAction()->setMenuRole(QAction::NoRole);
@@ -1033,6 +1063,18 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     receive->setChecked(probe.receiving());
     connect(receive, &QAction::toggled, &probe, &LanProbe::setReceiving);
     connect(&probe, &LanProbe::receivingChanged, receive, &QAction::setChecked);
+    auto *privateRoutedSetting = addMenuAction(settingsMenu_, tr("允许跨网段和虚拟组网连接"));
+    privateRoutedSetting->setObjectName("privateRoutedSetting");
+    privateRoutedSetting->setToolTip(tr("允许通过 EasyTier、Tailscale、WireGuard 等私有组网或跨网段地址进行配对和直连"));
+    privateRoutedSetting->setCheckable(true);
+    privateRoutedSetting->setChecked(probe.scope() == NetworkScope::PrivateRouted);
+    connect(privateRoutedSetting, &QAction::toggled, &probe, [&probe](bool enabled) {
+        probe.setScope(enabled ? NetworkScope::PrivateRouted : NetworkScope::DirectLinkOnly);
+    });
+    connect(&probe, &LanProbe::scopeChanged, privateRoutedSetting, [privateRoutedSetting](NetworkScope scope) {
+        const QSignalBlocker block(privateRoutedSetting);
+        privateRoutedSetting->setChecked(scope == NetworkScope::PrivateRouted);
+    });
     settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
     auto *autoStart = addMenuAction(settingsMenu_, tr("开机自动启动"));
     autoStart->setObjectName("autoStartSetting");
@@ -1142,6 +1184,19 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     card->addLayout(codeRow);
     pairCodeDetails_ = label(pairCodeCard_);
     card->addWidget(pairCodeDetails_);
+    auto *endpointRow = new QHBoxLayout;
+    auto *endpointLabel = new QLabel(tr("本机地址"), pairCodeCard_);
+    localEndpoints_ = new QComboBox(pairCodeCard_);
+    localEndpoints_->setObjectName("localPairEndpoints");
+    localEndpoints_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    endpointLabel->setBuddy(localEndpoints_);
+    copyEndpoint_ = new QPushButton(tr("复制地址"), pairCodeCard_);
+    copyEndpoint_->setObjectName("copyPairEndpoint");
+    copyEndpoint_->setMinimumWidth(copyEndpoint_->sizeHint().width());
+    endpointRow->addWidget(endpointLabel);
+    endpointRow->addWidget(localEndpoints_, 1);
+    endpointRow->addWidget(copyEndpoint_);
+    card->addLayout(endpointRow);
     pairCountdownBar_ = new QProgressBar(pairCodeCard_);
     pairCountdownBar_->setObjectName("pairCountdownBar");
     pairCountdownBar_->setAccessibleName(tr("配对码剩余时间"));
@@ -1163,6 +1218,20 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         copyCode_->setText(tr("已复制"));
         copyFeedback_.start();
     });
+    endpointCopyFeedback_.setSingleShot(true);
+    endpointCopyFeedback_.setInterval(1500);
+    connect(&endpointCopyFeedback_, &QTimer::timeout, this, [this] { copyEndpoint_->setText(tr("复制地址")); });
+    connect(localEndpoints_, &QComboBox::activated, this, [this] {
+        localEndpointSelection_ = localEndpoints_->currentText();
+    });
+    connect(copyEndpoint_, &QPushButton::clicked, this, [this] {
+        const auto address = localEndpoints_->currentData().toString();
+        if (address.isEmpty())
+            return;
+        QApplication::clipboard()->setText(address);
+        copyEndpoint_->setText(tr("已复制"));
+        endpointCopyFeedback_.start();
+    });
     connect(pairAccess_, &QCheckBox::clicked, this, [this](bool allow) {
         QSettings().setValue(directPairingSetting, allow);
         pairing_.setOfferDirectAccess(allow);
@@ -1178,6 +1247,8 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     directAccess_ = addMenuAction(deviceMenu, tr("允许此设备免确认查看和控制本机"));
     directAccess_->setObjectName("directAccess");
     directAccess_->setCheckable(true);
+    editEndpoint_ = addMenuAction(deviceMenu, tr("设置连接地址…"));
+    editEndpoint_->setObjectName("editEndpoint");
     repair_ = addMenuAction(deviceMenu, tr("重新配对…"));
     repair_->setObjectName("repairDevice");
     forget_ = addMenuAction(deviceMenu, tr("撤销本机信任"));
@@ -1195,6 +1266,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 #else
     empty_->setText(tr("等待局域网设备…\n请在同一网络的另一台电脑打开 WWMM Remote。"));
 #endif
+    empty_->setText(empty_->text() + u'\n' + tr("使用 EasyTier 等虚拟组网时，可点击右上角「按地址配对」。"));
     content->addWidget(empty_, 1);
     issue_ = label(this);
     issue_->setObjectName("connectionHint");
@@ -1223,6 +1295,8 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(&refresh_, &QTimer::timeout, this, &DevicesPanel::refreshList);
     connect(&discovery, &Discovery::changed, this, schedule);
     connect(&store, &DeviceStore::changed, this, schedule);
+    connect(&probe, &LanProbe::scopeChanged, this, schedule);
+    connect(&probe, &LanProbe::networkRefreshed, this, schedule);
     connect(&store, &DeviceStore::openFinished, this, [this](const QString &error) {
         if (!error.isEmpty())
             showStatus(error);
@@ -1242,23 +1316,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connectShortcut->setAutoRepeat(false);
     connect(connectShortcut, &QShortcut::activated, this, [this] { connectSelectedDevice(); });
     connect(code_, &QLineEdit::textChanged, this, [this](const QString &text) {
-        QString clean;
-        clean.reserve(pairCodeLength);
-        const int position = code_->cursorPosition();
-        int cursor = 0;
-        for (qsizetype i = 0; i < text.size() && clean.size() < pairCodeLength; ++i) {
-            const auto digit = text.at(i);
-            if (isPairCodeDigit(digit)) {
-                clean += digit;
-                if (i < position)
-                    ++cursor;
-            }
-        }
-        if (clean != text) {
-            const QSignalBlocker block(code_);
-            code_->setText(clean);
-            code_->setCursorPosition(cursor);
-        }
+        normalizePairCode(*code_, text);
         updateActions();
     });
     connect(code_, &QLineEdit::returnPressed, pair_, &QPushButton::click);
@@ -1270,6 +1328,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             showStatus(error);
         updateActions();
     });
+    connect(editEndpoint_, &QAction::triggered, this, &DevicesPanel::openEditEndpointDialog);
     connect(repair_, &QAction::triggered, this, [this] {
         pendingPeer_.clear();
         repairKey_ = repairKey_.isEmpty() ? selectedKey() : QByteArray{};
@@ -1290,14 +1349,23 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         const auto key = selectedKey();
         const auto &online = discovery_.devicesByKey();
         const auto peer = online.constFind(key);
-        if (peer != online.cend() && (!store_.peers().contains(key) || key == repairKey_) && isPairCode(code_->text())) {
+        const auto code = code_->text();
+        const bool repairing = key == repairKey_;
+        if (!isPairCode(code) || (store_.peers().contains(key) && !repairing))
+            return;
+        const auto saved = peer == online.cend() && repairing ? reachableEndpoint(key) : std::nullopt;
+        if (peer == online.cend() && !saved)
+            return;
+        pendingPeer_.clear();
+        repairKey_.clear();
+        showStatus(tr("正在验证设备身份…"));
+        if (saved) {
+            pairing_.pairEndpoint(*saved, code);
+        } else {
             const auto target = *peer;
-            pendingPeer_.clear();
-            repairKey_.clear();
-            showStatus(tr("正在验证设备身份…"));
-            pairing_.pair(target, code_->text());
-            code_->clear();
+            pairing_.pair(target, code);
         }
+        code_->clear();
     });
     connect(offer_, &QPushButton::clicked, this, [this] {
         pendingPeer_.clear();
@@ -1318,6 +1386,8 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         updateActions();
     });
     connect(&probe, &LanProbe::endpointsChanged, this, &DevicesPanel::updateOffer);
+    connect(&probe, &LanProbe::endpointsChanged, this, &DevicesPanel::updateLocalEndpoints);
+    connect(&probe, &LanProbe::scopeChanged, this, &DevicesPanel::updateLocalEndpoints);
     connect(&probe, &LanProbe::receivingChanged, this, &DevicesPanel::updateOffer);
     connect(&pairing, &Pairing::notice, this, &DevicesPanel::showStatus);
     connect(&pairing, &Pairing::pairedWithHost, this, [this](const NearbyDevice &host) {
@@ -1327,6 +1397,24 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         pendingControl_ = host.canRequestDesktop(true) && !recent_.contains(QStringLiteral("v") + host.key.toHex());
         rememberTarget(pendingPeer_, pendingControl_);
         retryDelayMs_ = 0;
+        tryAutoConnect();
+    });
+    connect(&pairing, &Pairing::pairedWithEndpoint, this, [this](const QByteArray &key) {
+        refreshList();
+        for (int row = 0; row < list_->count(); ++row) {
+            if (list_->item(row)->data(Qt::UserRole).toByteArray() == key) {
+                list_->setCurrentRow(row);
+                break;
+            }
+        }
+        if (manualPairDialog_)
+            manualPairDialog_->accept();
+        if (!autoConnect_->isChecked() || desktop_->state() != DesktopSession::Idle)
+            return;
+        pendingPeer_ = key;
+        pendingControl_ = !recent_.contains(QStringLiteral("v") + key.toHex());
+        retryDelayMs_ = 0;
+        autoDial_.stop();
         tryAutoConnect();
     });
     autoDial_.setSingleShot(true);
@@ -1387,7 +1475,191 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         }
     });
     refreshList();
+    updateLocalEndpoints();
     updateOffer();
+}
+
+void DevicesPanel::updateLocalEndpoints()
+{
+    const QSignalBlocker block(localEndpoints_);
+    localEndpoints_->clear();
+    int tunnel = -1;
+    for (const auto &ep : probe_.endpoints()) {
+        const auto address = formatEndpoint({ep.link.address, ep.port});
+        if (tunnel < 0 && ep.link.medium == LanMedium::Tunnel)
+            tunnel = localEndpoints_->count();
+        localEndpoints_->addItem(tr("%1  (%2)").arg(address, ep.link.interfaceName), address);
+    }
+    const int chosen = localEndpoints_->findText(localEndpointSelection_);
+    const bool available = localEndpoints_->count() > 0;
+    if (chosen >= 0) {
+        localEndpoints_->setCurrentIndex(chosen);
+    } else {
+        localEndpointSelection_.clear();
+        if (available)
+            localEndpoints_->setCurrentIndex(probe_.scope() == NetworkScope::PrivateRouted && tunnel >= 0 ? tunnel : 0);
+    }
+    localEndpoints_->setEnabled(available);
+    copyEndpoint_->setEnabled(available);
+}
+
+void DevicesPanel::openManualPairDialog()
+{
+    if (manualPairDialog_) {
+        manualPairDialog_->showNormal();
+        manualPairDialog_->raise();
+        manualPairDialog_->activateWindow();
+        return;
+    }
+    auto *dialog = new QDialog(this);
+    manualPairDialog_ = dialog;
+    dialog->setObjectName("manualPairDialog");
+    dialog->setWindowTitle(tr("按地址配对"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setMinimumWidth(420);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *form = new QFormLayout;
+    auto *address = new QLineEdit(dialog);
+    address->setObjectName("manualAddressInput");
+    address->setPlaceholderText(tr("例如 10.126.126.2 或 10.126.126.2:52183"));
+    form->addRow(tr("地址"), address);
+    auto *code = new QLineEdit(dialog);
+    code->setObjectName("manualCodeInput");
+    code->setPlaceholderText(tr("对方的 8 位配对码"));
+    form->addRow(tr("配对码"), code);
+    layout->addLayout(form);
+    auto *privateRouted = new QCheckBox(tr("允许跨网段和虚拟组网连接"), dialog);
+    privateRouted->setObjectName("manualPrivateRoutedCheck");
+    privateRouted->setChecked(probe_.scope() == NetworkScope::PrivateRouted);
+    layout->addWidget(privateRouted);
+    auto *hint = label(dialog);
+    hint->setObjectName("manualPairHint");
+    layout->addWidget(hint);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
+    auto *confirm = buttons->addButton(tr("配对"), QDialogButtonBox::AcceptRole);
+    confirm->setObjectName("manualPairConfirm");
+    confirm->setDefault(true);
+    layout->addWidget(buttons);
+
+    const auto update = [this, address, code, hint, confirm](bool resetHint) {
+        const auto input = address->text().trimmed();
+        const auto endpoint = parseEndpoint(input);
+        const auto scope = probe_.scope();
+        const bool reachable = endpoint && selectLink(endpoint->address, probe_.links(), scope).has_value();
+        if (resetHint) {
+            QString message;
+            if (!input.isEmpty() && !endpoint)
+                message = tr("IP 地址或端口无效。");
+            else if (endpoint && !reachable)
+                message = scope == NetworkScope::DirectLinkOnly && isPrivateAddress(endpoint->address)
+                              ? tr("该地址不在直连局域网内，请勾选上方「允许跨网段和虚拟组网连接」")
+                              : tr("当前网络范围内找不到可到达该地址的接口，请检查 EasyTier 等虚拟网卡是否已连接");
+            hint->setText(message);
+        }
+        const bool busy = pairing_.busy();
+        address->setReadOnly(busy);
+        code->setReadOnly(busy);
+        confirm->setText(busy ? tr("取消配对") : tr("配对"));
+        confirm->setEnabled(busy || (reachable && isPairCode(code->text())));
+    };
+    connect(address, &QLineEdit::textChanged, dialog, [update] { update(true); });
+    connect(code, &QLineEdit::textChanged, dialog, [code, update](const QString &text) {
+        normalizePairCode(*code, text);
+        update(true);
+    });
+    connect(privateRouted, &QCheckBox::toggled, dialog, [this](bool enabled) {
+        probe_.setScope(enabled ? NetworkScope::PrivateRouted : NetworkScope::DirectLinkOnly);
+    });
+    connect(&probe_, &LanProbe::scopeChanged, dialog, [privateRouted, update](NetworkScope scope) {
+        const QSignalBlocker block(privateRouted);
+        privateRouted->setChecked(scope == NetworkScope::PrivateRouted);
+        update(true);
+    });
+    connect(&probe_, &LanProbe::networkRefreshed, dialog,
+            [update, previous = probe_.links()](const QList<LanAddress> &links) mutable {
+        if (links == previous)
+            return;
+        previous = links;
+        update(true);
+    });
+    connect(&pairing_, &Pairing::stateChanged, dialog, [update] { update(false); });
+    connect(&pairing_, &Pairing::notice, dialog, [dialog, hint](const QString &message) {
+        if (dialog->isVisible())
+            hint->setText(message);
+    });
+    connect(confirm, &QPushButton::clicked, dialog, [this, address, code, hint] {
+        if (pairing_.busy()) {
+            pairing_.cancelPair();
+        } else if (const auto endpoint = parseEndpoint(address->text())) {
+            pendingPeer_.clear();
+            hint->setText(tr("正在验证设备身份…"));
+            pairing_.pairEndpoint(*endpoint, code->text());
+        }
+    });
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    update(true);
+    address->setFocus();
+    dialog->show();
+}
+
+void DevicesPanel::openEditEndpointDialog()
+{
+    const auto key = selectedKey();
+    if (!store_.peers().contains(key))
+        return;
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName("editEndpointDialog");
+    dialog->setWindowTitle(tr("设置连接地址"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *input = new QLineEdit(dialog);
+    input->setObjectName("editEndpointInput");
+    input->setAccessibleName(tr("连接地址"));
+    input->setPlaceholderText(tr("输入 IP 地址或 IP:端口，留空则清除"));
+    if (const auto saved = store_.savedEndpoint(key))
+        input->setText(formatEndpoint(*saved));
+    layout->addWidget(input);
+    auto *hint = label(dialog);
+    layout->addWidget(hint);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
+    auto *save = buttons->button(QDialogButtonBox::Save);
+    save->setText(tr("保存"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    layout->addWidget(buttons);
+
+    const auto validEndpoint = [this, input]() -> std::optional<Endpoint> {
+        const auto endpoint = parseEndpoint(input->text());
+        if (endpoint && (isPrivateAddress(endpoint->address) ||
+                         selectLink(endpoint->address, probe_.links(), probe_.scope())))
+            return endpoint;
+        return {};
+    };
+    const auto update = [input, hint, save, validEndpoint] {
+        const bool valid = input->text().trimmed().isEmpty() || validEndpoint().has_value();
+        save->setEnabled(valid);
+        hint->setText(valid ? QString{} : tr("请输入有效的私有或局域网 IP 地址及端口。"));
+    };
+    connect(input, &QLineEdit::textChanged, dialog, update);
+    connect(&probe_, &LanProbe::networkRefreshed, dialog, update);
+    connect(buttons, &QDialogButtonBox::accepted, dialog, [this, key, dialog, input, validEndpoint] {
+        const auto endpoint = validEndpoint();
+        if (!endpoint && !input->text().trimmed().isEmpty())
+            return;
+        if (!store_.peers().contains(key)) {
+            dialog->reject();
+            return;
+        }
+        store_.saveEndpoint(key, endpoint);
+        dialog->accept();
+        refreshList();
+        if (desktop_->state() == DesktopSession::Interrupted && desktop_->peerKey() == key)
+            probe_.refresh();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    update();
+    input->selectAll();
+    dialog->open();
 }
 
 void DevicesPanel::showStatus(const QString &message)
@@ -1401,6 +1673,14 @@ QByteArray DevicesPanel::selectedKey() const
     return list_->currentItem() ? list_->currentItem()->data(Qt::UserRole).toByteArray() : QByteArray{};
 }
 
+std::optional<Endpoint> DevicesPanel::reachableEndpoint(const QByteArray &key) const
+{
+    const auto endpoint = store_.savedEndpoint(key);
+    if (endpoint && selectLink(endpoint->address, probe_.links(), probe_.scope()))
+        return endpoint;
+    return {};
+}
+
 void DevicesPanel::refreshList()
 {
     const auto &online = discovery_.devicesByKey();
@@ -1411,24 +1691,39 @@ void DevicesPanel::refreshList()
         }))
         QSettings().setValue(recentSetting_, recent_);
 
-    struct Row { QByteArray key; QString name, status; int group; qsizetype recency; };
+    enum class Group { PairedOnline, ManualAddress, Unpaired, Offline };
+    struct Row {
+        QByteArray key;
+        QString name, status;
+        Group group;
+        qsizetype recency;
+        std::optional<Endpoint> endpoint;
+    };
     QList<Row> rows;
     QHash<QString, int> names;
-    auto append = [&](const QByteArray &key, const QString &name, const QString &status, int group) {
+    auto append = [&](const QByteArray &key, const QString &name, const QString &status, Group group,
+                      const std::optional<Endpoint> &endpoint = {}) {
         const auto hex = key.toHex();
         const auto rank = recent_.indexOf(QStringLiteral("c") + hex);
         const auto recent = rank < 0 ? recent_.indexOf(QStringLiteral("v") + hex) : rank;
-        rows.append({key, name, status, group, recent < 0 ? 5 : recent});
+        rows.append({key, name, status, group, recent < 0 ? 5 : recent, endpoint});
         ++names[name];
     };
     for (const auto &peer : online) {
         const auto saved = trusted.constFind(peer.key);
         const bool paired = saved != trusted.cend();
-        append(peer.key, paired ? *saved : peer.name, paired ? tr("已配对") : tr("待配对"), paired ? 0 : 1);
+        append(peer.key, paired ? *saved : peer.name, paired ? tr("已配对") : tr("待配对"),
+               paired ? Group::PairedOnline : Group::Unpaired);
     }
-    for (auto it = trusted.cbegin(); it != trusted.cend(); ++it)
-        if (!online.contains(it.key()))
-            append(it.key(), *it, tr("离线"), 2);
+    const auto links = probe_.links();
+    for (auto it = trusted.cbegin(); it != trusted.cend(); ++it) {
+        if (online.contains(it.key()))
+            continue;
+        const auto saved = store_.savedEndpoint(it.key());
+        const bool reachable = saved && selectLink(saved->address, links, probe_.scope());
+        append(it.key(), *it, reachable ? tr("手动地址") : tr("离线"),
+               reachable ? Group::ManualAddress : Group::Offline, saved);
+    }
     std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
         if (a.group != b.group)
             return a.group < b.group;
@@ -1457,7 +1752,6 @@ void DevicesPanel::refreshList()
         if (!item) {
             item = new QListWidgetItem;
             item->setData(Qt::UserRole, row.key);
-            item->setToolTip(fingerprint(row.key));
             list_->insertItem(i, item);
         } else if (list_->item(i) != item) {
             list_->insertItem(i, list_->takeItem(list_->row(item)));
@@ -1468,9 +1762,15 @@ void DevicesPanel::refreshList()
         if (present)
             item->setData(osRole, static_cast<int>(peer->os));
         const auto badge = store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
+        const bool manual = row.group == Group::ManualAddress;
+        auto tooltip = fingerprint(row.key);
+        if (row.endpoint)
+            tooltip += u'\n' + formatEndpoint(*row.endpoint);
+        item->setToolTip(tooltip);
         item->setText(name);
         item->setData(statusRole, row.status);
-        item->setData(onlineRole, present);
+        item->setData(onlineRole, present || manual);
+        item->setData(manualAddressRole, manual);
         item->setData(accessBadgeRole, badge);
         item->setData(pairedRole, trusted.contains(row.key));
         auto accessible = name;
@@ -1505,21 +1805,24 @@ void DevicesPanel::updateActions()
     const auto peer = online.constFind(key);
     const bool present = peer != online.cend();
     const bool trusted = store_.peers().contains(key);
-    const bool repairing = trusted && present && key == repairKey_;
-    const bool pairable = present && (!trusted || repairing);
+    const bool manual = !present && list_->currentIndex().data(manualAddressRole).toBool();
+    const bool reachable = present || manual;
+    const bool repairing = trusted && reachable && key == repairKey_;
+    const bool pairable = reachable && (!trusted || repairing);
     const bool busy = pairing_.busy();
-    const bool canView = trusted && present && peer->canRequestDesktop(false);
-    const bool canControl = canView && peer->canRequestDesktop(true);
+    const bool canView = trusted && (present ? peer->canRequestDesktop(false) : manual);
+    const bool canControl = canView && (!present || peer->canRequestDesktop(true));
     const bool idle = desktop_->state() == DesktopSession::Idle;
     const bool ready = canStartConnection();
     for (int row = 0; row < list_->count(); ++row) {
         auto *item = list_->item(row);
         const auto target = item->data(Qt::UserRole).toByteArray();
         const auto device = online.constFind(target);
+        const bool found = device != online.cend();
         auto connection = DeviceConnection::Unavailable;
         if (ready && target != repairKey_ && item->data(pairedRole).toBool() &&
-            device != online.cend() && device->canRequestDesktop(false)) {
-            const bool preferControl = device->canRequestDesktop(true) &&
+            (found ? device->canRequestDesktop(false) : item->data(manualAddressRole).toBool())) {
+            const bool preferControl = (!found || device->canRequestDesktop(true)) &&
                                        !recent_.contains(QStringLiteral("v") + target.toHex());
             connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
         }
@@ -1527,9 +1830,10 @@ void DevicesPanel::updateActions()
     }
     view_->setEnabled(ready && canView && !repairing);
     control_->setEnabled(ready && canControl && !repairing);
-    repair_->setVisible(trusted && present);
-    repair_->setEnabled(trusted && !busy);
+    repair_->setVisible(trusted && reachable);
+    repair_->setEnabled(trusted && reachable && !busy);
     repair_->setText(repairing ? tr("取消重新配对") : tr("重新配对…"));
+    editEndpoint_->setEnabled(trusted);
     forget_->setEnabled(trusted && !busy);
     directAccess_->setChecked(store_.allowsDirectAccess(key));
     const bool beingControlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
@@ -1539,13 +1843,19 @@ void DevicesPanel::updateActions()
     pair_->setText(busy ? tr("取消配对") : autoConnect_->isChecked() ? tr("配对并连接") : tr("配对"));
     pair_->setEnabled(busy || (pairable && isPairCode(code_->text())));
     auto hint = discovery_.issue();
-    if (hint.isEmpty() && trusted && !repairing && idle && !busy) {
-        if (!present)
+    const auto saved = trusted && !reachable ? store_.savedEndpoint(key) : std::nullopt;
+    if (saved) {
+        const auto address = formatEndpoint(*saved);
+        hint = probe_.scope() == NetworkScope::DirectLinkOnly && isPrivateAddress(saved->address)
+                   ? tr("已保存地址 %1，请在「设置」中开启「允许跨网段和虚拟组网连接」后连接。").arg(address)
+                   : tr("已保存地址 %1 当前不可达，请检查对应虚拟网卡或网络连接。").arg(address);
+    } else if (hint.isEmpty() && trusted && !repairing && idle && !busy) {
+        if (!reachable)
             hint = key == pendingPeer_ ? tr("正在等待设备上线，上线后会自动连接。")
                                        : tr("设备已离线。请在对方电脑上打开 WWMM Remote。");
-        else if (!canView)
+        else if (present && !canView)
             hint = tr("桌面协议不兼容。请将两端的 WWMM Remote 更新到同一最新版。");
-        else if (peer->desktop == DesktopAccess::Unspecified)
+        else if (present && peer->desktop == DesktopAccess::Unspecified)
             hint = tr("如果对方收不到连接请求，请确认对方已打开支持远程桌面的 WWMM Remote。");
     }
     issue_->setText(hint);
@@ -1569,7 +1879,9 @@ void DevicesPanel::updateOffer()
     if (!active) {
         countdown_.stop();
         copyFeedback_.stop();
+        endpointCopyFeedback_.stop();
         copyCode_->setText(tr("复制配对码"));
+        copyEndpoint_->setText(tr("复制地址"));
         localCode_->clear();
         pairCodeDetails_->clear();
         pairCountdownBar_->setValue(0);
@@ -1606,12 +1918,14 @@ void DevicesPanel::requestDesktop(bool control)
     autoDial_.stop();
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
-    if (peer == online.cend()) {
+    if (peer != online.cend()) {
+        const auto target = *peer;
+        desktop_->view(target, control);
+    } else if (const auto saved = reachableEndpoint(key)) {
+        desktop_->viewEndpoint(key, *saved, control);
+    } else {
         showStatus(tr("设备已离线。请在对方电脑上打开 WWMM Remote。"));
-        return;
     }
-    const auto target = *peer;
-    desktop_->view(target, control);
 }
 
 void DevicesPanel::openLastDevice()
@@ -1668,8 +1982,10 @@ void DevicesPanel::tryAutoConnect(bool timerDue)
     }
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
+    const bool present = peer != online.cend();
+    const auto saved = present ? std::nullopt : reachableEndpoint(key);
     // 会话中断后重连时保留原有控制模式。
-    if (peer == online.cend() || !peer->canRequestDesktop(resuming && desktop_->interactive())) {
+    if (present ? !peer->canRequestDesktop(resuming && desktop_->interactive()) : !saved) {
         autoDial_.stop();
         return;
     }
@@ -1680,9 +1996,14 @@ void DevicesPanel::tryAutoConnect(bool timerDue)
             autoDial_.start((resuming ? qMax(900, retryDelayMs_) : retryDelayMs_) + stagger);
         return;
     }
-    const auto target = *peer;
-    const bool control = resuming ? desktop_->interactive() : pendingControl_ && target.canRequestDesktop(true);
+    const bool control = resuming ? desktop_->interactive()
+                                  : pendingControl_ && (!present || peer->canRequestDesktop(true));
     retryDelayMs_ = qBound(1000, retryDelayMs_ * 2, 15000);
-    desktop_->view(target, control);
+    if (present) {
+        const auto target = *peer;
+        desktop_->view(target, control);
+    } else {
+        desktop_->viewEndpoint(key, *saved, control);
+    }
 }
 } // namespace wwmm

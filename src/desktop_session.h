@@ -53,6 +53,7 @@ class DesktopSession final : public QObject {
     ConnectionStats connectionStats() const;
     void view(const NearbyDevice &peer, bool withInput = false);
     void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false);
+    std::optional<Endpoint> reconnectEndpoint() const;
 
     bool interactive() const { return interactive_; }
 
@@ -133,6 +134,7 @@ class DesktopSession final : public QObject {
     void refreshVideo();
   signals:
     void changed();
+    void reconnectAvailabilityChanged();
     void ended(bool targetUnreachable);
     void displaysChanged();
     void displaySwitched(bool formatOnly);

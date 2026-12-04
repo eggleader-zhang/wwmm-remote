@@ -1,10 +1,13 @@
 #pragma once
 #include "pairing.h"
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
 class QAction;
 class QCheckBox;
+class QComboBox;
+class QDialog;
 class QFrame;
 class QHideEvent;
 class QLabel;
@@ -38,6 +41,10 @@ class DevicesPanel final : public QWidget
     void refreshList();
     void updateActions();
     void updateOffer();
+    void updateLocalEndpoints();
+    void openManualPairDialog();
+    void openEditEndpointDialog();
+    std::optional<Endpoint> reachableEndpoint(const QByteArray &key) const;
     bool canStartConnection() const;
     void connectSelectedDevice(bool explicitRequest = false);
     void requestDesktop(bool control);
@@ -57,11 +64,14 @@ class DevicesPanel final : public QWidget
     QFrame *pairCodeCard_;
     QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_;
     QLineEdit *code_;
+    QComboBox *localEndpoints_;
     QCheckBox *pairAccess_;
     QProgressBar *pairCountdownBar_;
-    QPushButton *offer_, *copyCode_, *pair_;
-    QAction *view_, *control_, *directAccess_, *repair_, *forget_, *autoConnect_;
-    QTimer refresh_, countdown_, copyFeedback_, autoDial_;
+    QPushButton *offer_, *manualPair_, *copyCode_, *copyEndpoint_, *pair_;
+    QAction *view_, *control_, *directAccess_, *editEndpoint_, *repair_, *forget_, *autoConnect_;
+    QPointer<QDialog> manualPairDialog_;
+    QTimer refresh_, countdown_, copyFeedback_, endpointCopyFeedback_, autoDial_;
+    QString localEndpointSelection_;
     QByteArray actionKey_, repairKey_, pendingPeer_;
     int retryDelayMs_ = 0;
     bool pendingControl_ = false, asleep_ = false;

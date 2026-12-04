@@ -220,9 +220,11 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     connect(&store, &DeviceStore::changed, this, &DesktopSession::check);
     connect(&probe, &LanProbe::endpointsChanged, this, &DesktopSession::check);
     connect(&probe, &LanProbe::receivingChanged, this, &DesktopSession::check);
+    connect(&probe, &LanProbe::networkRefreshed, this, &DesktopSession::reconnectAvailabilityChanged);
     connect(&probe, &LanProbe::scopeChanged, this, [this] {
         if (control_)
             stop(tr("网络范围已改变，请重新连接桌面。"));
+        emit reconnectAvailabilityChanged();
     });
     cursorSendTimer_.setSingleShot(true);
     cursorSendTimer_.setInterval(5);
@@ -345,6 +347,16 @@ void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &end
         return;
     }
     requestView({peerKey, store_.peers().value(peerKey), platform_, endpoint, *link}, withInput, true);
+}
+
+std::optional<Endpoint> DesktopSession::reconnectEndpoint() const
+{
+    if (selected_.isEmpty() || !store_.peers().contains(selected_))
+        return {};
+    const auto endpoint = store_.savedEndpoint(selected_);
+    if (endpoint && selectLink(endpoint->address, probe_.links(), probe_.scope()))
+        return endpoint;
+    return {};
 }
 
 void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)

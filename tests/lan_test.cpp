@@ -208,6 +208,21 @@ private slots:
         QVERIFY(!readEndpointInfo(bad.first(probeMessageSize + 2), nonce));
     }
 
+    void tunnelInterfaces()
+    {
+        using Interface = QNetworkInterface;
+        for (const char *name : {"et_0", "easytier0", "EASYTIER1", "ET_1", "ZT0", "TAP0", "utun2", "tun0", "wg0"})
+            QVERIFY2(isTunnelInterface({}, Interface::Ethernet, QString::fromLatin1(name), {}), name);
+        for (const char *label : {"EasyTier Adapter", "wintun Userspace Tunnel", "ZeroTier One", "TAILSCALE Tunnel",
+                                  "WWMM WireGuard", "OpenVPN TAP Adapter"})
+            QVERIFY2(isTunnelInterface({}, Interface::Unknown, QStringLiteral("adapter"), QString::fromLatin1(label)), label);
+        QVERIFY(isTunnelInterface(Interface::IsPointToPoint, Interface::Unknown, {}, {}));
+        QVERIFY(isTunnelInterface({}, Interface::Ppp, {}, {}));
+        QVERIFY(isTunnelInterface({}, Interface::Slip, {}, {}));
+        QVERIFY(!isTunnelInterface(Interface::IsUp, Interface::Ethernet, "en0", "Ethernet"));
+        QVERIFY(!isTunnelInterface(Interface::IsRunning, Interface::Wifi, "wlan0", "Wi-Fi"));
+    }
+
     void privateRoutedPolicy()
     {
         const auto routed = NetworkScope::PrivateRouted;

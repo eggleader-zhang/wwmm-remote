@@ -16,6 +16,7 @@
 #include <QActionGroup>
 #include <QBuffer>
 #include <QClipboard>
+#include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QCursor>
@@ -1707,7 +1708,8 @@ class PairTest : public QObject
         QCOMPARE(aboutButton->menu(), aboutMenu);
 #endif
         QStringList expectedSettings{
-            localDeviceName(), "允许局域网发现本机", {}, "开机自动启动", "自动连接上次的设备",
+            localDeviceName(), "允许局域网发现本机", "允许跨网段和虚拟组网连接", {},
+            "开机自动启动", "自动连接上次的设备",
             "连接时自动开启剪贴板同步", "虚拟显示器",
         };
 #ifdef Q_OS_WIN
@@ -1722,11 +1724,11 @@ class PairTest : public QObject
         QVERIFY(!settingsMenu->actions().first()->isEnabled());
         auto *discoveryToggle = settingsMenu->actions().at(1);
         QVERIFY(discoveryToggle->isCheckable() && discoveryToggle->isChecked() == node.probe.receiving());
-        for (const auto *name : {"autoStartSetting", "autoConnectSetting", "autoClipboardSetting"}) {
+        for (const auto *name : {"privateRoutedSetting", "autoStartSetting", "autoConnectSetting", "autoClipboardSetting"}) {
             auto *action = settingsMenu->findChild<QAction *>(name);
             QVERIFY(action && action->isCheckable());
         }
-        QVERIFY(settingsMenu->actions().at(6)->menu());
+        QVERIFY(settingsMenu->actions().at(7)->menu());
         QVERIFY(settingsMenu->findChild<QAction *>("openPermissions"));
         QVERIFY(settingsMenu->findChild<QAction *>("openDiagnosticsAction"));
         QList<const QMenu *> menus{settingsMenu, aboutMenu};
@@ -1970,6 +1972,317 @@ class PairTest : public QObject
         emit menu->aboutToShow();
         QCOMPARE(autoStart->isChecked(), enabled);
         QCOMPARE(toggled.size(), 0);
+    }
+
+    void privateRoutedSettingSync()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        QSettings().setValue(QStringLiteral("network/allowPrivateRouted"), false);
+        Node node("网络范围");
+        QString error;
+        QVERIFY(node.store.open(error));
+        node.probe.setScope(NetworkScope::PrivateRouted);
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        auto *scope = panel.settingsMenu()->findChild<QAction *>("privateRoutedSetting");
+        QVERIFY(scope && scope->isCheckable() && scope->isChecked());
+        QCOMPARE(scope->menuRole(), QAction::NoRole);
+        QCOMPARE(node.probe.scope(), NetworkScope::PrivateRouted);
+        QSignalSpy changes(&node.probe, &LanProbe::scopeChanged), toggles(scope, &QAction::toggled);
+        scope->trigger();
+        QCOMPARE(node.probe.scope(), NetworkScope::DirectLinkOnly);
+        QVERIFY(!scope->isChecked());
+        node.probe.setScope(NetworkScope::PrivateRouted);
+        QVERIFY(scope->isChecked());
+        QCOMPARE(changes.size(), 2);
+        QCOMPARE(toggles.size(), 1);
+    }
+
+    void pairOfferEndpoints()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("本机地址");
+        QVERIFY(node.open());
+        auto tunnel = node.links.first();
+        tunnel.interfaceName = "et_0";
+        tunnel.medium = LanMedium::Tunnel;
+        tunnel.pointToPoint = true;
+        node.links.append(tunnel);
+        node.probe.refresh();
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.show();
+        auto *offer = panel.findChild<QPushButton *>("offerCode");
+        auto *addresses = panel.findChild<QComboBox *>("localPairEndpoints");
+        auto *copy = panel.findChild<QPushButton *>("copyPairEndpoint");
+        QVERIFY(offer && addresses && copy && offer->isEnabled());
+        QCOMPARE(addresses->currentIndex(), 0);
+        node.probe.setScope(NetworkScope::PrivateRouted);
+        const auto endpoints = node.probe.endpoints();
+        QCOMPARE(endpoints.size(), 2);
+        QCOMPARE(addresses->count(), endpoints.size());
+        for (int i = 0; i < addresses->count(); ++i) {
+            const auto &ep = endpoints[i];
+            const auto address = formatEndpoint({ep.link.address, ep.port});
+            QCOMPARE(addresses->itemText(i), QStringLiteral("%1  (%2)").arg(address, ep.link.interfaceName));
+            QCOMPARE(addresses->itemData(i).toString(), address);
+        }
+        QCOMPARE(endpoints.at(addresses->currentIndex()).link.medium, LanMedium::Tunnel);
+        offer->click();
+        QTRY_VERIFY(addresses->isVisible() && copy->isVisible());
+        QVERIFY(copy->isEnabled());
+        copy->click();
+        QCOMPARE(QApplication::clipboard()->text(), addresses->currentData().toString());
+        QCOMPARE(copy->text(), QStringLiteral("已复制"));
+        QTRY_COMPARE(copy->text(), QStringLiteral("复制地址"));
+
+        addresses->setCurrentIndex(0);
+        emit addresses->activated(0);
+        node.probe.setScope(NetworkScope::DirectLinkOnly);
+        node.probe.setScope(NetworkScope::PrivateRouted);
+        QCOMPARE(addresses->currentIndex(), 0);
+        node.probe.setReceiving(false);
+        QCOMPARE(addresses->count(), 0);
+        QVERIFY(!addresses->isEnabled() && !copy->isEnabled());
+    }
+
+    void manualPairDialogValidation()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("地址配对");
+        QString error;
+        QVERIFY(node.store.open(error));
+        QVERIFY(!node.links.isEmpty());
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.show();
+        auto *manual = panel.findChild<QPushButton *>("manualPairButton");
+        auto *scope = panel.settingsMenu()->findChild<QAction *>("privateRoutedSetting");
+        QVERIFY(manual && scope);
+        manual->click();
+        QPointer<QDialog> dialog(panel.findChild<QDialog *>("manualPairDialog"));
+        QVERIFY(dialog && dialog->isVisible());
+        manual->click();
+        QCOMPARE(panel.findChildren<QDialog *>("manualPairDialog").size(), 1);
+        QCOMPARE(panel.findChild<QDialog *>("manualPairDialog"), dialog.data());
+        auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");
+        auto *code = dialog->findChild<QLineEdit *>("manualCodeInput");
+        auto *allowRouted = dialog->findChild<QCheckBox *>("manualPrivateRoutedCheck");
+        auto *hint = dialog->findChild<QLabel *>("manualPairHint");
+        auto *confirm = dialog->findChild<QPushButton *>("manualPairConfirm");
+        QVERIFY(address && code && allowRouted && hint && confirm);
+        QVERIFY(!allowRouted->isChecked() && !confirm->isEnabled());
+        code->setText("a1234 56789");
+        QCOMPARE(code->text(), QStringLiteral("12345678"));
+        address->setText("10.126.126.2:0");
+        QVERIFY(!confirm->isEnabled() && hint->text().contains("端口无效"));
+        address->setText("10.126.126.2");
+        QVERIFY(!confirm->isEnabled() && hint->text().contains("不在直连局域网内"));
+        allowRouted->click();
+        QCOMPARE(node.probe.scope(), NetworkScope::PrivateRouted);
+        QVERIFY(scope->isChecked() && !confirm->isEnabled() && hint->text().contains("虚拟网卡"));
+        scope->trigger();
+        QCOMPARE(node.probe.scope(), NetworkScope::DirectLinkOnly);
+        QVERIFY(!allowRouted->isChecked());
+        address->setText(node.links.first().address.toString());
+        QVERIFY(confirm->isEnabled());
+        node.links.clear();
+        node.probe.refresh();
+        QVERIFY(!confirm->isEnabled() && hint->text().contains("虚拟网卡"));
+    }
+
+    void manualPairDialogPairsAndAutoConnects()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        QSettings().setValue("desktop/autoConnect", true);
+        Node client("主控"), host("手动配对设备"), previous("已配对设备");
+        QVERIFY(host.open());
+        QString error;
+        QVERIFY(client.store.open(error) && previous.store.open(error));
+        QVERIFY(client.store.remember(previous.store.publicKey(), previous.name, error));
+        const auto endpoint = host.target().endpoint;
+        const auto key = host.store.publicKey();
+        DesktopSession hostDesktop(host.probe, host.store, [](QString &) { return true; });
+        Discovery discovery(client.probe, client.store.publicKey(), client.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(client.probe, discovery, client.pairing, client.store);
+        panel.show();
+        auto *manual = panel.findChild<QPushButton *>("manualPairButton");
+        auto *devices = panel.findChild<QListWidget *>("deviceList");
+        QVERIFY(manual && devices && devices->currentItem());
+        QCOMPARE(devices->currentItem()->data(Qt::UserRole).toByteArray(), previous.store.publicKey());
+        manual->click();
+        QPointer<QDialog> dialog(panel.findChild<QDialog *>("manualPairDialog"));
+        QVERIFY(dialog && dialog->isVisible());
+        auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");
+        auto *code = dialog->findChild<QLineEdit *>("manualCodeInput");
+        auto *hint = dialog->findChild<QLabel *>("manualPairHint");
+        auto *confirm = dialog->findChild<QPushButton *>("manualPairConfirm");
+        QVERIFY(address && code && hint && confirm);
+        address->setText(formatEndpoint(endpoint));
+        code->setText("12345678");
+        QVERIFY(confirm->isEnabled());
+        confirm->click();
+        QCOMPARE(confirm->text(), QStringLiteral("取消配对"));
+        QTRY_VERIFY(!client.pairing.busy());
+        QVERIFY(hint->text().contains("未取得配对身份"));
+        client.probe.refresh();
+        QVERIFY(hint->text().contains("未取得配对身份"));
+
+        QSignalSpy paired(&client.pairing, &Pairing::pairedWithEndpoint);
+        host.pairing.offer();
+        QTRY_COMPARE(host.pairing.code().size(), 8);
+        code->setText(host.pairing.code());
+        confirm->click();
+        QTRY_COMPARE(paired.size(), 1);
+        QTRY_VERIFY(dialog.isNull());
+        QVERIFY(discovery.devicesByKey().isEmpty());
+        QCOMPARE(client.store.savedEndpoint(key), std::optional(endpoint));
+        QCOMPARE(devices->count(), 2);
+        QVERIFY(devices->currentItem());
+        QCOMPARE(devices->currentItem()->data(Qt::UserRole).toByteArray(), key);
+        QTRY_COMPARE(hostDesktop.state(), DesktopSession::Requested);
+        QVERIFY(hostDesktop.interactive());
+        hostDesktop.stop();
+        QTRY_COMPARE(panel.desktopSession().state(), DesktopSession::Idle);
+
+        panel.settingsMenu()->findChild<QAction *>("autoConnectSetting")->setChecked(false);
+        auto *repair = panel.findChild<QAction *>("repairDevice");
+        auto *repairCode = panel.findChild<QLineEdit *>("peerCode");
+        auto *pair = panel.findChild<QPushButton *>("pairButton");
+        QVERIFY(repair && repairCode && pair && repair->isVisible() && repair->isEnabled());
+        host.pairing.offer();
+        QTRY_COMPARE(host.pairing.code().size(), 8);
+        repair->trigger();
+        QVERIFY(repairCode->isVisible());
+        repairCode->setText(host.pairing.code());
+        QVERIFY(pair->isEnabled());
+        pair->click();
+        QTRY_COMPARE(paired.size(), 2);
+        QCOMPARE(client.store.savedEndpoint(key), std::optional(endpoint));
+    }
+
+    void savedEndpointReachability()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node client("主控"), host("手动地址设备");
+        client.links = {{QHostAddress("192.168.47.2"), 24, 12, "test", false, LanMedium::Ethernet}};
+        const Endpoint routed{QHostAddress("10.126.126.2"), 54321};
+        QString error;
+        QVERIFY(client.store.open(error) && host.store.open(error));
+        const auto key = host.store.publicKey();
+        QVERIFY(client.store.remember(key, host.name, error));
+        client.store.saveEndpoint(key, routed);
+        Discovery discovery(client.probe, client.store.publicKey(), client.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(client.probe, discovery, client.pairing, client.store);
+        panel.show();
+        auto *devices = panel.findChild<QListWidget *>("deviceList");
+        auto *view = panel.findChild<QAction *>("viewDesktop");
+        auto *control = panel.findChild<QAction *>("controlDesktop");
+        auto *hint = panel.findChild<QLabel *>("connectionHint");
+        QVERIFY(devices && devices->currentItem() && view && control && hint);
+        auto *device = devices->currentItem();
+        QVERIFY(!view->isEnabled() && !control->isEnabled());
+        QCOMPARE(hint->text(), QStringLiteral("已保存地址 %1，请在「设置」中开启「允许跨网段和虚拟组网连接」后连接。")
+                                   .arg(formatEndpoint(routed)));
+        client.probe.setScope(NetworkScope::PrivateRouted);
+        QTRY_VERIFY(view->isEnabled() && control->isEnabled());
+        QVERIFY(device->data(Qt::AccessibleTextRole).toString().contains("手动地址"));
+        QVERIFY(device->toolTip().contains(fingerprint(key)) && device->toolTip().contains(formatEndpoint(routed)));
+        QVERIFY(!hint->isVisible());
+
+        client.links.clear();
+        client.probe.refresh();
+        QTRY_VERIFY(!view->isEnabled());
+        QCOMPARE(hint->text(), QStringLiteral("已保存地址 %1 当前不可达，请检查对应虚拟网卡或网络连接。")
+                                   .arg(formatEndpoint(routed)));
+    }
+
+    void savedEndpointConnectsWithPreferredMode()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node client("主控"), host("手动地址设备");
+        QVERIFY(host.open());
+        QString error;
+        QVERIFY(client.store.open(error));
+        client.probe.setScope(NetworkScope::PrivateRouted);
+        const auto endpoint = host.target().endpoint;
+        const auto key = host.store.publicKey();
+        QVERIFY(client.store.remember(key, host.name, error));
+        QVERIFY(host.store.remember(client.store.publicKey(), client.name, error));
+        client.store.saveEndpoint(key, endpoint);
+        QSettings().setValue(QStringLiteral("desktop/recent/") + client.store.publicKey().toHex(),
+                            QStringList{QStringLiteral("v") + key.toHex()});
+        DesktopSession hostDesktop(host.probe, host.store, [](QString &) { return true; });
+        Discovery discovery(client.probe, client.store.publicKey(), client.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(client.probe, discovery, client.pairing, client.store);
+        panel.resize(560, 380);
+        panel.show();
+        auto *devices = panel.findChild<QListWidget *>("deviceList");
+        QVERIFY(devices && devices->currentItem());
+        QTest::mouseClick(devices->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          deviceButtonPosition(*devices, devices->currentItem(), false, false));
+        QTRY_COMPARE(hostDesktop.state(), DesktopSession::Requested);
+        QVERIFY(!hostDesktop.interactive());
+        QCOMPARE(panel.desktopSession().peerKey(), key);
+        hostDesktop.stop();
+        QTRY_COMPARE(panel.desktopSession().state(), DesktopSession::Idle);
+    }
+
+    void editSavedEndpoint()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("地址管理"), peer("已配对设备");
+        QString error;
+        QVERIFY(node.store.open(error) && peer.store.open(error));
+        const auto key = peer.store.publicKey();
+        QVERIFY(node.store.remember(key, peer.name, error));
+        const Endpoint original{QHostAddress("10.126.126.2"), 54321};
+        node.store.saveEndpoint(key, original);
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.show();
+        auto *edit = panel.findChild<QAction *>("editEndpoint");
+        auto *devices = panel.findChild<QListWidget *>("deviceList");
+        QVERIFY(edit && edit->isEnabled() && devices && devices->currentItem());
+        edit->trigger();
+        QPointer<QDialog> dialog(panel.findChild<QDialog *>("editEndpointDialog"));
+        QVERIFY(dialog && dialog->isVisible());
+        auto *input = dialog->findChild<QLineEdit *>("editEndpointInput");
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        QVERIFY(input && buttons);
+        auto *save = buttons->button(QDialogButtonBox::Save);
+        QVERIFY(save && save->isEnabled());
+        QCOMPARE(input->text(), formatEndpoint(original));
+        for (const auto *invalid : {"8.8.8.8", "10.1.2.3:0", "peer.local"}) {
+            input->setText(QString::fromLatin1(invalid));
+            QVERIFY(!save->isEnabled());
+        }
+        input->setText("fd00::2");
+        QVERIFY(save->isEnabled());
+        save->click();
+        QTRY_VERIFY(dialog.isNull());
+        const Endpoint updated{QHostAddress("fd00::2"), defaultProbePort};
+        QCOMPARE(node.store.savedEndpoint(key), std::optional(updated));
+        QVERIFY(devices->currentItem()->toolTip().contains(formatEndpoint(updated)));
+
+        edit->trigger();
+        dialog = panel.findChild<QDialog *>("editEndpointDialog");
+        QVERIFY(dialog && dialog->isVisible());
+        input = dialog->findChild<QLineEdit *>("editEndpointInput");
+        QVERIFY(input);
+        QCOMPARE(input->text(), formatEndpoint(updated));
+        input->clear();
+        dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+        QTRY_VERIFY(dialog.isNull());
+        QVERIFY(!node.store.savedEndpoint(key));
+        QCOMPARE(devices->currentItem()->toolTip(), fingerprint(key));
     }
 
     void trayLifecycle()
@@ -3712,6 +4025,53 @@ class PairTest : public QObject
         QVERIFY(qualityChanges.isEmpty());
         view.stop();
         QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
+    void viewerSavedEndpointReconnectAvailability()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        const auto peer = host.store.publicKey();
+        QVERIFY(viewer.store.remember(peer, host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const Endpoint saved{QHostAddress("10.126.126.2"), defaultProbePort};
+        viewer.store.saveEndpoint(peer, saved);
+        DesktopSession view(viewer.probe, viewer.store, {});
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; });
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        DesktopTransportTest::startUiSession(view, share, host.links.first(), peer);
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        share.updateHostDisplays({{1, "主屏", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QVERIFY(controls.viewer());
+        share.interrupt(QStringLiteral("测试中断"));
+        QTRY_COMPARE(view.state(), DesktopSession::Interrupted);
+        QPushButton *retry = nullptr;
+        for (auto *button : controls.viewer()->findChildren<QPushButton *>())
+            if (button->text() == QStringLiteral("重新连接")) {
+                retry = button;
+                break;
+            }
+        QVERIFY(retry && !retry->isEnabled());
+        QVERIFY(!view.reconnectEndpoint());
+
+        viewer.links = {{QHostAddress("192.168.47.2"), 24, 12, "test", false, LanMedium::Ethernet}};
+        viewer.probe.setScope(NetworkScope::PrivateRouted);
+        QCOMPARE(view.reconnectEndpoint(), std::optional(saved));
+        QVERIFY(retry->isEnabled());
+        viewer.links.clear();
+        viewer.probe.refresh();
+        QVERIFY(!view.reconnectEndpoint() && !retry->isEnabled());
     }
 
     void viewerStatsCornersAndTrend()

@@ -74,6 +74,7 @@ MainWindow::MainWindow(LanProbe &probe, QWidget *parent) : QWidget(parent), prob
         localStatus_->setText(tr("地址已复制。"));
     });
     connect(&probe_, &LanProbe::endpointsChanged, this, &MainWindow::updateLocalAddresses);
+    connect(&probe_, &LanProbe::scopeChanged, this, &MainWindow::updateLocalAddresses);
     connect(&probe_, &LanProbe::received, this, [this](const QHostAddress &peer) {
         localStatus_->setText(tr("已响应来自 %1 的检测。").arg(peer.toString()));
     });

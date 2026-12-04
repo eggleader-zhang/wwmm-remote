@@ -594,6 +594,7 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     connect(yes_, &QPushButton::clicked, this, [this] { session_.accept(); });
     connect(stop_, &QPushButton::clicked, this, [this] { session_.stop(); });
     connect(&session, &DesktopSession::changed, this, &DesktopControls::updateState);
+    connect(&session, &DesktopSession::reconnectAvailabilityChanged, this, &DesktopControls::updateReconnect);
     connect(&discovery, &Discovery::changed, this, &DesktopControls::updateReconnect);
     connect(&session, &DesktopSession::displaySwitched, this, &DesktopControls::switchDisplay);
     connect(&session, &DesktopSession::displaysChanged, this, [this] {
@@ -951,10 +952,13 @@ void DesktopControls::updateReconnect()
 {
     if (!viewer_ || session_.state() != DesktopSession::Interrupted)
         return;
-    const bool online = reconnectPeer().has_value();
-    const auto text = online ? tr("已在局域网中找到 %1。")
-                             : tr("正在等待 %1 回到局域网…");
-    viewer_->showInterrupted(text.arg(session_.peerName()), online);
+    const auto name = session_.peerName();
+    if (reconnectPeer())
+        viewer_->showInterrupted(tr("已在局域网中找到 %1。").arg(name), true);
+    else if (const auto endpoint = session_.reconnectEndpoint())
+        viewer_->showInterrupted(tr("可通过已保存地址 %1 重新连接 %2。").arg(formatEndpoint(*endpoint), name), true);
+    else
+        viewer_->showInterrupted(tr("正在等待 %1 回到局域网…").arg(name), false);
 }
 
 void DesktopControls::updateCursorAction()
@@ -1610,9 +1614,12 @@ void DesktopControls::openViewer()
     viewer_->showQuality(session_.qualityLimit(), session_.quality());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {
-        if (session_.state() == DesktopSession::Interrupted)
-            if (auto peer = reconnectPeer())
-                session_.view(*peer, session_.interactive());
+        if (session_.state() != DesktopSession::Interrupted)
+            return;
+        if (const auto peer = reconnectPeer())
+            session_.view(*peer, session_.interactive());
+        else if (const auto endpoint = session_.reconnectEndpoint())
+            session_.viewEndpoint(session_.peerKey(), *endpoint, session_.interactive());
     });
     connect(viewer_, &DesktopViewer::qualityRequested, this, [this](VideoQuality quality) {
         if (session_.state() != DesktopSession::Viewing)

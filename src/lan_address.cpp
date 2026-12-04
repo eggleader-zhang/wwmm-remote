@@ -8,7 +8,6 @@
 
 #include "lan_address.h"
 
-#include <QNetworkInterface>
 #include <QNetworkProxy>
 #include <QTcpSocket>
 #include <algorithm>
@@ -134,6 +133,19 @@ bool preferLanAddress(const LanAddress &a, const LanAddress &b)
     return a.address.toString() < b.address.toString();
 }
 
+bool isTunnelInterface(QNetworkInterface::InterfaceFlags flags, QNetworkInterface::InterfaceType type,
+                       const QString &name, const QString &label)
+{
+    return flags.testFlag(QNetworkInterface::IsPointToPoint) || type == QNetworkInterface::Ppp
+           || type == QNetworkInterface::Slip || name.startsWith("utun", Qt::CaseInsensitive)
+           || name.startsWith("tun", Qt::CaseInsensitive) || name.startsWith("wg", Qt::CaseInsensitive)
+           || name.startsWith("et_", Qt::CaseInsensitive) || name.startsWith("easytier", Qt::CaseInsensitive)
+           || name.startsWith("zt", Qt::CaseInsensitive) || name.startsWith("tap", Qt::CaseInsensitive)
+           || label.contains("WireGuard", Qt::CaseInsensitive) || label.contains("Tailscale", Qt::CaseInsensitive)
+           || label.contains("EasyTier", Qt::CaseInsensitive) || label.contains("Wintun", Qt::CaseInsensitive)
+           || label.contains("ZeroTier", Qt::CaseInsensitive) || label.contains("OpenVPN", Qt::CaseInsensitive);
+}
+
 QList<LanAddress> systemLanAddresses(NetworkScope scope)
 {
     QList<LanAddress> result;
@@ -148,12 +160,7 @@ QList<LanAddress> systemLanAddresses(NetworkScope scope)
         if (scope == NetworkScope::DirectLinkOnly && (!physical || flags.testFlag(QNetworkInterface::IsPointToPoint)))
             continue;
         const auto name = iface.name();
-        const auto label = iface.humanReadableName();
-        const bool tunnel = flags.testFlag(QNetworkInterface::IsPointToPoint)
-                            || type == QNetworkInterface::Ppp || type == QNetworkInterface::Slip
-                            || name.startsWith("utun") || name.startsWith("tun") || name.startsWith("wg")
-                            || label.contains("WireGuard", Qt::CaseInsensitive)
-                            || label.contains("Tailscale", Qt::CaseInsensitive);
+        const bool tunnel = isTunnelInterface(flags, type, name, iface.humanReadableName());
         if (!physical && !tunnel && type != QNetworkInterface::Virtual && type != QNetworkInterface::Unknown)
             continue;
         const auto medium = tunnel ? LanMedium::Tunnel
