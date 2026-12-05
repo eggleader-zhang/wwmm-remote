@@ -125,10 +125,11 @@ int main(int argc, char **argv)
     quitRole->setMenuRole(QAction::QuitRole);
     QObject::connect(quitRole, &QAction::triggered, &app, &QCoreApplication::quit);
     const auto updateQuitRole = [quitRole] {
-        quitRole->setEnabled(wwmm::shouldAllowQuitShortcut(QApplication::activeWindow()));
+        const bool allow = wwmm::shouldAllowQuitShortcut(QApplication::activeWindow());
+        if (allow != quitRole->isEnabled())
+            quitRole->setEnabled(allow);
     };
     QObject::connect(&app, &QApplication::focusWindowChanged, quitRole, updateQuitRole);
-    QObject::connect(&app, &QApplication::focusChanged, quitRole, updateQuitRole);
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, quitRole, updateQuitRole);
     updateQuitRole();
     std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store, &appMenu));

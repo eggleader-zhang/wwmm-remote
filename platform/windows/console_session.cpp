@@ -178,7 +178,13 @@ bool authenticConsoleWorker(qintptr pipe, QString *detail)
     if (result != ERROR_SUCCESS) {
         const ProcessHandle ownerProcess(OpenProcess(READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),
                                          CloseHandle);
-        result = ownerProcess ? queryOwner(ownerProcess.get()) : GetLastError();
+        if (ownerProcess) {
+            result = queryOwner(ownerProcess.get());
+        } else {
+            result = GetLastError();
+            if (result == ERROR_INVALID_PARAMETER)
+                return fail(QStringLiteral("open:87"));
+        }
         if (result != ERROR_SUCCESS)
             return fail(QStringLiteral("owner:%1").arg(result));
     }

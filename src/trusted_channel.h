@@ -39,6 +39,7 @@ private:
     QByteArray expected_, peer_, clear_;
     bssl::UniquePtr<SSL> tls_;
     bool ready_ = false, ended_ = false;
+    bool authRejected_ = false;
     Mode mode_;
     int handshakeBytes_ = 0;
 };

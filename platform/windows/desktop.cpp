@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -656,71 +657,106 @@ class DesktopBitmap {
 
 class WinCapture final : public DesktopCapture
 {
-    EncodedFrame output_;
-    MediaError failure_;
-    quint64 display_;
-    VideoQuality quality_;
-    VideoCodec codec_;
-    VideoChroma chroma_;
-    bool showCursor_;
-    std::function<void()> cursorUnavailable_;
-    int fps_;
-    std::function<void(int, QString)> frameRateFallback_;
-    std::atomic_bool stopped_{false}, refresh_{true};
-    std::atomic_int requestedRate_{0};
-    std::atomic<qint64> responsiveUntil_{0};
-    std::function<bool()> lockScreenActive_;
+    struct State {
+        const quint64 display;
+        const VideoQuality quality;
+        const VideoCodec codec;
+        const VideoChroma chroma;
+        const bool showCursor;
+        const int fps;
+        std::atomic_bool stopped{false}, refresh{true};
+        std::atomic_int requestedRate{0};
+        std::atomic<qint64> responsiveUntil{0};
+        std::mutex mutex;
+        std::condition_variable doneCv;
+        bool finished = false;
+        EncodedFrame output;
+        MediaError failure;
+        std::function<void()> cursorUnavailable;
+        std::function<void(int, QString)> frameRateFallback;
+        std::function<bool()> lockScreenActive;
+
+        State(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
+              std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
+              VideoCodec codec, VideoChroma chroma, std::function<bool()> lockScreenActive)
+            : display(display), quality(quality), codec(codec), chroma(chroma), showCursor(showCursor),
+              fps(validFrameRate(fps) ? fps : videoFps), output(std::move(output)), failure(std::move(failure)),
+              cursorUnavailable(std::move(cursorUnavailable)), frameRateFallback(std::move(frameRateFallback)),
+              lockScreenActive(std::move(lockScreenActive))
+        {
+        }
+
+        template <typename Callback>
+        Callback callback(Callback State::*member)
+        {
+            const std::lock_guard lock(mutex);
+            if (stopped.load(std::memory_order_acquire))
+                return {};
+            return this->*member;
+        }
+    };
+
+    const std::shared_ptr<State> state_;
     std::thread thread_;
-    void run()
+
+    static void run(State &state)
     {
+        if (state.stopped.load(std::memory_order_acquire))
+            return;
         HighResTimerGuard timer;
         Runtime runtime;
-        Gpu gpu(true, display_);
-        int actualFps = fps_;
+        Gpu gpu(true, state.display);
+        int actualFps = state.fps;
         DEVMODEW mode{};
         mode.dmSize = WORD(sizeof(mode));
         if (actualFps > videoFps && EnumDisplaySettingsW(gpu.screen.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
             mode.dmDisplayFrequency > 1 && mode.dmDisplayFrequency < 90) {
             actualFps = videoFps;
-            if (frameRateFallback_)
-                frameRateFallback_(actualFps, QStringLiteral("当前显示器刷新率为 %1 Hz，已自动回退至 60 fps。")
-                                                  .arg(mode.dmDisplayFrequency));
+            if (const auto fallback = state.callback(&State::frameRateFallback))
+                fallback(actualFps, QStringLiteral("当前显示器刷新率为 %1 Hz，已自动回退至 60 fps。")
+                                        .arg(mode.dmDisplayFrequency));
         }
         ComPtr<IDXGIOutputDuplication> dup;
         GraphicsCapture wgc;
         ComPtr<ID3D11Texture2D> desktop;
         QSize inputSize;
         std::unique_ptr<DesktopBitmap> bitmap;
-        if (lockScreenActive_) {
-            check(lockScreenActive_() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
+        if (const auto active = state.callback(&State::lockScreenActive)) {
+            check(active() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
             const auto r = gpu.screen.DesktopCoordinates;
             inputSize = QSize(r.right - r.left, r.bottom - r.top);
             bitmap = std::make_unique<DesktopBitmap>(r);
             desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
-        } else if (showCursor_ && gpu.output) {
+        } else if (state.stopped.load(std::memory_order_acquire)) {
+            return;
+        } else if (state.showCursor && gpu.output) {
             const auto hr = gpu.output->DuplicateOutput(gpu.device.Get(), &dup);
             if (hr != DXGI_ERROR_UNSUPPORTED && hr != E_NOTIMPL)
                 check(hr, "无法复制当前用户的桌面");
         }
         if (!dup && !bitmap) {
             SIZE source{};
-            const auto hr = wgc.start(gpu.device.Get(), gpu.screen.Monitor, showCursor_, source);
-            if (!showCursor_ && cursorUnavailable_ && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
+            const auto hr = wgc.start(gpu.device.Get(), gpu.screen.Monitor, state.showCursor, source);
+            if (!state.showCursor && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
                     hr == REGDB_E_CLASSNOTREG || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
-                cursorUnavailable_();
-                return;
+                if (const auto unavailable = state.callback(&State::cursorUnavailable)) {
+                    unavailable();
+                    return;
+                }
             }
-            check(hr, showCursor_ ? "无法使用 Windows 图形捕获采集所选显示器" : "无法采集无指针桌面");
+            check(hr, state.showCursor ? "无法使用 Windows 图形捕获采集所选显示器" : "无法采集无指针桌面");
             inputSize = {int(source.cx), int(source.cy)};
             desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
         }
+        if (state.stopped.load(std::memory_order_acquire))
+            return;
         auto rect = gpu.screen.DesktopCoordinates;
         const auto sourceSize = dup ? QSize(int(rect.right - rect.left), int(rect.bottom - rect.top)) : inputSize;
-        const auto size = desktopSize(sourceSize, quality_);
+        const auto size = desktopSize(sourceSize, state.quality);
         DesktopPointer pointer(gpu.device.Get(), gpu.context.Get(), gpu.screen.Rotation);
-        const int bitrateLimit = qualityBitrate(quality_, actualFps, codec_, chroma_);
-        auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, codec_, chroma_);
-        auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, chroma_);
+        const int bitrateLimit = qualityBitrate(state.quality, actualFps, state.codec, state.chroma);
+        auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, state.codec, state.chroma);
+        auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, state.chroma);
         // Let the encoder discard queued samples while their D3D11 allocator is still alive.
         auto endStreaming = qScopeGuard([&] {
             encoder->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -733,13 +769,13 @@ class WinCapture final : public DesktopCapture
         bool firstSample = true;
         auto encoded = [&](IMFSample *sample) {
             if (firstSample) {
-                params = parameterSets(encoder->mft.Get(), encoder->outID, codec_, lengthSize);
+                params = parameterSets(encoder->mft.Get(), encoder->outID, state.codec, lengthSize);
                 firstSample = false;
             }
             auto data = annexB(sampleBytes(sample), lengthSize);
             if (data.isEmpty())
                 throw Failure{QStringLiteral("编码器返回了无效的压缩数据。")};
-            const bool hevc = codec_ == VideoCodec::HEVC;
+            const bool hevc = state.codec == VideoCodec::HEVC;
             bool idr = false, hasVps = !hevc, hasSps = false, hasPps = false;
             for (auto nal : nalUnits(data)) {
                 int type = hevc ? (quint8(nal[0]) >> 1) & 63 : quint8(nal[0]) & 31;
@@ -750,7 +786,7 @@ class WinCapture final : public DesktopCapture
             }
             if (idr && (!hasVps || !hasSps || !hasPps)) {
                 if (params.isEmpty())
-                    params = parameterSets(encoder->mft.Get(), encoder->outID, codec_, lengthSize);
+                    params = parameterSets(encoder->mft.Get(), encoder->outID, state.codec, lengthSize);
                 if (params.isEmpty())
                     throw Failure{QStringLiteral("硬件编码器没有返回参数集。")};
                 data.prepend(params);
@@ -758,26 +794,32 @@ class WinCapture final : public DesktopCapture
             LONGLONG time = 0;
             if (FAILED(sample->GetSampleTime(&time)))
                 time = videoClockUs() * 10;
-            output_(std::move(data), rtpTime(time / 10), idr);
+            if (const auto output = state.callback(&State::output))
+                output(std::move(data), rtpTime(time / 10), idr);
         };
         qint64 next = 0;
         const qint64 interval = 1000000 / actualFps;
         bool dirty = false, havePicture = false;
-        while (!stopped_) {
-            if (int rate = requestedRate_.exchange(0))
+        while (!state.stopped.load(std::memory_order_acquire)) {
+            if (int rate = state.requestedRate.exchange(0))
                 codecValue(encoder->mft.Get(), CODECAPI_AVEncCommonMeanBitRate, ULONG(std::min(rate, bitrateLimit)));
             encoder->poll();
             encoder->drain([] { throw Failure{QStringLiteral("硬件编码输出格式已变化，请重新共享。")}; },
                            encoded);
-            const bool idle = next && !dirty && !refresh_.load() && videoClockUs() - next > 100000;
-            const bool responding = videoClockUs() < responsiveUntil_.load(std::memory_order_relaxed);
+            if (state.stopped.load(std::memory_order_acquire))
+                return;
+            const bool idle = next && !dirty && !state.refresh.load() && videoClockUs() - next > 100000;
+            const bool responding = videoClockUs() < state.responsiveUntil.load(std::memory_order_relaxed);
             const DWORD timeout = responding || (!idle && actualFps > videoFps) ? 1 : (idle ? 32 : 4);
             DXGI_OUTDUPL_FRAME_INFO info{};
             ComPtr<IDXGIResource> resource;
             HRESULT hr;
             if (bitmap) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                check(lockScreenActive_() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
+                const auto active = state.callback(&State::lockScreenActive);
+                if (!active)
+                    return;
+                check(active() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
                 hr = bitmap->copy(gpu.context.Get(), desktop.Get());
             } else {
                 hr = dup ? dup->AcquireNextFrame(timeout, &info, &resource)
@@ -807,7 +849,7 @@ class WinCapture final : public DesktopCapture
                 }
             }
             const auto now = videoClockUs();
-            if (!havePicture || (!dirty && !refresh_.load()) || now < next || !encoder->inputReady())
+            if (!havePicture || (!dirty && !state.refresh.load()) || now < next || !encoder->inputReady())
                 continue;
             ComPtr<IMFSample> sample;
             hr = pool->AllocateSample(&sample);
@@ -821,7 +863,7 @@ class WinCapture final : public DesktopCapture
             check(sample->GetBufferByIndex(0, &buf), "读取编码缓冲失败");
             check(buf.As(&dx), "编码纹理池未提供 GPU 表面");
             check(dx->GetResource(IID_PPV_ARGS(&raw)), "读取编码纹理失败");
-            if (chroma_ == VideoChroma::YUV444) {
+            if (state.chroma == VideoChroma::YUV444) {
                 D3D11_TEXTURE2D_DESC desc{};
                 raw->GetDesc(&desc);
                 if (desc.Format != DXGI_FORMAT_AYUV)
@@ -835,18 +877,18 @@ class WinCapture final : public DesktopCapture
             if (dup)
                 pointer.restore(desktop.Get());
             const auto pixels = DWORD(size.width() * size.height());
-            check(buf->SetCurrentLength(chroma_ == VideoChroma::YUV444 ? pixels * 4 : pixels * 3 / 2),
+            check(buf->SetCurrentLength(state.chroma == VideoChroma::YUV444 ? pixels * 4 : pixels * 3 / 2),
                   "设置编码视频长度失败");
             check(sample->SetSampleTime(now * 10), "设置视频时间失败");
             check(sample->SetSampleDuration(10000000 / actualFps), "设置视频时长失败");
-            const bool key = refresh_.exchange(false);
+            const bool key = state.refresh.exchange(false);
             if (key)
                 codecValue(encoder->mft.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
             if (encoder->submit(sample.Get())) {
                 next = next && now - next < interval ? next + interval : now + interval;
                 dirty = false;
             } else if (key)
-                refresh_ = true;
+                state.refresh = true;
         }
     }
 
@@ -854,33 +896,92 @@ class WinCapture final : public DesktopCapture
     WinCapture(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
                std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
                VideoCodec codec, VideoChroma chroma, std::function<bool()> lockScreenActive = {})
-        : output_(std::move(output)), failure_(std::move(failure)), display_(display), quality_(quality),
-          codec_(codec), chroma_(chroma), showCursor_(showCursor), cursorUnavailable_(std::move(cursorUnavailable)),
-          fps_(validFrameRate(fps) ? fps : videoFps), frameRateFallback_(std::move(frameRateFallback)),
-          lockScreenActive_(std::move(lockScreenActive)), thread_([this] {
+        : state_(std::make_shared<State>(std::move(output), std::move(failure), display, quality, showCursor,
+                                         std::move(cursorUnavailable), fps, std::move(frameRateFallback),
+                                         codec, chroma, std::move(lockScreenActive))),
+          thread_([state = state_] {
+              const auto done = qScopeGuard([&state] {
+                  {
+                      const std::lock_guard lock(state->mutex);
+                      state->finished = true;
+                  }
+                  state->doneCv.notify_all();
+              });
               try {
-                  run();
+                  run(*state);
               } catch (const Failure &failure) {
-                  if (!stopped_)
-                      failure_(failure.text);
+                  if (const auto report = state->callback(&State::failure))
+                      report(failure.text);
               }
           })
     {
     }
-    void setBitrate(int rate) override { requestedRate_ = rate; }
-    void refresh() override { refresh_ = true; }
+    void setBitrate(int rate) override { state_->requestedRate = rate; }
+    void refresh() override { state_->refresh = true; }
 
     void inputActivity() override
     {
-        responsiveUntil_.store(videoClockUs() + 110000, std::memory_order_relaxed);
+        state_->responsiveUntil.store(videoClockUs() + 110000, std::memory_order_relaxed);
     }
     ~WinCapture() override
     {
-        stopped_ = true;
-        if (thread_.joinable())
+        state_->stopped.store(true, std::memory_order_release);
+        std::unique_lock lock(state_->mutex);
+        state_->output = {};
+        state_->failure = {};
+        state_->cursorUnavailable = {};
+        state_->frameRateFallback = {};
+        state_->lockScreenActive = {};
+        const bool finished = state_->doneCv.wait_for(lock, std::chrono::milliseconds(150),
+                                                      [&] { return state_->finished; });
+        lock.unlock();
+        if (finished)
             thread_.join();
+        else
+            thread_.detach();
     }
 };
+
+class ConsoleLockCapture final : public DesktopCapture
+{
+    struct Callbacks {
+        std::mutex mutex;
+        bool enabled = true;
+    };
+    const std::shared_ptr<Callbacks> callbacks_ = std::make_shared<Callbacks>();
+    WinCapture capture_;
+
+  public:
+    ConsoleLockCapture(EncodedFrame output, MediaError error, quint64 display, VideoQuality quality,
+                       VideoCodec codec, VideoChroma chroma, std::function<bool()> active)
+        : capture_([callbacks = callbacks_, output = std::move(output)](QByteArray frame, quint32 stamp, bool key) {
+              const std::lock_guard lock(callbacks->mutex);
+              if (callbacks->enabled && output)
+                  output(std::move(frame), stamp, key);
+          }, [callbacks = callbacks_, error = std::move(error)](QString reason) {
+              const std::lock_guard lock(callbacks->mutex);
+              if (callbacks->enabled && error)
+                  error(std::move(reason));
+          }, display, quality, true, {}, videoFps, {}, codec, chroma,
+          [callbacks = callbacks_, active = std::move(active)] {
+              const std::lock_guard lock(callbacks->mutex);
+              return callbacks->enabled && active && active();
+          })
+    {
+    }
+
+    ~ConsoleLockCapture() override
+    {
+        // 独立的锁屏服务进程先等在途的管道回调退出，再销毁回调所访问的连接。
+        const std::lock_guard lock(callbacks_->mutex);
+        callbacks_->enabled = false;
+    }
+
+    void refresh() override { capture_.refresh(); }
+    void inputActivity() override { capture_.inputActivity(); }
+    void setBitrate(int rate) override { capture_.setBitrate(rate); }
+};
+
 void decoderOutput(Transform &decoder, VideoCodec codec, VideoChroma chroma)
 {
     for (DWORD i = 0;; ++i) {
@@ -1686,7 +1787,7 @@ std::unique_ptr<DesktopCapture> captureConsoleLock(EncodedFrame output, MediaErr
                                                   VideoQuality quality, VideoCodec codec, VideoChroma chroma,
                                                   std::function<bool()> active)
 {
-    return std::make_unique<WinCapture>(std::move(output), std::move(error), display, quality, true,
-                                        nullptr, videoFps, nullptr, codec, chroma, std::move(active));
+    return std::make_unique<ConsoleLockCapture>(std::move(output), std::move(error), display, quality,
+                                                codec, chroma, std::move(active));
 }
 } // namespace wwmm

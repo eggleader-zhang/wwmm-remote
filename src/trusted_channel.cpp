@@ -8,6 +8,36 @@
 
 namespace wwmm
 {
+namespace {
+bool isCertificateRejection()
+{
+    const auto error = ERR_peek_last_error();
+    if (ERR_GET_LIB(error) != ERR_LIB_SSL)
+        return false;
+    switch (ERR_GET_REASON(error)) {
+    case SSL_R_CERTIFICATE_VERIFY_FAILED:
+    case SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_NO_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_BAD_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_UNSUPPORTED_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_REVOKED:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_EXPIRED:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_UNKNOWN:
+    case SSL_R_TLSV1_ALERT_UNKNOWN_CA:
+    case SSL_R_TLSV1_ALERT_ACCESS_DENIED:
+#ifdef SSL_R_TLSV1_ALERT_CERTIFICATE_REQUIRED
+    case SSL_R_TLSV1_ALERT_CERTIFICATE_REQUIRED:
+#endif
+#ifdef SSL_R_INVALID_RAW_PUBLIC_KEY
+    case SSL_R_INVALID_RAW_PUBLIC_KEY:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+}
+
 TrustedChannel::TrustedChannel(QTcpSocket *socket, DeviceStore &store, QByteArray expected, QObject *parent,
                                Mode mode)
     : QObject(parent), socket_(socket), store_(store), expected_(std::move(expected)), mode_(mode)
@@ -37,6 +67,8 @@ ssl_verify_result_t TrustedChannel::verify(SSL *ssl, uint8_t *alert)
     if (!self || !key || EVP_PKEY_id(key) != EVP_PKEY_ED25519 ||
         !EVP_PKEY_get_raw_public_key(key, reinterpret_cast<uint8_t *>(raw.data()), &size) || size != 32 ||
         !self->store_.peers().contains(raw) || (!self->expected_.isEmpty() && raw != self->expected_)) {
+        if (self)
+            self->authRejected_ = true;
         *alert = SSL_AD_ACCESS_DENIED;
         return ssl_verify_invalid;
     }
@@ -104,13 +136,15 @@ void TrustedChannel::pump()
         ERR_clear_error();
         int ret = SSL_do_handshake(tls_.get());
         auto err = SSL_get_error(tls_.get(), ret);
-        if (!flush())
-            return stop(tr("桌面连接中断。"), true);
-        if (ret != 1) {
-            if (err != SSL_ERROR_WANT_READ)
-                stop(tr("双方设备身份验证失败，请检查配对记录。"));
-            return;
+        if (ret != 1 && err != SSL_ERROR_WANT_READ) {
+            if (authRejected_ || isCertificateRejection())
+                return stop(tr("双方设备身份验证失败，请检查配对记录。"));
+            return stop(tr("桌面连接已断开。"), true);
         }
+        if (!flush())
+            return stop(tr("桌面连接已断开。"), true);
+        if (ret != 1)
+            return;
         if (peer_.isEmpty() || !store_.peers().contains(peer_))
             return stop(tr("设备信任已撤销。"));
         ready_ = true;
@@ -123,8 +157,10 @@ void TrustedChannel::pump()
         ERR_clear_error();
         int n = SSL_read(tls_.get(), buf, sizeof(buf));
         if (n <= 0) {
+            // TLS 1.3 客户端可能在本地握手完成后才收到服务端拒绝。
             if (SSL_get_error(tls_.get(), n) != SSL_ERROR_WANT_READ)
-                stop(tr("桌面连接已关闭。"));
+                stop(isCertificateRejection() ? tr("双方设备身份验证失败，请检查配对记录。")
+                                              : tr("桌面连接已关闭。"));
             return;
         }
         clear_.append(buf, n);
@@ -204,6 +240,9 @@ void TrustedChannel::stop(const QString &reason, bool transportLost)
         return;
     ended_ = true;
     socket_->disconnect(this);
+    // 本端拒绝时先发送 TLS 告警，避免对端只收到 TCP 断开。
+    if (authRejected_ && flush())
+        socket_->flush();
     socket_->abort();
     emit closed(reason, transportLost);
 }

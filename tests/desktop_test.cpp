@@ -44,6 +44,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -333,23 +334,38 @@ struct TestDesktopPlayer final : DesktopPlayer {
 };
 
 struct DesktopTransportTest final : VideoLink {
+    static std::unique_ptr<ConsoleBridge> makeBridge(const QString &endpoint,
+                                                     std::function<bool(qintptr, QString *)> verify,
+                                                     std::function<void()> changed)
+    {
+        return std::unique_ptr<ConsoleBridge>(new ConsoleBridge(DesktopOS::macOS, true, VirtualDisplayMode::AutoWhenEmpty,
+            {1920,1080}, std::move(changed), endpoint, std::move(verify)));
+    }
+
+#ifdef Q_OS_UNIX
+    static bool connectLocalBridge(ConsoleBridge &client, QLocalSocket &server)
+    {
+        SocketPair stream;
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) != 0) return false;
+        if (!server.setSocketDescriptor(stream.fd[0])) return false;
+        stream.fd[0] = -1;
+        if (!client.socket_.setSocketDescriptor(stream.fd[1])) return false;
+        stream.fd[1] = -1;
+        // 接管已连接的套接字只会通知状态变化，这里触发桥接层的连接校验。
+        emit client.socket_.connected();
+        return true;
+    }
+#endif
+
     static std::unique_ptr<ConsoleBridge> mockBridge(std::unique_ptr<QLocalSocket> &server,
                                                      std::function<bool(qintptr, QString *)> verify,
                                                      std::function<void()> changed)
     {
         const auto endpoint = QStringLiteral("wwmm-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        auto client = std::unique_ptr<ConsoleBridge>(new ConsoleBridge(DesktopOS::macOS, true, VirtualDisplayMode::AutoWhenEmpty,
-            {1920,1080}, std::move(changed), endpoint, std::move(verify)));
+        auto client = makeBridge(endpoint, std::move(verify), std::move(changed));
 #ifdef Q_OS_UNIX
-        SocketPair stream;
-        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) != 0) return {};
         server = std::make_unique<QLocalSocket>();
-        if (!server->setSocketDescriptor(stream.fd[0])) return {};
-        stream.fd[0] = -1;
-        if (!client->socket_.setSocketDescriptor(stream.fd[1])) return {};
-        stream.fd[1] = -1;
-        // 接管已连接的套接字只会通知状态变化，这里触发桥接层的连接校验。
-        emit client->socket_.connected();
+        if (!connectLocalBridge(*client, *server)) return {};
 #else
         QLocalServer local;
         if (!local.listen(endpoint)) return {};
@@ -397,6 +413,8 @@ struct DesktopTransportTest final : VideoLink {
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
     static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
+    static bool signInDisplay(const DesktopSession &s) { return s.signInDisplay_; }
+    static QElapsedTimer &screenTransition(DesktopSession &s) { return s.screenTransition_; }
     static VideoQuality hardwareLimit(const DesktopSession &s) { return s.hardwareLimit_; }
 
     static void startTestPlayer(DesktopControls &controls)
@@ -465,9 +483,9 @@ struct DesktopTransportTest final : VideoLink {
         }
     };
     static void startLocalViewer(DesktopSession &s, QTcpSocket *socket, const LanAddress &link, const QByteArray &peer,
-                                 int version = 19, bool withInput = true)
+                                 int version = 19, bool withInput = true, DesktopOS peerOS = localOS())
     {
-        s.setPeerProtocol(localOS(), version, withInput);
+        s.setPeerProtocol(peerOS, version, withInput);
         s.attach(socket, link, peer, withInput);
         s.startControl();
     }
@@ -489,6 +507,37 @@ struct DesktopTransportTest final : VideoLink {
         });
     }
 #endif
+
+    static bool tcpPair(std::unique_ptr<QTcpSocket> &client, std::unique_ptr<QTcpSocket> &server)
+    {
+        QTcpServer listener;
+        if (listener.listen(QHostAddress::LocalHost, 0)) {
+            client = std::make_unique<QTcpSocket>();
+            client->connectToHost(QHostAddress::LocalHost, listener.serverPort());
+            if (!QTest::qWaitFor([&] {
+                    return client->state() == QAbstractSocket::ConnectedState && listener.hasPendingConnections();
+                }))
+                return false;
+            server.reset(listener.nextPendingConnection());
+            server->setParent(nullptr);
+            return true;
+        }
+#ifdef Q_OS_UNIX
+        // 回环监听受限时使用已连接的本地套接字，TLS 握手仍走生产代码。
+        SocketPair stream;
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, stream.fd) != 0)
+            return false;
+        auto sender = std::make_unique<LocalSocket>();
+        auto receiver = std::make_unique<LocalSocket>();
+        if (!sender->adopt(stream.fd[0]) || !receiver->adopt(stream.fd[1]))
+            return false;
+        client = std::move(sender);
+        server = std::move(receiver);
+        return true;
+#else
+        return false;
+#endif
+    }
 
     static bool startViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput,
                             bool exchangeVideo = false)
@@ -516,7 +565,7 @@ struct DesktopTransportTest final : VideoLink {
             };
             factory(viewer.session, media);
             factory(host.session, media);
-            startLocalViewer(viewer.session, client, peer.link, peer.key, version, withInput);
+            startLocalViewer(viewer.session, client, peer.link, peer.key, version, withInput, peer.os);
             if (!QTest::qWaitFor([&] { return server->bytesAvailable() >= 4; }) || server->read(4) != "WMV3")
                 return false;
             emit host.probe.desktopRequested(server, peer.link);
@@ -665,6 +714,87 @@ class DesktopTest final : public QObject
 {
     Q_OBJECT
   private slots:
+    void heartbeatTimeout_data()
+    {
+        QTest::addColumn<bool>("interactive");
+        QTest::addColumn<int>("scope");
+        QTest::addColumn<bool>("screenTransition");
+        QTest::addColumn<qint64>("expectedMs");
+        const int direct = int(NetworkScope::DirectLinkOnly), routed = int(NetworkScope::PrivateRouted);
+        QTest::newRow("direct-interactive") << true << direct << false << qint64(4500);
+        QTest::newRow("routed-interactive") << true << routed << false << qint64(14000);
+        QTest::newRow("read-only") << false << direct << false << qint64(14000);
+        QTest::newRow("screen-transition") << true << direct << true << qint64(14000);
+    }
+
+    void heartbeatTimeout()
+    {
+        QFETCH(bool, interactive);
+        QFETCH(int, scope);
+        QFETCH(bool, screenTransition);
+        QFETCH(qint64, expectedMs);
+        QCOMPARE(DesktopSession::heartbeatTimeoutMs(interactive, NetworkScope(scope), screenTransition), expectedMs);
+    }
+
+    void trustedChannelHandshakeDisconnect_data()
+    {
+        QTest::addColumn<bool>("closeNotify");
+        QTest::newRow("tcp-eof") << false;
+        QTest::newRow("tls-close-notify") << true;
+    }
+
+    void trustedChannelHandshakeDisconnect()
+    {
+        QFETCH(bool, closeNotify);
+        Node node(QList<LanAddress>{});
+        std::unique_ptr<QTcpSocket> peer, socket;
+        QVERIFY(DesktopTransportTest::tcpPair(peer, socket));
+        TrustedChannel channel(socket.release(), node.store, {}, nullptr, TrustedChannel::Mode::DataServer);
+        QSignalSpy closed(&channel, &TrustedChannel::closed);
+        QSignalSpy authenticated(&channel, &TrustedChannel::authenticated);
+        channel.start();
+        if (closeNotify) {
+            // 对端在握手尚未完成时发送 TLS close_notify。
+            const auto alert = QByteArray::fromHex("15030300020100");
+            QCOMPARE(peer->write(alert), qint64(alert.size()));
+        } else {
+            peer->disconnectFromHost();
+        }
+        QTRY_COMPARE(closed.size(), 1);
+        QCOMPARE(closed.first().at(0).toString(), TrustedChannel::tr("桌面连接已断开。"));
+        QVERIFY(closed.first().at(1).toBool());
+        QVERIFY(authenticated.isEmpty());
+    }
+
+    void trustedChannelRejectsUntrustedKey_data()
+    {
+        QTest::addColumn<bool>("serverTrustsClient");
+        QTest::newRow("client-rejects-server") << true;
+        QTest::newRow("server-rejects-client") << false;
+    }
+
+    void trustedChannelRejectsUntrustedKey()
+    {
+        QFETCH(bool, serverTrustsClient);
+        Node viewer(QList<LanAddress>{}), host(QList<LanAddress>{});
+        if (serverTrustsClient)
+            host.trust(viewer);
+        else
+            viewer.trust(host);
+        std::unique_ptr<QTcpSocket> client, server;
+        QVERIFY(DesktopTransportTest::tcpPair(client, server));
+        TrustedChannel sender(client.release(), viewer.store, host.store.publicKey(), nullptr, TrustedChannel::Mode::DataClient);
+        TrustedChannel receiver(server.release(), host.store, {}, nullptr, TrustedChannel::Mode::DataServer);
+        QSignalSpy senderClosed(&sender, &TrustedChannel::closed), receiverClosed(&receiver, &TrustedChannel::closed);
+        receiver.start();
+        sender.start();
+        for (const auto *closed : {&senderClosed, &receiverClosed}) {
+            QTRY_COMPARE(closed->size(), 1);
+            QCOMPARE(closed->first().at(0).toString(), TrustedChannel::tr("双方设备身份验证失败，请检查配对记录。"));
+            QVERIFY(!closed->first().at(1).toBool());
+        }
+    }
+
     void windowsConsoleHandoff_data()
     {
         QTest::addColumn<int>("source");
@@ -687,19 +817,18 @@ class DesktopTest final : public QObject
         host.trust(viewer);
         QString error;
         QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), true, error));
-        auto peer = host.target();
+        auto peer = host.target(true);
         peer.os = DesktopOS::windows;
         peer.desktop = DesktopAccess::Control;
         peer.initialMediaPrefs = true;
-        viewer.session.view(peer, true);
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 22, true, true));
         QTRY_COMPARE(host.session.state(), DesktopSession::Sharing);
         QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
         QCOMPARE(host.session.peerOS(), DesktopOS(source));
         QCOMPARE(viewer.session.peerOS(), DesktopOS::windows);
         QVERIFY(host.session.authorizedForLockScreen());
 
-        // All displays, both session transitions and input sinks are fixtures.
-        // Only the production paired WWMM channel runs on the loopback interface.
+        // 用模拟显示器和键鼠验证已配对设备在锁屏切换时的会话行为。
         QList<DesktopDisplay> outputs{{41, "UU", {1600,900}, true, "uu", DisplayOutput::OtherVirtual},
                                      {42, "WinDisc", {1024,768}, false, "rdp", DisplayOutput::Remote}};
         for (int i = 0; i < physicalCount; ++i)
@@ -714,6 +843,10 @@ class DesktopTest final : public QObject
         const auto initial = plan.screens.first().id;
         host.session.updateHostDisplays(plan.screens);
         QTRY_COMPARE(viewer.session.displayId(), initial);
+        auto &hostTransition = DesktopTransportTest::screenTransition(host.session);
+        auto &viewerTransition = DesktopTransportTest::screenTransition(viewer.session);
+        QVERIFY(!hostTransition.isValid());
+        QVERIFY(!viewerTransition.isValid());
         const auto picture = fixture();
         QVERIFY(!picture.isEmpty());
         QSignalSpy frames(&viewer.session, &DesktopSession::frame);
@@ -733,17 +866,29 @@ class DesktopTest final : public QObject
         const auto selected = viewer.session.displayId();
         QCOMPARE(hostDesktop(WindowsSessionState::Disconnected), HostDesktop::Lock);
         host.session.setHostScreenLocked(true);
+        QVERIFY(hostTransition.isValid());
         QVERIFY(!host.session.dataLink().ready());
         host.session.updateHostDisplays({{UINT64_MAX, "Windows lock", {1280,720}, true, {}, DisplayOutput::SignIn}});
         QTRY_COMPARE(viewer.session.displayId(), UINT64_MAX);
+        QVERIFY(DesktopTransportTest::signInDisplay(viewer.session));
+        QVERIFY(viewerTransition.isValid());
         present();
         QSignalSpy input(&host.session, &DesktopSession::inputReceived);
         viewer.session.sendInput(keyEvent(InputKind::KeyDown, 4, 0, 'A'));
         QTRY_VERIFY(!input.isEmpty());
         QCOMPARE(hostDesktop(WindowsSessionState::Unlocked), HostDesktop::User);
+        hostTransition.invalidate();
+        viewerTransition.invalidate();
+        QSignalSpy controlFrames(DesktopTransportTest::control(viewer.session), &TrustedChannel::message);
         host.session.setHostScreenLocked(false);
+        QVERIFY(hostTransition.isValid());
         host.session.updateHostDisplays(plan.screens);
         QTRY_COMPARE(viewer.session.displayId(), selected);
+        QVERIFY(!DesktopTransportTest::signInDisplay(viewer.session));
+        QVERIFY(viewerTransition.isValid());
+        QVERIFY(std::any_of(controlFrames.cbegin(), controlFrames.cend(), [](const auto &args) {
+            return args.first().toByteArray() == "K";
+        }));
         QCOMPARE(viewer.session.state(), DesktopSession::Viewing);
         present();
         QVERIFY(host.store.setDirectAccess(viewer.store.publicKey(), false, error));
@@ -770,7 +915,7 @@ class DesktopTest final : public QObject
 #ifdef Q_OS_WIN
         QString invalidPipeDetail = QStringLiteral("旧诊断");
         QVERIFY(!authenticConsoleWorker(-1, &invalidPipeDetail));
-        QVERIFY(invalidPipeDetail.startsWith(QStringLiteral("pipe:")));
+        QCOMPARE(invalidPipeDetail, QStringLiteral("pipe:invalid"));
 #endif
         std::unique_ptr<QLocalSocket> server;
         int changes = 0;
@@ -836,6 +981,71 @@ class DesktopTest final : public QObject
         auto unspecified = DesktopTransportTest::mockBridge(server, [](qintptr, QString *) { return false; }, {});
         QVERIFY(unspecified);
         QTRY_COMPARE(unspecified->error(), QStringLiteral("Windows 会话服务身份校验失败。"));
+    }
+
+    void windowsConsolePipeRetriesTransientVerifyErrors_data()
+    {
+        QTest::addColumn<QString>("detail");
+        QTest::newRow("invalid-pipe") << QStringLiteral("pipe:invalid");
+        QTest::newRow("not-connected") << QStringLiteral("pipe:233");
+        QTest::newRow("no-data") << QStringLiteral("pipe:232");
+        QTest::newRow("worker-exited") << QStringLiteral("open:87");
+    }
+
+    void windowsConsolePipeRetriesTransientVerifyErrors()
+    {
+        QFETCH(QString, detail);
+        QLocalServer server;
+        const auto endpoint = QStringLiteral("wwmm-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const bool listening = server.listen(endpoint);
+#ifndef Q_OS_UNIX
+        QVERIFY2(listening, qPrintable(server.errorString()));
+#endif
+        int attempts = 0, changes = 0;
+        auto bridge = DesktopTransportTest::makeBridge(endpoint, [&](qintptr, QString *reason) {
+            if (++attempts != 1)
+                return true;
+            *reason = detail;
+            return false;
+        }, [&] { ++changes; });
+        const auto connectBridge = [&]() -> std::unique_ptr<QLocalSocket> {
+            bridge->poll();
+#ifdef Q_OS_UNIX
+            if (!listening) {
+                // 无法监听本地套接字的沙箱仍可把新连接交给桥接层验证。
+                auto socket = std::make_unique<QLocalSocket>();
+                if (!DesktopTransportTest::connectLocalBridge(*bridge, *socket)) return {};
+                return socket;
+            }
+#endif
+            if (!QTest::qWaitFor([&] { return server.hasPendingConnections(); })) return {};
+            return std::unique_ptr<QLocalSocket>(server.nextPendingConnection());
+        };
+
+        auto first = connectBridge();
+        QVERIFY(first);
+        QTRY_COMPARE(attempts, 1);
+        QTRY_COMPARE(first->state(), QLocalSocket::UnconnectedState);
+        QCOMPARE(first->bytesAvailable(), 0);
+        QVERIFY(bridge->error().isEmpty());
+        QCOMPARE(changes, 0);
+
+        auto second = connectBridge();
+        QVERIFY(second);
+        QTRY_COMPARE(attempts, 2);
+        QTRY_COMPARE(second->bytesAvailable(), 12);
+        QCOMPARE(second->readAll()[4], 'H');
+        QByteArray dimensions(4, '\0');
+        qToBigEndian(quint16(1280), dimensions.data());
+        qToBigEndian(quint16(720), dimensions.data() + 2);
+        second->write(consolePacket('D', dimensions));
+        QTRY_COMPARE(bridge->size(), QSize(1280, 720));
+        QCOMPARE(changes, 1);
+        bridge->send('R');
+        const auto refresh = consolePacket('R');
+        QTRY_COMPARE(second->bytesAvailable(), refresh.size());
+        QCOMPARE(second->readAll(), refresh);
+        QVERIFY(bridge->error().isEmpty());
     }
 
     void windowsMonitorHotplug()
@@ -1044,24 +1254,36 @@ class DesktopTest final : public QObject
         QVERIFY(screen != displays.end());
         const auto expected = desktopSize(screen->pixels);
 
-        // Reopen WGC on a fresh capture thread, as happens when the viewer reconnects.
-        for (bool cursor : {true, false, false}) {
-            QSize picture;
+        struct CaptureResult {
             QSemaphore ready;
-            auto capture = captureDesktop([&](QByteArray frame, quint32, bool key) {
-                if (key) {
-                    picture = videoPictureSize(frame, VideoCodec::H264);
-                    ready.release();
+            std::atomic_bool reported{false};
+            QSize picture;
+            QString error;
+        };
+        // 每次用新的采集线程重新打开 WGC，模拟查看端重连。
+        for (bool cursor : {true, false, false}) {
+            auto result = std::make_shared<CaptureResult>();
+            auto capture = captureDesktop([result](QByteArray frame, quint32, bool key) {
+                if (key && !result->reported.exchange(true)) {
+                    result->picture = videoPictureSize(frame, VideoCodec::H264);
+                    result->ready.release();
                 }
-            }, [&](QString failure) { error = std::move(failure); ready.release(); },
+            }, [result](QString failure) {
+                if (!result->reported.exchange(true)) {
+                    result->error = std::move(failure);
+                    result->ready.release();
+                }
+            },
                 id, VideoQuality::FullHD, cursor, {}, 30);
             QElapsedTimer deadline;
             deadline.start();
-            while (!ready.tryAcquire(1, 100) && !deadline.hasExpired(5000))
+            bool completed;
+            while (!(completed = result->ready.tryAcquire(1, 100)) && !deadline.hasExpired(5000))
                 capture->refresh();
             capture.reset();
-            QVERIFY2(error.isEmpty(), qPrintable(error));
-            QCOMPARE(picture, expected);
+            QVERIFY(completed);
+            QVERIFY2(result->error.isEmpty(), qPrintable(result->error));
+            QCOMPARE(result->picture, expected);
         }
     }
 #endif

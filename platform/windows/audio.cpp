@@ -11,9 +11,15 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 
 namespace wwmm {
 namespace {
@@ -158,17 +164,36 @@ class MixReader {
     }
 };
 
-class WindowsSound final : public NativeAudio {
-    Handle stop_;
+class WasapiAudio final : public NativeAudio {
+    struct State {
+        const bool capture;
+        const std::shared_ptr<AudioStream> pipe;
+        const Handle stop, audio;
+        std::atomic_bool stopped{false};
+        std::mutex mutex;
+        std::condition_variable doneCv;
+        bool finished = false;
+        std::function<void(QString)> failed;
+
+        State(bool capture, std::shared_ptr<AudioStream> pipe, std::function<void(QString)> failed)
+            : capture(capture), pipe(std::move(pipe)), failed(std::move(failed))
+        {
+        }
+    };
+
+    const std::shared_ptr<State> state_;
     std::thread thread_;
 
-    void run(bool capture, AudioStream &pipe)
+    static void run(const State &state)
     {
+        if (state.stopped.load(std::memory_order_acquire))
+            return;
         Apartment apartment;
         check(apartment.result);
-        Handle audio;
-        if (!stop_.value || !audio.value)
+        if (!state.stop.value || !state.audio.value)
             throw AudioFailure{E_OUTOFMEMORY};
+        const bool capture = state.capture;
+        auto &pipe = *state.pipe;
         ComPtr<IMMDeviceEnumerator> devices;
         ComPtr<IMMDevice> endpoint;
         ComPtr<IAudioClient> client;
@@ -192,7 +217,7 @@ class WindowsSound final : public NativeAudio {
             flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 300000, 0, capture ? mix.format : &playback,
                                  nullptr));
-        check(client->SetEventHandle(audio.value));
+        check(client->SetEventHandle(state.audio.value));
         ComPtr<IAudioCaptureClient> input;
         ComPtr<IAudioRenderClient> output;
         std::unique_ptr<MixReader> reader;
@@ -207,17 +232,19 @@ class WindowsSound final : public NativeAudio {
             check(output->GetBuffer(capacity, &p));
             check(output->ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT));
         }
+        if (state.stopped.load(std::memory_order_acquire))
+            return;
         check(client->Start());
         const auto stopClient = qScopeGuard([&] { client->Stop(); });
-        HANDLE events[] = {stop_.value, audio.value};
-        for (;;) {
+        const HANDLE events[] = {state.stop.value, state.audio.value};
+        while (!state.stopped.load(std::memory_order_acquire)) {
             const DWORD event = WaitForMultipleObjects(2, events, FALSE, 1000);
-            if (event == WAIT_OBJECT_0)
+            if (event == WAIT_OBJECT_0 || state.stopped.load(std::memory_order_acquire))
                 break;
             if (event != WAIT_OBJECT_0 + 1 && event != WAIT_TIMEOUT)
                 throw AudioFailure{E_FAIL};
             if (capture) {
-                for (;;) {
+                while (!state.stopped.load(std::memory_order_acquire)) {
                     BYTE *p = nullptr;
                     UINT32 n = 0;
                     DWORD flags = 0;
@@ -225,10 +252,9 @@ class WindowsSound final : public NativeAudio {
                     if (hr == AUDCLNT_S_BUFFER_EMPTY)
                         break;
                     check(hr);
-                    reader->push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : p, n);
+                    if (!state.stopped.load(std::memory_order_acquire))
+                        reader->push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : p, n);
                     check(input->ReleaseBuffer(n));
-                    if (WaitForSingleObject(stop_.value, 0) == WAIT_OBJECT_0)
-                        return;
                 }
             } else {
                 UINT32 padding = 0;
@@ -238,31 +264,55 @@ class WindowsSound final : public NativeAudio {
                 const auto frames = capacity - padding;
                 BYTE *p = nullptr;
                 check(output->GetBuffer(frames, &p));
-                pipe.render(reinterpret_cast<float *>(p), int(frames));
-                check(output->ReleaseBuffer(frames, 0));
+                const bool stopped = state.stopped.load(std::memory_order_acquire);
+                if (!stopped)
+                    pipe.render(reinterpret_cast<float *>(p), int(frames));
+                check(output->ReleaseBuffer(frames, stopped ? AUDCLNT_BUFFERFLAGS_SILENT : 0));
             }
         }
     }
 
   public:
-    WindowsSound(bool capture, std::shared_ptr<AudioStream> pipe, std::function<void(QString)> failed)
-        : thread_([this, capture, pipe = std::move(pipe), failed = std::move(failed)] {
+    WasapiAudio(bool capture, std::shared_ptr<AudioStream> pipe, std::function<void(QString)> failed)
+        : state_(std::make_shared<State>(capture, std::move(pipe), std::move(failed))),
+          thread_([state = state_] {
+              const auto done = qScopeGuard([&state] {
+                  {
+                      const std::lock_guard lock(state->mutex);
+                      state->finished = true;
+                  }
+                  state->doneCv.notify_all();
+              });
               try {
-                  run(capture, *pipe);
+                  run(*state);
               } catch (const AudioFailure &e) {
-                  failed(
-                      QStringLiteral("系统声音设备不可用（0x%1）。").arg(quint32(e.code), 8, 16, QChar('0')));
+                  std::function<void(QString)> report;
+                  {
+                      const std::lock_guard lock(state->mutex);
+                      if (!state->stopped.load(std::memory_order_acquire))
+                          report = state->failed;
+                  }
+                  if (report)
+                      report(QStringLiteral("系统声音设备不可用（0x%1）。").arg(quint32(e.code), 8, 16, QChar('0')));
               }
           })
     {
     }
 
-    ~WindowsSound() override
+    ~WasapiAudio() override
     {
-        if (stop_.value)
-            SetEvent(stop_.value);
-        if (thread_.joinable())
+        state_->stopped.store(true, std::memory_order_release);
+        if (state_->stop.value)
+            SetEvent(state_->stop.value);
+        std::unique_lock lock(state_->mutex);
+        state_->failed = {};
+        const bool finished = state_->doneCv.wait_for(lock, std::chrono::milliseconds(150),
+                                                      [&] { return state_->finished; });
+        lock.unlock();
+        if (finished)
             thread_.join();
+        else
+            thread_.detach();
     }
 };
 } // namespace
@@ -270,6 +320,6 @@ class WindowsSound final : public NativeAudio {
 std::unique_ptr<NativeAudio> openSystemAudio(bool capture, std::shared_ptr<AudioStream> pipe,
                                              std::function<void(QString)> failed)
 {
-    return std::make_unique<WindowsSound>(capture, std::move(pipe), std::move(failed));
+    return std::make_unique<WasapiAudio>(capture, std::move(pipe), std::move(failed));
 }
 } // namespace wwmm

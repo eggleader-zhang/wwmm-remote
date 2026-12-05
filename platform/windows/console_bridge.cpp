@@ -4,6 +4,16 @@
 #include <QtEndian>
 
 namespace wwmm {
+namespace {
+constexpr qint64 consoleConnectTimeoutMs = 9000;
+
+bool isTransientConsoleVerifyFailure(const QString &detail)
+{
+    return detail == QStringLiteral("pipe:invalid") || detail == QStringLiteral("pipe:233") ||
+           detail == QStringLiteral("pipe:232") || detail == QStringLiteral("open:87");
+}
+}
+
 ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
                              std::function<void()> changed)
     : ConsoleBridge(source, control, mode, requested, std::move(changed), consolePipeName, authenticConsoleWorker) {}
@@ -22,6 +32,10 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
     connect(&socket_, &QLocalSocket::connected, this, [this] {
         QString detail;
         if (!verify_(socket_.socketDescriptor(), &detail)) {
+            if (isTransientConsoleVerifyFailure(detail) && started_.elapsed() <= consoleConnectTimeoutMs) {
+                socket_.abort();
+                return;
+            }
             error_ = detail.isEmpty() ? tr("Windows 会话服务身份校验失败。")
                                       : tr("Windows 会话服务身份校验失败（%1）。").arg(detail);
             socket_.abort();
@@ -52,7 +66,7 @@ ConsoleBridge::~ConsoleBridge()
 void ConsoleBridge::poll()
 {
     if (!error_.isEmpty()) return;
-    if (!size_.isValid() && started_.elapsed() > 9000) {
+    if (!size_.isValid() && started_.elapsed() > consoleConnectTimeoutMs) {
         error_ = tr("无法接入运行 WWMM 的 Windows 会话。请检查被控端的 WWMM Remote Host 服务及当前登录的用户。");
         return;
     }

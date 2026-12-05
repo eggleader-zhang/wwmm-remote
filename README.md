@@ -183,6 +183,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 完整更新日志见 [`docs/releases/`](docs/releases/) 目录：
 
+- [v2.7.2](docs/releases/v2.7.2.md) 改善跨网段和锁屏切换时的远控稳定性，修复 Windows 采集退出卡顿和 macOS 退出菜单频繁刷新。
 - [v2.7.1](docs/releases/v2.7.1.md) 私有跨网段连接使用系统路由，改善 Surge 和 VPN 下的媒体连接，优化 macOS `⌘Q` 和按地址配对提示。
 - [v2.7.0](docs/releases/v2.7.0.md) 支持 EasyTier、Tailscale、WireGuard 等私有组网和跨网段连接，可按 IP 配对、保存地址直连和断线重连。
 - [v2.6.4](docs/releases/v2.6.4.md) 修复 macOS 查看端在虚拟屏上无法确认首帧和使用键鼠的问题，Windows 查看端缺少硬解时可自动切换到 H.264 软件播放。

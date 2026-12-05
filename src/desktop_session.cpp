@@ -8,12 +8,16 @@
 #include <QtConcurrentRun>
 #include <QtEndian>
 #include <atomic>
+#include <cstdint>
 #include <openssl/mem.h>
 
 namespace wwmm {
 namespace {
 constexpr int stillFrameMs = 140;
 constexpr int pendingSendLimit = 3;
+constexpr int screenTransitionMs = 15000;
+// 显示器列表只传输 ID，Windows 锁屏使用保留的 lockDisplayId。
+constexpr quint64 signInDisplayId = UINT64_MAX;
 
 QByteArray portMessage(char op, quint16 port)
 {
@@ -230,6 +234,14 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     cursorSendTimer_.setInterval(5);
     connect(&cursorSendTimer_, &QTimer::timeout, this, &DesktopSession::flushCursorShape);
     connect(this, &DesktopSession::displaySwitched, this, [this](bool formatOnly) {
+        const bool signIn = state_ == Viewing ? display_ == signInDisplayId
+            : std::any_of(displays_.cbegin(), displays_.cend(), [this](const DesktopDisplay &d) {
+                return d.id == display_ && d.output == DisplayOutput::SignIn;
+            });
+        if (signInDisplay_ != signIn) {
+            signInDisplay_ = signIn;
+            screenTransition_.start();
+        }
         if (state_ == Sharing && network_)
             network_->restartFrames(true);
         if (!formatOnly)
@@ -831,11 +843,17 @@ void DesktopSession::setHostScreenLocked(bool locked)
 {
     if (state_ != Sharing || hostScreenLocked_ == locked) return;
     hostScreenLocked_ = locked;
+    screenTransition_.start();
     if (locked) {
         data_.reset();
         afterPaste_.clear();
         imagePaste_.reset();
     } else {
+        if (control_) {
+            if (!control_->send("K"))
+                return interrupt(tr("桌面连接已断开。"));
+            keepalive_.restart();
+        }
         offerHostData();
     }
 }
@@ -1090,6 +1108,11 @@ void DesktopSession::refreshVideo()
         QMetaObject::invokeMethod(network_->link, &VideoLink::requestKeyframe, Qt::QueuedConnection);
 }
 
+qint64 DesktopSession::heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition)
+{
+    return interactive && scope == NetworkScope::DirectLinkOnly && !screenTransition ? 4500 : 14000;
+}
+
 void DesktopSession::check()
 {
     if (usingDirectAccess_ && !store_.allowsDirectAccess(selected_))
@@ -1106,7 +1129,9 @@ void DesktopSession::check()
         return stop(tr("本次桌面请求已超时。"));
     if (state_ == Connecting)
         return;
-    if (lastSeen_.elapsed() > (interactive_ ? 4500 : 14000))
+    const bool screenTransition = hostScreenLocked_ || signInDisplay_ ||
+                                  (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
+    if (lastSeen_.elapsed() > heartbeatTimeoutMs(interactive_, probe_.scope(), screenTransition))
         return interrupt(tr("局域网桌面连接已超时。"));
     if (keepalive_.elapsed() >= (interactive_ ? 900 : 2500)) {
         if (!control_->send("K"))
@@ -1179,7 +1204,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     imagePaste_.reset();
     afterPaste_.clear();
     resetCursorShapes();
-    hostScreenLocked_ = false;
+    hostScreenLocked_ = signInDisplay_ = false;
+    screenTransition_.invalidate();
     data_.reset();
     displays_.clear();
     announced_.clear();

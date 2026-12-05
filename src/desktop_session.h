@@ -44,6 +44,7 @@ class DesktopSession final : public QObject {
 
     State state() const { return state_; }
     void setHostScreenLocked(bool locked);
+    static qint64 heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition);
     bool authorizedForLockScreen() const { return state_ == Sharing && store_.allowsDirectAccess(selected_); }
     bool canInstallUpdate() const { return state_ == Idle && !control_ && data_.fileState() == SessionData::NoFile; }
     bool reserveUpdate() { return installing_ = canInstallUpdate(); }
@@ -208,7 +209,8 @@ class DesktopSession final : public QObject {
     ConnectionStats stats_;
     bool host_ = false, received_ = false, rich_ = false, adaptive_ = false, retrying_ = false;
     bool usingDirectAccess_ = false;
-    bool hostScreenLocked_ = false;
+    bool hostScreenLocked_ = false, signInDisplay_ = false;
+    QElapsedTimer screenTransition_;
     void offerHostData();
     bool initialMediaPrefsProtocol_ = false;
     bool stopReasonProtocol_ = false;
