@@ -1067,7 +1067,7 @@ class ControlCenterPopup final : public QWidget {
     struct Actions {
         QMenu *quality, *frameRate, *videoFormat;
         QAction *fit, *original, *fullscreen, *fullscreenBall, *sound, *localCursor, *remoteCursor, *dynamicCursor,
-            *macKeys, *stats, *end;
+            *macKeys, *physicalKeys, *stats, *end;
     };
 
     ControlCenterPopup(DesktopViewer *viewer, QPushButton *anchor, const Actions &actions)
@@ -1174,6 +1174,7 @@ class ControlCenterPopup final : public QWidget {
         addSwitch("localCursorSwitch", actions.localCursor, tr("显示本机鼠标"));
         addSwitch("remoteCursorSwitch", actions.remoteCursor, tr("显示远程鼠标"));
         addSwitch("macKeysSwitch", actions.macKeys, tr("自动映射 Mac 按键"));
+        addSwitch("physicalKeysSwitch", actions.physicalKeys, tr("始终透传物理按键"));
         addSwitch("fullscreenBallSwitch", actions.fullscreenBall, tr("全屏悬浮球"));
         addSwitch("statsOverlaySwitch", actions.stats);
 
@@ -1818,7 +1819,7 @@ struct DesktopViewer::RemoteCursorCache {
 };
 
 DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const QList<QAction *> &cursorActions,
-                             QAction *macKeysAction)
+                             QAction *macKeysAction, QAction *physicalKeysAction)
     : QDialog(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                           Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
       surface_(new InputWindow(interactive)),
@@ -2080,6 +2081,15 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     if (interactive) {
         if (macKeysAction)
             menu->addAction(macKeysAction);
+        if (physicalKeysAction) {
+            menu->addAction(physicalKeysAction);
+            surface_->setPhysicalKeyPassthrough(physicalKeysAction->isChecked());
+            connect(physicalKeysAction, &QAction::toggled, surface_, &InputWindow::setPhysicalKeyPassthrough);
+            connect(physicalKeysAction, &QAction::triggered, this, [this] {
+                if (isActiveWindow())
+                    focusVideo();
+            });
+        }
         shortcuts_ = menu->addMenu(tr("快捷组合键"));
         shortcuts_->setObjectName("remoteShortcutsMenu");
         auto addShortcut = [this](const QString &label, RemoteShortcut shortcut) {
@@ -2129,7 +2139,8 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         .fit = fit_, .original = original_, .fullscreen = fullScreen_, .fullscreenBall = fullscreenBallAction_,
         .sound = sound_, .localCursor = cursorActions.value(0), .remoteCursor = cursorActions.value(1),
         .dynamicCursor = interactive ? cursorActions.value(2) : nullptr,
-        .macKeys = interactive ? macKeysAction : nullptr, .stats = stats_, .end = end});
+        .macKeys = interactive ? macKeysAction : nullptr, .physicalKeys = interactive ? physicalKeysAction : nullptr,
+        .stats = stats_, .end = end});
     connect(controlCenter_, &QPushButton::clicked, this, [this] {
         if (quickActionsPopup_)
             quickActionsPopup_->hide();

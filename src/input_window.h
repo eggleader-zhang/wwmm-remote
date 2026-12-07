@@ -32,6 +32,8 @@ class InputWindow final : public QWindow {
     void allowFileDrops(bool allow) { fileDrops_ = allow; }
     void setInputFocus(InputFocus kind);
     void setMacKeyboard(bool enabled);
+    void setPhysicalKeyPassthrough(bool enabled);
+    bool physicalKeyPassthrough() const { return physicalKeyPassthrough_; }
     void releaseInput() { resetInput(); }
     bool keyboardGrabbed() const;
 
@@ -61,10 +63,14 @@ class InputWindow final : public QWindow {
     bool mouse(QMouseEvent *event);
     bool wheel(QWheelEvent *event);
 
-    bool acceptsText() const { return interactive_ && ready_ && focused_ && focus_ == InputFocus::Text; }
+    bool acceptsText() const
+    {
+        return !physicalKeyPassthrough_ && interactive_ && ready_ && focused_ && focus_ == InputFocus::Text;
+    }
 
     bool interactive_, ready_ = false, focused_ = false, composing_ = false, resetting_ = false;
     bool macKeyboard_ = false;
+    bool physicalKeyPassthrough_ = false;
 #ifdef Q_OS_WIN
     std::unique_ptr<WindowsKeyboardGrab> grab_;
     quint64 grabGeneration_ = 0;

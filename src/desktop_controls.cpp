@@ -488,6 +488,19 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     remoteCursor_ = cursorAction(tr("是否显示远程鼠标"), QStringLiteral("viewer/showRemoteCursor"));
     dynamicCursor_ = cursorAction(tr("动态同步远端光标"), QStringLiteral("viewer/dynamicCursor"));
     dynamicCursor_->setObjectName("dynamicCursor");
+    const auto physicalKeysSetting = QStringLiteral("viewer/passthroughPhysicalKeys");
+    physicalKeys_ = new QAction(tr("始终透传物理按键"), this);
+    physicalKeys_->setObjectName("physicalKeyPassthrough");
+    physicalKeys_->setMenuRole(QAction::NoRole);
+    physicalKeys_->setToolTip(tr("由被控端输入法处理打字和中文组词，避免切换软件时输入法失效"));
+    physicalKeys_->setCheckable(true);
+    physicalKeys_->setChecked(QSettings().value(physicalKeysSetting, true).toBool());
+    settings->addAction(physicalKeys_);
+    connect(physicalKeys_, &QAction::toggled, this, [this, physicalKeysSetting](bool enabled) {
+        QSettings().setValue(physicalKeysSetting, enabled);
+        if (viewer_)
+            viewer_->inputSurface()->setPhysicalKeyPassthrough(enabled);
+    });
     session.setRemoteCursorVisible(remoteCursor_->isChecked());
     connect(localCursor_, &QAction::toggled, this, [this](bool visible) {
         if (viewer_)
@@ -1591,6 +1604,7 @@ void DesktopControls::openViewer()
         viewer_->setPeerOS(session_.peerOS());
         viewer_->setRemoteCapsLock(session_.remoteCapsLock());
         viewer_->inputSurface()->setMacKeyboard(session_.usesMacKeyboard());
+        viewer_->inputSurface()->setPhysicalKeyPassthrough(physicalKeys_->isChecked());
         viewer_->showDesktop(session_.richMedia(), session_.frameRateProtocol());
         viewer_->showQuality(session_.qualityLimit(), session_.quality());
         viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
@@ -1603,7 +1617,7 @@ void DesktopControls::openViewer()
     }
     const bool mapsMacKeys = control && localOS() == DesktopOS::windows && session_.peerOS() == DesktopOS::macOS;
     auto *window = new DesktopViewer(nullptr, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
-                                     mapsMacKeys ? macKeysAction_ : nullptr);
+                                     mapsMacKeys ? macKeysAction_ : nullptr, physicalKeys_);
     viewer_ = window;
     // 关闭会话时延迟删除窗口，退出应用时也立即回收尚未处理延迟删除的窗口。
     connect(this, &QObject::destroyed, window, [window] { delete window; });

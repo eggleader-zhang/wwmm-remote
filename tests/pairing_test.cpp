@@ -1761,7 +1761,8 @@ class PairTest : public QObject
         expectedSettings.append(QStringLiteral("自动映射 Mac 按键关系"));
         QVERIFY(settingsMenu->findChild<QAction *>("autoMapMacKeys"));
 #endif
-        expectedSettings.append({{}, "是否显示本机鼠标", "是否显示远程鼠标", "动态同步远端光标", {}, "权限检查…", "连接检测…"});
+        expectedSettings.append({{}, "是否显示本机鼠标", "是否显示远程鼠标", "动态同步远端光标",
+                                 "始终透传物理按键", {}, "权限检查…", "连接检测…"});
         QStringList actualSettings;
         for (const auto *action : settingsMenu->actions())
             actualSettings << action->text();
@@ -2721,6 +2722,72 @@ class PairTest : public QObject
     }
 #endif
 
+    void inputWindowPhysicalKeyPassthrough()
+    {
+        QList<InputEvent> sent;
+        InputWindow surface(true);
+        connect(&surface, &InputWindow::input, &surface, [&](const InputEvent &event) { sent << event; });
+        QSignalSpy preedit(&surface, &InputWindow::preeditChanged);
+        auto imeEnabled = [&] {
+            QInputMethodQueryEvent query(Qt::ImEnabled);
+            QCoreApplication::sendEvent(&surface, &query);
+            return query.value(Qt::ImEnabled).toBool();
+        };
+        QFocusEvent in(QEvent::FocusIn);
+        QCoreApplication::sendEvent(&surface, &in);
+        surface.setInputFocus(InputFocus::Text);
+        surface.presented();
+        QVERIFY(!surface.physicalKeyPassthrough());
+        QVERIFY(imeEnabled());
+
+        QInputMethodEvent composing(QStringLiteral("zhong"), {});
+        QCoreApplication::sendEvent(&surface, &composing);
+        QCOMPARE(preedit.size(), 1);
+        QCOMPARE(preedit.last().first().toString(), QStringLiteral("zhong"));
+        QVERIFY(sent.isEmpty());
+
+        surface.setPhysicalKeyPassthrough(true);
+        QVERIFY(surface.physicalKeyPassthrough());
+        QVERIFY(!imeEnabled());
+        QCOMPARE(preedit.size(), 2);
+        QVERIFY(preedit.last().first().toString().isEmpty());
+        QVERIFY(sent.isEmpty());
+
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QStringLiteral("a"));
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_A, Qt::NoModifier, QStringLiteral("a"));
+        QCoreApplication::sendEvent(&surface, &press);
+        QCoreApplication::sendEvent(&surface, &release);
+        QCOMPARE(sent.size(), 2);
+        QCOMPARE(sent.first().kind, InputKind::KeyDown);
+        QCOMPARE(sent.first().key, quint8(4));
+        QCOMPARE(sent.last().kind, InputKind::KeyUp);
+        QCOMPARE(sent.last().key, quint8(4));
+
+        QInputMethodEvent confirm;
+        confirm.setCommitString(QStringLiteral("中文"));
+        QCoreApplication::sendEvent(&surface, &composing);
+        QCoreApplication::sendEvent(&surface, &confirm);
+        QCOMPARE(sent.size(), 2);
+        QCOMPARE(preedit.size(), 2);
+
+        surface.setPhysicalKeyPassthrough(false);
+        QVERIFY(!surface.physicalKeyPassthrough());
+        QVERIFY(imeEnabled());
+        sent.clear();
+        QCoreApplication::sendEvent(&surface, &press);
+        QCoreApplication::sendEvent(&surface, &release);
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.first().kind, InputKind::Text);
+        QCOMPARE(sent.first().text, QStringLiteral("a"));
+        QCoreApplication::sendEvent(&surface, &composing);
+        QCOMPARE(preedit.size(), 3);
+        QCOMPARE(preedit.last().first().toString(), QStringLiteral("zhong"));
+        QCoreApplication::sendEvent(&surface, &confirm);
+        QCOMPARE(sent.size(), 2);
+        QCOMPARE(sent.last().kind, InputKind::Text);
+        QCOMPARE(sent.last().text, QStringLiteral("中文"));
+    }
+
     void viewerComposition()
     {
         QList<InputEvent> sent;
@@ -3386,6 +3453,78 @@ class PairTest : public QObject
             }
             QTRY_COMPARE(share.state(), DesktopSession::Idle);
         }
+    }
+
+    void viewerPhysicalKeyPassthroughControls()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        const auto key = QStringLiteral("viewer/passthroughPhysicalKeys");
+        QVERIFY(!QSettings().contains(key));
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, capabilities);
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, capabilities);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        auto controls = std::make_unique<DesktopControls>(view, discovery, &menu, &window);
+        auto *action = controls->findChild<QAction *>("physicalKeyPassthrough");
+        QVERIFY(action && menu.actions().contains(action) && action->isCheckable());
+        QVERIFY(action->isChecked());
+        QCOMPARE(action->text(), QStringLiteral("始终透传物理按键"));
+        QCOMPARE(action->toolTip(), QStringLiteral("由被控端输入法处理打字和中文组词，避免切换软件时输入法失效"));
+
+        DesktopTransportTest::startUiSession(view, share, host.links.first(), host.store.publicKey());
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        const QPointer<DesktopViewer> dialog(controls->viewer());
+        QVERIFY(dialog);
+        const auto sessionActions = dialog->sessionMenu()->actions();
+        const auto actionIndex = sessionActions.indexOf(action);
+        QVERIFY(actionIndex >= 0);
+        auto *surface = dialog->inputSurface();
+        QVERIFY(surface->physicalKeyPassthrough());
+
+        auto *center = dialog->findChild<QPushButton *>("controlCenterButton");
+        auto *popup = dialog->findChild<QWidget *>("controlCenterPopup");
+        QVERIFY(center && popup);
+        auto *physicalKeys = popup->findChild<QCheckBox *>("physicalKeysSwitch");
+        QVERIFY(physicalKeys);
+        center->click();
+        QTRY_VERIFY(popup->isVisible());
+        QVERIFY(physicalKeys->isVisible() && physicalKeys->isEnabled() && physicalKeys->isChecked());
+        QCOMPARE(physicalKeys->text(), action->text());
+        QCOMPARE(physicalKeys->toolTip(), action->toolTip());
+
+        action->setChecked(false);
+        QVERIFY(!physicalKeys->isChecked() && !surface->physicalKeyPassthrough());
+        QVERIFY(!QSettings().value(key, true).toBool());
+
+        sessionActions.at(actionIndex)->trigger();
+        QVERIFY(action->isChecked() && physicalKeys->isChecked() && surface->physicalKeyPassthrough());
+        QVERIFY(QSettings().value(key, false).toBool());
+
+        physicalKeys->click();
+        QVERIFY(!action->isChecked() && !physicalKeys->isChecked() && !surface->physicalKeyPassthrough());
+        QVERIFY(!QSettings().value(key, true).toBool());
+
+        popup->hide();
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QTRY_VERIFY(dialog.isNull());
+        controls.reset();
+        DesktopControls restored(view, discovery, &menu, &window);
+        auto *saved = restored.findChild<QAction *>("physicalKeyPassthrough");
+        QVERIFY(saved && !saved->isChecked());
     }
 
     void viewerDynamicCursorControls()

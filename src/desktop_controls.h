@@ -79,7 +79,7 @@ class DesktopControls final : public QWidget {
     TransferBar *transfer_ = nullptr;
     QPushButton *yes_, *stop_, *rememberAccess_;
     QPointer<DesktopViewer> viewer_;
-    QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *macKeysAction_;
+    QAction *localCursor_, *remoteCursor_, *dynamicCursor_, *physicalKeys_, *macKeysAction_;
     std::unique_ptr<HostPrivacyBar> privacyBar_;
     std::unique_ptr<VirtualDisplayController> virtualDisplay_;
     std::unique_ptr<ShareSleepGuard> sleepGuard_;

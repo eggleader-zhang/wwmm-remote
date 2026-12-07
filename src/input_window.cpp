@@ -275,6 +275,18 @@ void InputWindow::setInputFocus(InputFocus kind)
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
 }
 
+void InputWindow::setPhysicalKeyPassthrough(bool enabled)
+{
+    if (physicalKeyPassthrough_ == enabled)
+        return;
+    physicalKeyPassthrough_ = enabled;
+    if (enabled)
+        cancelPreedit();
+    updateKeyboardGrab();
+    if (QGuiApplication::focusObject() == this)
+        QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
+}
+
 void InputWindow::resetInput(bool notify)
 {
     motion_.stop();

@@ -87,10 +87,11 @@ bool WindowsKeyboardGrab::handle(const KBDLLHOOKSTRUCT &event, bool down)
     if (route == Route::Up) {
         if (!down)
             return false;
-        // Also pass physical Shift to the Windows IME for composing uppercase text.
+        // 使用本地输入法时才放行 Shift，以支持大写字母组词。
+        const bool accepts = acceptsText_.load();
         const bool functionKey = (usage >= 58 && usage <= 69) || (usage >= 104 && usage <= 115);
-        const bool plainText = acceptsText_.load() && !(modifiers_ & 0xdd) && !functionKey;
-        route = plainText || (bit & 0x22) ? Route::Local : Route::Remote;
+        const bool plainText = accepts && !(modifiers_ & 0xdd) && !functionKey;
+        route = plainText || (accepts && (bit & 0x22)) ? Route::Local : Route::Remote;
     }
     // 本地切换全屏快捷键 Ctrl+Shift+F（HID 9），吞掉按下与抬起，避免透传给远端。
     if (route == Route::Swallow) {
