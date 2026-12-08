@@ -1,6 +1,7 @@
 #include "desktop_update.h"
 #include "desktop_session.h"
 #include "desktop_tray.h"
+#include "dialog_kit.h"
 #include "release_version.h"
 #include "transfer_bar.h"
 #include <QApplication>
@@ -10,15 +11,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
 #include <QMenu>
-#include <QMessageBox>
 #include <QProcess>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -133,19 +131,14 @@ QString notesSummary(const QString &notes)
     return text.size() > 320 ? text.left(320) + u'…' : text;
 }
 
-QMessageBox *updateMessage(QWidget &parent, QMessageBox::Icon icon, const QString &title, const QString &text,
-                          QMessageBox::StandardButtons buttons, const QString &name)
+MessageDialog *updateNotice(QWidget &parent, const QString &name, UnifiedDialog::Icon icon,
+                            const QString &title, const QString &text)
 {
-    auto *box = new QMessageBox(icon, title, text, buttons, &parent);
-    box->setObjectName(name);
-    box->setTextFormat(Qt::PlainText);
-    box->setAttribute(Qt::WA_DeleteOnClose);
-    if (icon == QMessageBox::Information) {
-        const auto pixmap = QIcon(QStringLiteral(":/icons/wwmm.png")).pixmap(QSize(64, 64), parent.devicePixelRatioF());
-        if (!pixmap.isNull())
-            box->setIconPixmap(pixmap);
-    }
-    return box;
+    auto *dialog = new MessageDialog(&parent, title, text, icon);
+    dialog->setObjectName(name);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->addAcceptButton(QObject::tr("确定"));
+    return dialog;
 }
 
 bool openInstaller(const QString &path)
@@ -271,7 +264,9 @@ DesktopUpdate::DesktopUpdate(QMenu &menu, QWidget &window, QObject *parent, std:
             if (old.isEmpty() || QFileInfo(old).absolutePath() != cacheDirectory() || QFileInfo(old).isSymLink())
                 return;
             const auto error = failure(old);
-            if (!error.isEmpty()) QMessageBox::warning(&window_, tr("更新未完成"), error);
+            if (!error.isEmpty())
+                updateNotice(window_, QStringLiteral("updateErrorDialog"), UnifiedDialog::Icon::Error,
+                             tr("更新未完成"), error)->exec();
             if (!QFileInfo::exists(old) || QDir(old).removeRecursively()) settings.remove("updates/stage");
         });
     }
@@ -459,33 +454,35 @@ void DesktopUpdate::offerRelease(RemoteRelease release)
 {
     const auto current = QStringLiteral(WWMM_VERSION_STRING);
     if (!isNewerRelease(release.tag, current)) {
-        updateMessage(window_, QMessageBox::Information, tr("检查更新"),
-                      tr("当前已是最新版本（WWMM Remote v%1）。").arg(current),
-                      QMessageBox::Ok, QStringLiteral("updateCurrentDialog"))->exec();
+        updateNotice(window_, QStringLiteral("updateCurrentDialog"), UnifiedDialog::Icon::Info,
+                     tr("检查更新"), tr("当前已是最新版本（WWMM Remote v%1）。").arg(current))->exec();
         return reset();
     }
     release_ = std::move(release);
-    auto text = tr("新版本：v%1\n当前版本：v%2").arg(release_.version, current);
+    auto text = tr("当前版本：v%1").arg(current);
     if (release_.assetSize >= 0)
         text += tr("\n安装包大小：%1 MB").arg(megabytes(release_.assetSize));
     if (const auto notes = notesSummary(release_.notes); !notes.isEmpty())
         text += QStringLiteral("\n\n") + notes;
 
-    auto *box = updateMessage(window_, QMessageBox::Information, tr("发现新版本"), text, QMessageBox::NoButton,
-                              QStringLiteral("updateReleaseDialog"));
-    auto *download = box->addButton(tr("下载并更新"), QMessageBox::AcceptRole);
+    auto *dialog = new MessageDialog(&window_, tr("发现新版本"), text, UnifiedDialog::Icon::App,
+                                     UnifiedDialog::Width::Standard, {}, QStringLiteral("v%1").arg(release_.version));
+    dialog->setObjectName("updateReleaseDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->addCancelButton(tr("取消"));
+    auto *download = dialog->addAcceptButton(tr("下载并更新"));
     download->setObjectName("downloadUpdate");
-    auto *page = box->addButton(tr("打开发布页"), QMessageBox::ActionRole);
-    auto *cancel = box->addButton(tr("取消"), QMessageBox::RejectRole);
-    box->setDefaultButton(download);
-    box->setEscapeButton(cancel);
-    connect(box, &QMessageBox::finished, this, [this, box, download, page] {
-        if (box->clickedButton() == download) return startDownload();
-        if (box->clickedButton() == page && !QDesktopServices::openUrl(release_.pageUrl))
+    constexpr int openReleasePage = QDialog::Accepted + 1;
+    auto *page = dialog->addFooterButton(tr("打开发布页"), UnifiedDialog::ButtonRole::Secondary, UnifiedDialog::Side::Left);
+    connect(page, &QPushButton::clicked, dialog, [dialog] { dialog->done(openReleasePage); });
+    connect(dialog, &QDialog::finished, this, [this](int result) {
+        if (result == QDialog::Accepted) return startDownload();
+        if (result == openReleasePage && !QDesktopServices::openUrl(release_.pageUrl))
             return reset(tr("无法打开发布页。"));
         reset();
     });
-    box->open();
+    download->setFocus();
+    dialog->open();
 }
 
 void DesktopUpdate::startDownload()
@@ -497,13 +494,9 @@ void DesktopUpdate::startDownload()
     if (!stage_->isValid()) return reset(tr("无法准备更新文件。"));
 
     action_->setText(tr("正在下载更新…"));
-    auto *dialog = new QProgressDialog(tr("正在获取 SHA-256 校验清单…"), tr("取消"), 0, 0, &window_);
+    auto *dialog = new ProgressDialog(&window_, release_.version);
     progress_ = dialog;
-    dialog->setObjectName("updateProgressDialog");
-    dialog->setWindowTitle(tr("下载更新"));
-    dialog->setAutoClose(false);
-    dialog->setAutoReset(false);
-    connect(dialog, &QProgressDialog::canceled, this, [this] { reset(); });
+    connect(dialog, &ProgressDialog::canceled, this, [this] { reset(); });
     if (release_.sha256.isEmpty()) {
         dialog->show();
         return get(release_.sumsUrl, Request::Sums);
@@ -526,12 +519,10 @@ void DesktopUpdate::updateProgress()
     const auto &download = *download_;
     if (download.total > 0) {
         const auto percent = int(download.received * 100 / download.total);
-        progress_->setLabelText(tr("已下载 %1 MB / %2 MB（%3%）")
-                                .arg(megabytes(download.received), megabytes(download.total)).arg(percent));
-        if (progress_->maximum() != 100) progress_->setRange(0, 100);
-        progress_->setValue(percent);
+        progress_->setDownloadProgress(tr("已下载 %1 MB / %2 MB")
+                                           .arg(megabytes(download.received), megabytes(download.total)), percent);
     } else {
-        progress_->setLabelText(tr("已下载 %1 MB").arg(megabytes(download.received)));
+        progress_->setDownloadProgress(tr("已下载 %1 MB").arg(megabytes(download.received)));
     }
 }
 
@@ -540,7 +531,7 @@ void DesktopUpdate::closeProgress()
     if (auto *dialog = progress_.data()) {
         progress_.clear();
         disconnect(dialog, nullptr, this, nullptr);
-        dialog->hide();
+        dialog->close();
         dialog->deleteLater();
     }
 }
@@ -578,17 +569,20 @@ void DesktopUpdate::saveToDownloads(const QString &path)
     }
     stage_.reset();
 
-    auto *box = updateMessage(window_, QMessageBox::Information, tr("安装包下载完成"),
-                              tr("安装包已通过 SHA-256 校验，保存到：\n%1").arg(QDir::toNativeSeparators(saved)),
-                              QMessageBox::NoButton, QStringLiteral("updateSavedDialog"));
-    auto *open = box->addButton(tr("立即打开安装包"), QMessageBox::AcceptRole);
-    auto *cancel = box->addButton(tr("取消"), QMessageBox::RejectRole);
-    box->setEscapeButton(cancel);
-    connect(box, &QMessageBox::finished, this, [this, box, open, saved] {
-        if (box->clickedButton() == open && !openInstaller(saved)) return reset(tr("无法打开安装包。"));
+    auto *dialog = new MessageDialog(&window_, tr("安装包下载完成"), QDir::toNativeSeparators(saved),
+                                     UnifiedDialog::Icon::Success, UnifiedDialog::Width::Compact,
+                                     tr("安装包已通过 SHA-256 校验，保存到："));
+    dialog->setObjectName("updateSavedDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->useMonospaceText();
+    dialog->addCancelButton(tr("取消"));
+    auto *open = dialog->addAcceptButton(tr("立即打开安装包"));
+    connect(dialog, &QDialog::finished, this, [this, saved](int result) {
+        if (result == QDialog::Accepted && !openInstaller(saved)) return reset(tr("无法打开安装包。"));
         reset();
     });
-    box->open();
+    open->setFocus();
+    dialog->open();
 }
 
 void DesktopUpdate::prepareInstallation(const QString &path)
@@ -616,10 +610,9 @@ void DesktopUpdate::prepareInstallation(const QString &path)
         action_->setEnabled(true);
         applyWhenIdle();
         if (approved_) {
-            updateMessage(window_, QMessageBox::Information, tr("更新已就绪"),
-                          tr("WWMM Remote v%1 已下载并通过发布签名校验，将在当前会话结束后自动更新并重启。")
-                              .arg(release_.version),
-                          QMessageBox::Ok, QStringLiteral("updateQueuedDialog"))->open();
+            updateNotice(window_, QStringLiteral("updateQueuedDialog"), UnifiedDialog::Icon::Success, tr("更新已就绪"),
+                         tr("WWMM Remote v%1 已下载并通过发布签名校验，将在当前会话结束后自动更新并重启。")
+                             .arg(release_.version))->open();
         }
     });
     job->start(helper(), {"prepare", path, stage_->path(), QString::number(WWMM_BUILD_NUMBER), destination()});
@@ -636,8 +629,8 @@ void DesktopUpdate::reset(const QString &error)
     action_->setText(tr("检查更新…"));
     action_->setEnabled(true);
     if (!error.isEmpty())
-        updateMessage(window_, QMessageBox::Warning, tr("更新未完成"), error, QMessageBox::Ok,
-                      QStringLiteral("updateErrorDialog"))->open();
+        updateNotice(window_, QStringLiteral("updateErrorDialog"), UnifiedDialog::Icon::Error,
+                     tr("更新未完成"), error)->open();
 }
 
 void DesktopUpdate::applyWhenIdle()

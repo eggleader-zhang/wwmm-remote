@@ -3,6 +3,7 @@
 #include "desktop_controls.h"
 #include "desktop_tray.h"
 #include "desktop_update.h"
+#include "dialog_kit.h"
 #include "main_window.h"
 #include "native_input.h"
 #include "release_version.h"
@@ -16,23 +17,18 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
-#include <QDialog>
-#include <QDialogButtonBox>
 #include <QFontDatabase>
-#include <QFormLayout>
 #include <QFrame>
 #include <QFutureWatcher>
 #include <QGridLayout>
 #include <QHelpEvent>
 #include <QHideEvent>
 #include <QHBoxLayout>
-#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -45,7 +41,6 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStringList>
-#include <QStyleHints>
 #include <QStyledItemDelegate>
 #include <QSysInfo>
 #include <QTimer>
@@ -62,6 +57,10 @@ namespace wwmm
 {
 namespace
 {
+using ButtonRole = UnifiedDialog::ButtonRole;
+using TextRole = UnifiedDialog::TextRole;
+using Tone = UnifiedDialog::Tone;
+
 constexpr int statusRole = Qt::UserRole + 1;
 constexpr int osRole = Qt::UserRole + 2;
 constexpr int onlineRole = Qt::UserRole + 3;
@@ -176,9 +175,9 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
             const bool done = run(&error);
             refreshStatus();
             if (done)
-                QMessageBox::information(owner, text, success);
+                MessageDialog::information(owner, text, success);
             else
-                QMessageBox::warning(owner, text, error);
+                MessageDialog::warning(owner, text, error);
         });
     };
     addDriverAction(QObject::tr("安装虚拟显示器驱动…"), QObject::tr("虚拟显示器驱动已安装。"),
@@ -201,11 +200,9 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
     QObject::connect(clamshell, &QAction::triggered, menu, [owner, clamshell](bool enabled) {
         clamshell->setChecked(!enabled);
 #ifdef Q_OS_MACOS
-        if (enabled && QMessageBox::question(owner, clamshell->text(),
-                                             QObject::tr("开启后合盖不会休眠，请尽量接通电源并注意散热。"
-                                                         "不使用时可随时在此关闭。"),
-                                             QMessageBox::Yes | QMessageBox::Cancel,
-                                             QMessageBox::Cancel) != QMessageBox::Yes)
+        if (enabled && !MessageDialog::question(owner, clamshell->text(),
+                                                QObject::tr("开启后合盖不会休眠，请尽量接通电源并注意散热。"
+                                                            "不使用时可随时在此关闭。")))
             return;
 #endif
         // 等待系统授权期间保持界面和远程会话正常处理事件。
@@ -218,7 +215,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
             if (error.isEmpty())
                 clamshell->setChecked(enabled);
             else
-                QMessageBox::warning(owner, clamshell->text(), error);
+                MessageDialog::warning(owner, clamshell->text(), error);
         });
         watcher->setFuture(QtConcurrent::run([enabled] {
             QString error;
@@ -639,74 +636,85 @@ void showDiagnostics(LanProbe &probe, QWidget *owner)
 
 void showPermissions(QWidget *owner)
 {
-    auto *dialog = owner->findChild<QDialog *>("permissionsDialog", Qt::FindDirectChildrenOnly);
+    auto *dialog = owner->findChild<UnifiedDialog *>("permissionsDialog", Qt::FindDirectChildrenOnly);
     if (!dialog) {
-        dialog = new QDialog(owner);
+        const auto title = QObject::tr("权限检查");
+        dialog = new UnifiedDialog(owner, UnifiedDialog::Width::Wide, title);
         dialog->setObjectName("permissionsDialog");
-        dialog->setWindowTitle(QObject::tr("权限检查"));
         dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setMinimumWidth(460);
-        auto *layout = new QVBoxLayout(dialog);
-        auto *rows = new QGridLayout;
-        rows->setColumnStretch(1, 1);
-        rows->setVerticalSpacing(10);
-        layout->addLayout(rows);
-        const auto addStatus = [dialog, rows](int row, const QString &name) {
-            rows->addWidget(new QLabel(name, dialog), row, 0, Qt::AlignTop);
-            auto *status = label(dialog);
-            rows->addWidget(status, row, 1, Qt::AlignTop);
-            return status;
-        };
-        const auto screenTitle = QObject::tr("屏幕录制");
-        const auto accessibilityTitle = QObject::tr("辅助功能");
-        const auto networkTitle = QObject::tr("本地网络");
-        auto *screen = addStatus(0, screenTitle);
-        auto *accessibility = addStatus(1, accessibilityTitle);
-        auto *network = addStatus(2, networkTitle);
+        dialog->setHeader(UnifiedDialog::Icon::None, title, QObject::tr("检查屏幕共享、远程控制和设备发现所需的权限。"));
+        auto *rows = dialog->addCard(QMargins(16, 4, 16, 4), 0);
+        auto *surface = rows->parentWidget();
+        const auto addStatus = [rows, surface](const char *objectName, PermissionKind kind,
+                                               const QString &name, const QString &description) {
+            if (rows->count() > 0)
+                rows->addWidget(UnifiedDialog::makeDivider(surface));
+            auto *row = new QWidget(surface);
+            row->setObjectName(objectName);
+            auto *layout = new QHBoxLayout(row);
+            layout->setContentsMargins(0, 8, 0, 8);
+            layout->setSpacing(8);
+            auto *labels = new QVBoxLayout;
+            labels->setSpacing(3);
+            auto *heading = new QHBoxLayout;
+            heading->setSpacing(8);
+            auto *nameLabel = UnifiedDialog::makeLabel(row, name);
+            nameLabel->setObjectName("permissionName");
+            heading->addWidget(nameLabel, 0, Qt::AlignVCenter);
+            QLabel *badge = nullptr;
+            // 本地网络行提供系统指引，状态胶囊对应可检测的权限。
+            if (kind != PermissionKind::LocalNetwork) {
+                badge = UnifiedDialog::makeBadge(row);
+                badge->setObjectName("permissionStatus");
+                heading->addWidget(badge, 0, Qt::AlignVCenter);
+            }
+            heading->addStretch(1);
+            labels->addLayout(heading);
+            auto *detail = UnifiedDialog::makeLabel(row, description, TextRole::Secondary);
+            detail->setObjectName("permissionDescription");
+            detail->setWordWrap(true);
+            labels->addWidget(detail);
+            layout->addLayout(labels, 1);
 #ifdef Q_OS_MACOS
-        const auto addSettings = [dialog, rows](int row, const QString &name, PermissionKind kind) {
-            auto *open = new QPushButton(QObject::tr("打开系统设置"), dialog);
+            auto *open = UnifiedDialog::makeInlineButton(row, QObject::tr("打开系统设置"));
             open->setAccessibleName(QObject::tr("打开「%1」系统设置").arg(name));
-            open->setAutoDefault(false);
-            rows->addWidget(open, row, 2, Qt::AlignTop);
-            QObject::connect(open, &QPushButton::clicked, dialog, [kind] { openSystemPermissionSettings(kind); });
-        };
-        addSettings(0, screenTitle, PermissionKind::ScreenRecording);
-        addSettings(1, accessibilityTitle, PermissionKind::Accessibility);
-        addSettings(2, networkTitle, PermissionKind::LocalNetwork);
-        network->setText(QObject::tr("macOS 15 及更新版本请在「隐私与安全性 → 本地网络」中允许 WWMM Remote。"));
-#else
-        network->setText(QObject::tr("发现设备需要两端位于同一局域网，且 Windows 防火墙允许 WWMM Remote 通信。"));
+            layout->addWidget(open, 0, Qt::AlignVCenter);
+            QObject::connect(open, &QPushButton::clicked, row, [kind] { openSystemPermissionSettings(kind); });
 #endif
+            rows->addWidget(row);
+            return badge;
+        };
+#ifdef Q_OS_MACOS
+        const auto screenDetail = QObject::tr("允许捕获并共享本机屏幕画面");
+        const auto accessDetail = QObject::tr("允许接收远端键盘与鼠标控制");
+        const auto networkDetail = QObject::tr("macOS 15 及更新版本请在「隐私与安全性 → 本地网络」中允许 WWMM Remote。");
+#else
+        const auto screenDetail = QObject::tr("用于共享普通交互桌面的屏幕画面。");
+        const auto accessDetail = QObject::tr("用于控制普通应用。UAC 安全桌面和高权限窗口受系统限制。");
+        const auto networkDetail = QObject::tr("发现设备需要两端位于同一局域网，且 Windows 防火墙允许 WWMM Remote 通信。");
+#endif
+        auto *screen = addStatus("screenRecordingPermission", PermissionKind::ScreenRecording, QObject::tr("屏幕录制"), screenDetail);
+        auto *accessibility = addStatus("accessibilityPermission", PermissionKind::Accessibility, QObject::tr("辅助功能"), accessDetail);
+        addStatus("localNetworkPermission", PermissionKind::LocalNetwork, QObject::tr("本地网络"), networkDetail);
         const auto refresh = [screen, accessibility] {
             const auto permissions = checkDesktopPermissions();
+            const auto update = [](QLabel &badge, bool available) {
 #ifdef Q_OS_MACOS
-            const auto update = [](QLabel *status, bool granted) {
-                auto palette = status->palette();
-                const bool dark = qGray(palette.color(QPalette::Window).rgb()) < 128;
-                palette.setColor(QPalette::WindowText, granted ? QColor(dark ? "#67D391" : "#197642")
-                                                               : QColor(dark ? "#FFAF62" : "#995200"));
-                status->setPalette(palette);
-                status->setText(granted ? QObject::tr("已授权") : QObject::tr("未授权"));
-            };
-            update(screen, permissions.screenRecording);
-            update(accessibility, permissions.accessibility);
+                const auto status = available ? QObject::tr("已授权") : QObject::tr("未授权");
 #else
-            screen->setText(permissions.screenRecording ? QObject::tr("普通交互桌面可用。") : QObject::tr("不可用。"));
-            accessibility->setText(permissions.accessibility
-                                       ? QObject::tr("可控制普通应用。UAC 安全桌面和高权限窗口受系统限制。")
-                                       : QObject::tr("不可用。"));
+                const auto status = available ? QObject::tr("可用") : QObject::tr("不可用");
 #endif
+                UnifiedDialog::setBadge(badge, status, available ? Tone::Success : Tone::Warning);
+            };
+            update(*screen, permissions.screenRecording);
+            update(*accessibility, permissions.accessibility);
         };
-        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
-        auto *recheck = buttons->addButton(QObject::tr("重新检测"), QDialogButtonBox::ActionRole);
+        auto *recheck = dialog->addFooterButton(QObject::tr("重新检测"), ButtonRole::Secondary, UnifiedDialog::Side::Left);
         recheck->setObjectName("refreshPermissions");
         QObject::connect(recheck, &QPushButton::clicked, dialog, refresh);
-        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-#ifdef Q_OS_MACOS
-        QObject::connect(QApplication::styleHints(), &QStyleHints::colorSchemeChanged, dialog, refresh);
-#endif
-        layout->addWidget(buttons);
+        auto *close = dialog->addFooterButton(QObject::tr("关闭"), ButtonRole::Primary);
+        QObject::connect(close, &QPushButton::clicked, dialog, &QDialog::reject);
+        close->setFocus();
         refresh();
     }
     dialog->show();
@@ -841,70 +849,78 @@ class DeviceList final : public QListWidget {
 
 void showAboutDialog(QWidget *parent)
 {
-    static QPointer<QDialog> about;
+    static QPointer<UnifiedDialog> about;
     if (!about) {
-        auto *dialog = new QDialog(parent);
+        auto *dialog = new UnifiedDialog(parent, UnifiedDialog::Width::Standard, QObject::tr("关于 WWMM Remote"));
         about = dialog;
         dialog->setObjectName("aboutDialog");
-        dialog->setWindowTitle(QObject::tr("关于 WWMM Remote"));
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         // 关闭后即可重开，旧窗口由 Qt 延迟删除。
         QObject::connect(dialog, &QDialog::finished, dialog, [](int) { about.clear(); });
 
         const auto name = QStringLiteral("WWMM Remote");
-        auto version = QStringLiteral("v%1").arg(QStringLiteral(WWMM_VERSION_STRING));
+        const auto versionTag = QStringLiteral("v%1").arg(QStringLiteral(WWMM_VERSION_STRING));
+        auto version = versionTag;
         if constexpr (WWMM_BUILD_NUMBER > 0)
             version = QObject::tr("%1（构建 %2）").arg(version).arg(WWMM_BUILD_NUMBER);
+        const auto architecture = QSysInfo::buildCpuArchitecture();
+        const auto os = QSysInfo::prettyProductName();
+        const auto license = QStringLiteral("MIT License");
         const auto details = QStringList{
             QObject::tr("版本：%1").arg(version),
-            QObject::tr("CPU 架构：%1").arg(QSysInfo::buildCpuArchitecture()),
-            QObject::tr("操作系统：%1").arg(QSysInfo::prettyProductName()),
-            QObject::tr("开源协议：%1").arg(QStringLiteral("MIT License")),
+            QObject::tr("CPU 架构：%1").arg(architecture),
+            QObject::tr("操作系统：%1").arg(os),
+            QObject::tr("开源协议：%1").arg(license),
         }.join(u'\n');
 
-        auto *layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(20, 18, 20, 16);
-        layout->setSpacing(12);
-        auto *heading = new QHBoxLayout;
-        auto *icon = new QLabel(dialog);
-        icon->setPixmap(QIcon(QStringLiteral(":/icons/wwmm.png")).pixmap(QSize(48, 48), dialog->devicePixelRatioF()));
-        heading->addWidget(icon);
-        auto *title = new QLabel(name, dialog);
-        auto font = title->font();
-        font.setPointSizeF(font.pointSizeF() + 4);
-        font.setWeight(QFont::DemiBold);
-        title->setFont(font);
-        heading->addWidget(title, 1);
-        layout->addLayout(heading);
-
-        auto *info = label(dialog);
+        dialog->setHeader(UnifiedDialog::Icon::App, name, QObject::tr("局域网低延迟远程桌面控制工具"), versionTag, 44);
+        auto *card = dialog->addCard(QMargins(16, 4, 16, 4), 0);
+        auto *info = card->parentWidget();
         info->setObjectName("aboutVersionInfo");
-        info->setText(details);
-        info->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        layout->addWidget(info);
+        info->setAccessibleName(QObject::tr("版本信息"));
+        auto *rows = new QGridLayout;
+        rows->setColumnStretch(1, 1);
+        rows->setHorizontalSpacing(14);
+        rows->setVerticalSpacing(0);
+        card->addLayout(rows);
+        const auto addRow = [info, rows](const QString &key, const QString &value, const char *objectName) {
+            int row = 0;
+            if (rows->count() > 0) {
+                row = rows->rowCount();
+                rows->addWidget(UnifiedDialog::makeDivider(info), row++, 0, 1, 2);
+            }
+            auto *label = UnifiedDialog::makeLabel(info, key, TextRole::Secondary);
+            auto *text = UnifiedDialog::makeLabel(info, value);
+            text->setObjectName(objectName);
+            text->setWordWrap(true);
+            text->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            label->setContentsMargins(0, 8, 0, 8);
+            text->setContentsMargins(0, 8, 0, 8);
+            rows->addWidget(label, row, 0);
+            rows->addWidget(text, row, 1);
+            return text;
+        };
+        UnifiedDialog::setMonospaceFont(*addRow(QObject::tr("版本"), version, "aboutVersion"));
+        UnifiedDialog::setMonospaceFont(*addRow(QObject::tr("CPU 架构"), architecture, "aboutArchitecture"));
+        addRow(QObject::tr("操作系统"), os, "aboutOperatingSystem");
+        addRow(QObject::tr("开源协议"), license, "aboutLicense");
 
-        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
-        auto *check = buttons->addButton(QObject::tr("检查更新"), QDialogButtonBox::ActionRole);
+        auto *check = dialog->addFooterButton(QObject::tr("检查更新"), ButtonRole::Secondary, UnifiedDialog::Side::Left);
         check->setObjectName("aboutCheckUpdates");
-        check->setAutoDefault(false);
         QObject::connect(check, &QPushButton::clicked, dialog, [dialog] { triggerCheckForUpdates(dialog); });
-        auto *copy = buttons->addButton(QObject::tr("复制版本信息"), QDialogButtonBox::ActionRole);
+        auto *copy = dialog->addFooterButton(QObject::tr("复制版本信息"), ButtonRole::Secondary, UnifiedDialog::Side::Left);
         copy->setObjectName("copyVersionInfo");
-        copy->setAutoDefault(false);
+        copy->ensurePolished();
         copy->setMinimumWidth(copy->sizeHint().width());
-        auto *close = buttons->button(QDialogButtonBox::Close);
-        close->setText(QObject::tr("关闭"));
-        close->setDefault(true);
-        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-        layout->addWidget(buttons);
+        auto *close = dialog->addFooterButton(QObject::tr("关闭"), ButtonRole::Primary);
+        close->setObjectName("closeAboutDialog");
+        QObject::connect(close, &QPushButton::clicked, dialog, &QDialog::reject);
+        close->setFocus();
 
         auto *feedback = new QTimer(copy);
         feedback->setSingleShot(true);
-        QObject::connect(feedback, &QTimer::timeout, dialog,
-                         [button = QPointer<QPushButton>(copy), text = copy->text()] {
-                             if (button)
-                                 button->setText(text);
-                         });
+        QObject::connect(feedback, &QTimer::timeout, copy, [copy, text = copy->text()] { copy->setText(text); });
         QObject::connect(copy, &QPushButton::clicked, dialog, [copy, feedback, summary = name + u'\n' + details] {
             QApplication::clipboard()->setText(summary);
             copy->setText(QObject::tr("已复制"));
@@ -1093,7 +1109,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             const QSignalBlocker block(autoStart);
             autoStart->setChecked(!enabled);
         }
-        QMessageBox::warning(this, autoStart->text(), error);
+        MessageDialog::warning(this, autoStart->text(), error);
     });
     autoConnect_ = addMenuAction(settingsMenu_, tr("自动连接上次的设备"));
     autoConnect_->setObjectName("autoConnectSetting");
@@ -1511,36 +1527,45 @@ void DevicesPanel::openManualPairDialog()
         manualPairDialog_->activateWindow();
         return;
     }
-    auto *dialog = new QDialog(this);
+    const auto title = tr("按地址配对");
+    auto *dialog = new UnifiedDialog(this, UnifiedDialog::Width::Standard, title);
     manualPairDialog_ = dialog;
     dialog->setObjectName("manualPairDialog");
-    dialog->setWindowTitle(tr("按地址配对"));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setMinimumWidth(420);
-    auto *layout = new QVBoxLayout(dialog);
-    auto *form = new QFormLayout;
-    auto *address = new QLineEdit(dialog);
+    dialog->setHeader(UnifiedDialog::Icon::None, title, tr("输入对方的连接地址和配对码。"));
+    auto *form = dialog->addCard();
+    auto *surface = form->parentWidget();
+    const auto addField = [form, surface](const QString &name, QLineEdit *input) {
+        auto *field = new QVBoxLayout;
+        field->setSpacing(4);
+        auto *label = UnifiedDialog::makeLabel(surface, name);
+        label->setBuddy(input);
+        field->addWidget(label);
+        field->addWidget(input);
+        form->addLayout(field);
+    };
+    auto *address = UnifiedDialog::makeInput(surface);
     address->setObjectName("manualAddressInput");
     address->setPlaceholderText(tr("例如 10.126.126.2 或 10.126.126.2:52183"));
-    form->addRow(tr("地址"), address);
-    auto *code = new QLineEdit(dialog);
+    addField(tr("地址"), address);
+    auto *code = UnifiedDialog::makeInput(surface);
     code->setObjectName("manualCodeInput");
     code->setPlaceholderText(tr("对方的 8 位配对码"));
-    form->addRow(tr("配对码"), code);
-    layout->addLayout(form);
-    auto *privateRouted = new QCheckBox(tr("允许跨网段和虚拟组网连接"), dialog);
+    UnifiedDialog::setMonospaceFont(*code);
+    addField(tr("配对码"), code);
+    auto *privateRouted = UnifiedDialog::makeCheckBox(surface, tr("允许跨网段和虚拟组网连接"));
     privateRouted->setObjectName("manualPrivateRoutedCheck");
     privateRouted->setChecked(probe_.scope() == NetworkScope::PrivateRouted);
-    layout->addWidget(privateRouted);
-    auto *hint = label(dialog);
+    form->addWidget(privateRouted);
+    auto *hint = UnifiedDialog::makeLabel(surface, {}, TextRole::Secondary);
     hint->setObjectName("manualPairHint");
-    layout->addWidget(hint);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
-    buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
-    auto *confirm = buttons->addButton(tr("配对"), QDialogButtonBox::AcceptRole);
+    hint->setWordWrap(true);
+    hint->setAlignment(Qt::AlignLeading | Qt::AlignTop);
+    hint->setMinimumHeight(34);
+    form->addWidget(hint);
+    auto *close = dialog->addFooterButton(tr("关闭"), ButtonRole::Secondary);
+    auto *confirm = dialog->addFooterButton(tr("配对"), ButtonRole::Primary);
     confirm->setObjectName("manualPairConfirm");
-    confirm->setDefault(true);
-    layout->addWidget(buttons);
 
     const auto update = [this, address, code, hint, confirm](bool resetHint) {
         const auto input = address->text().trimmed();
@@ -1597,7 +1622,7 @@ void DevicesPanel::openManualPairDialog()
             pairing_.pairEndpoint(*endpoint, code->text());
         }
     });
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(close, &QPushButton::clicked, dialog, &QDialog::reject);
     update(true);
     address->setFocus();
     dialog->show();
@@ -1608,25 +1633,31 @@ void DevicesPanel::openEditEndpointDialog()
     const auto key = selectedKey();
     if (!store_.peers().contains(key))
         return;
-    auto *dialog = new QDialog(this);
+    const auto title = tr("设置连接地址");
+    auto *dialog = new UnifiedDialog(this, UnifiedDialog::Width::Compact, title);
     dialog->setObjectName("editEndpointDialog");
-    dialog->setWindowTitle(tr("设置连接地址"));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    auto *layout = new QVBoxLayout(dialog);
-    auto *input = new QLineEdit(dialog);
+    dialog->setHeader(UnifiedDialog::Icon::None, title, tr("为已配对设备指定固定 IP 或端口，留空则清除"));
+    auto *form = dialog->addCard();
+    auto *surface = form->parentWidget();
+    auto *input = UnifiedDialog::makeInput(surface);
     input->setObjectName("editEndpointInput");
     input->setAccessibleName(tr("连接地址"));
     input->setPlaceholderText(tr("输入 IP 地址或 IP:端口，留空则清除"));
     if (const auto saved = store_.savedEndpoint(key))
         input->setText(formatEndpoint(*saved));
-    layout->addWidget(input);
-    auto *hint = label(dialog);
-    layout->addWidget(hint);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
-    auto *save = buttons->button(QDialogButtonBox::Save);
-    save->setText(tr("保存"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
-    layout->addWidget(buttons);
+    auto *label = UnifiedDialog::makeLabel(surface, tr("连接地址"));
+    label->setBuddy(input);
+    form->addWidget(label);
+    form->addWidget(input);
+    auto *hint = UnifiedDialog::makeLabel(surface, {}, TextRole::Secondary);
+    hint->setWordWrap(true);
+    hint->setAlignment(Qt::AlignLeading | Qt::AlignTop);
+    hint->setMinimumHeight(18);
+    form->addWidget(hint);
+    auto *cancel = dialog->addFooterButton(tr("取消"), ButtonRole::Secondary);
+    auto *save = dialog->addFooterButton(tr("保存"), ButtonRole::Primary);
+    save->setObjectName("saveEndpointButton");
 
     const auto validEndpoint = [this, input]() -> std::optional<Endpoint> {
         const auto endpoint = parseEndpoint(input->text());
@@ -1642,7 +1673,7 @@ void DevicesPanel::openEditEndpointDialog()
     };
     connect(input, &QLineEdit::textChanged, dialog, update);
     connect(&probe_, &LanProbe::networkRefreshed, dialog, update);
-    connect(buttons, &QDialogButtonBox::accepted, dialog, [this, key, dialog, input, validEndpoint] {
+    connect(save, &QPushButton::clicked, dialog, [this, key, dialog, input, validEndpoint] {
         const auto endpoint = validEndpoint();
         if (!endpoint && !input->text().trimmed().isEmpty())
             return;
@@ -1656,8 +1687,9 @@ void DevicesPanel::openEditEndpointDialog()
         if (desktop_->state() == DesktopSession::Interrupted && desktop_->peerKey() == key)
             probe_.refresh();
     });
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
     update();
+    input->setFocus();
     input->selectAll();
     dialog->open();
 }

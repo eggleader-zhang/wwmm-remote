@@ -12,12 +12,12 @@ class QAction;
 class QMenu;
 class QNetworkAccessManager;
 class QNetworkReply;
-class QProgressDialog;
 class QTemporaryDir;
 class QWidget;
 
 namespace wwmm {
 class DesktopSession;
+class ProgressDialog;
 
 struct ReleaseVersion {
     int major = 0, minor = 0, patch = 0, revision = 0;
@@ -85,7 +85,7 @@ private:
     QByteArray response_;
     RemoteRelease release_;
     QPointer<DesktopSession> session_;
-    QPointer<QProgressDialog> progress_;
+    QPointer<ProgressDialog> progress_;
     std::unique_ptr<QTemporaryDir> stage_;
     std::unique_ptr<Download> download_;
     bool approved_ = false;

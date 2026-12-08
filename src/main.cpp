@@ -1,5 +1,6 @@
 #include "devices_panel.h"
 #include "desktop_tray.h"
+#include "dialog_kit.h"
 #include "release_version.h"
 #include <QJsonObject>
 #include <QJsonDocument>
@@ -9,10 +10,10 @@
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
+#include <QIcon>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLockFile>
-#include <QMessageBox>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
@@ -81,8 +82,8 @@ int main(int argc, char **argv)
         if (startInBackground)
             qWarning() << QObject::tr("无法获取 WWMM Remote 实例锁。") << instanceLock.error();
         else
-            QMessageBox::warning(nullptr, app.applicationName(),
-                                 QObject::tr("无法打开控制中心。可从菜单栏或系统托盘打开已运行的应用。"));
+            wwmm::MessageDialog::warning(nullptr, app.applicationName(),
+                                         QObject::tr("无法打开控制中心。可从菜单栏或系统托盘打开已运行的应用。"));
         return 1;
     }
     QLocalServer launcher;
@@ -99,7 +100,7 @@ int main(int argc, char **argv)
         if (startInBackground)
             qWarning().noquote() << launcher.errorString();
         else
-            QMessageBox::warning(nullptr, app.applicationName(), launcher.errorString());
+            wwmm::MessageDialog::warning(nullptr, app.applicationName(), launcher.errorString());
         return 1;
     }
     QSettings settings;

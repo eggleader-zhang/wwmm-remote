@@ -52,6 +52,7 @@ endif()
 
 add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/devices_panel.cpp src/devices_panel.h
     src/auto_start.cpp src/auto_start.h
+    src/dialog_kit.cpp src/dialog_kit.h
     src/desktop_tray.cpp src/desktop_tray.h
     src/desktop_update.cpp src/desktop_update.h
     src/virtual_display.cpp src/virtual_display.h

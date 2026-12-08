@@ -5,6 +5,7 @@
 #include "desktop_update.h"
 #include "desktop_viewer.h"
 #include "desktop_tray.h"
+#include "dialog_kit.h"
 #include "input_window.h"
 #include "main_window.h"
 #include "release_version.h"
@@ -16,12 +17,12 @@
 #include <QActionGroup>
 #include <QBuffer>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QCursor>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QScrollArea>
@@ -32,6 +33,7 @@
 #include <QFileInfo>
 #include <QFocusEvent>
 #include <QHash>
+#include <QIcon>
 #include <QImage>
 #include <QInputMethodEvent>
 #include <QJsonArray>
@@ -44,7 +46,6 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QNetworkInterface>
@@ -53,7 +54,6 @@
 #include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -69,6 +69,8 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextEdit>
+#include <QtTest/qtestspontaneevent.h>
 #include <QTimer>
 #include <QUuid>
 #include <QUrl>
@@ -305,12 +307,29 @@ private:
     QByteArray remaining_;
 };
 
-QMessageBox *visibleUpdateMessage(QWidget &window, const char *name)
+MessageDialog *visibleUpdateMessage(QWidget &window, const char *name)
 {
-    const auto boxes = window.findChildren<QMessageBox *>(QString::fromLatin1(name));
-    for (auto *box : boxes)
-        if (box->isVisible()) return box;
+    const auto dialogs = window.findChildren<MessageDialog *>(QString::fromLatin1(name));
+    for (auto *dialog : dialogs)
+        if (dialog->isVisible()) return dialog;
     return nullptr;
+}
+
+void verifyFixedDialogSize(const QWidget &dialog, int width)
+{
+    QCOMPARE(dialog.width(), width);
+    QCOMPARE(dialog.minimumSize(), dialog.size());
+    QCOMPARE(dialog.maximumSize(), dialog.size());
+#ifdef Q_OS_WIN
+    QVERIFY(dialog.windowFlags().testFlag(Qt::MSWindowsFixedSizeDialogHint));
+#endif
+}
+
+void verifySecondaryDialogButton(const QPushButton &button)
+{
+    QCOMPARE(button.height(), 32);
+    QCOMPARE(button.font().pixelSize(), 13);
+    QCOMPARE(button.property("dialogButton").toString(), QStringLiteral("secondary"));
 }
 
 CursorShape testViewerCursor()
@@ -1311,18 +1330,85 @@ class PairTest : public QObject
         QVERIFY(autoClipboard->isChecked());
         autoClipboard->trigger();
         QVERIFY(!TransferBar::autoClipboardSync());
+    }
 
+    void permissionsDialog()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node node("权限检查");
+        QString error;
+        QVERIFY(node.store.open(error));
+        Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *parent) { return new FakeDns(parent); });
+        DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
+        panel.show();
         auto *permissions = panel.findChild<QAction *>("openPermissions");
         QVERIFY(permissions);
         permissions->trigger();
-        QPointer<QDialog> dialog(panel.findChild<QDialog *>("permissionsDialog"));
+        QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("permissionsDialog"));
         QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
+        verifyFixedDialogSize(*dialog, 480);
+        const auto size = dialog->size();
+        QCOMPARE(dialog->headerIcon(), UnifiedDialog::Icon::None);
+        permissions->trigger();
+        QCOMPARE(panel.findChildren<UnifiedDialog *>("permissionsDialog"), QList<UnifiedDialog *>{dialog.data()});
+        using PermissionRow = std::pair<const char *, QString>;
+        const auto rows = {
+            PermissionRow{"screenRecordingPermission", QStringLiteral("屏幕录制")},
+            PermissionRow{"accessibilityPermission", QStringLiteral("辅助功能")},
+            PermissionRow{"localNetworkPermission", QStringLiteral("本地网络")},
+        };
+        for (const auto &[objectName, title] : rows) {
+            auto *row = dialog->findChild<QWidget *>(objectName);
+            QVERIFY(row && row->isVisible());
+            auto *name = row->findChild<QLabel *>("permissionName");
+            auto *detail = row->findChild<QLabel *>("permissionDescription");
+            auto *badge = row->findChild<QLabel *>("permissionStatus");
+            QVERIFY(name && detail && name->isVisible() && detail->isVisible());
+            QCOMPARE(name->text(), title);
+            QVERIFY(!detail->text().isEmpty());
+            QCOMPARE(detail->x(), name->x());
+            QVERIFY(detail->y() > name->geometry().bottom());
+            QVERIFY(detail->height() >= detail->heightForWidth(detail->width()));
+            if (title == QStringLiteral("本地网络")) {
+                QVERIFY(!badge);
+#ifdef Q_OS_MACOS
+                QVERIFY(detail->text().contains(QStringLiteral("隐私与安全性 → 本地网络")));
+#else
+                QVERIFY(detail->text().contains(QStringLiteral("Windows 防火墙")));
+#endif
+            } else {
+                QVERIFY(badge && badge->isVisible());
+                QVERIFY(badge->x() > name->geometry().right());
+                QVERIFY(qAbs(badge->geometry().center().y() - name->geometry().center().y()) <= 1);
+#ifdef Q_OS_MACOS
+                QVERIFY(badge->text() == QStringLiteral("已授权") || badge->text() == QStringLiteral("未授权"));
+                QCOMPARE(detail->text(), title == QStringLiteral("屏幕录制") ? QStringLiteral("允许捕获并共享本机屏幕画面")
+                                                                         : QStringLiteral("允许接收远端键盘与鼠标控制"));
+#else
+                QVERIFY(badge->text() == QStringLiteral("可用") || badge->text() == QStringLiteral("不可用"));
+#endif
+            }
+            auto *open = row->findChild<QPushButton *>();
+#ifdef Q_OS_MACOS
+            QVERIFY(open && open->isVisible());
+            QCOMPARE(open->accessibleName(), QStringLiteral("打开「%1」系统设置").arg(title));
+            QCOMPARE(open->height(), 28);
+            QCOMPARE(open->font().pixelSize(), 12);
+            QCOMPARE(open->property("dialogButton").toString(), QStringLiteral("subtle"));
+#else
+            QVERIFY(!open);
+#endif
+        }
         auto *refresh = dialog->findChild<QPushButton *>("refreshPermissions");
         QVERIFY(refresh && refresh->isEnabled());
+        verifySecondaryDialogButton(*refresh);
         QSignalSpy refreshed(refresh, &QPushButton::clicked);
         QTest::mouseClick(refresh, Qt::LeftButton);
         QCOMPARE(refreshed.size(), 1);
         QVERIFY(dialog->isVisible());
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->size(), size);
         dialog->close();
         QTRY_VERIFY(dialog.isNull());
     }
@@ -1561,7 +1647,7 @@ class PairTest : public QObject
     {
         QTest::addColumn<QString>("mode");
         for (const auto *mode : {"api", "api-without-digest", "rate-limited", "invalid-json", "tampered",
-                                 "invalid-checksums", "untrusted-redirect", "cancel"})
+                                 "invalid-checksums", "untrusted-redirect", "cancel", "cancel-escape", "cancel-close"})
             QTest::newRow(mode) << QString::fromLatin1(mode);
     }
 
@@ -1626,46 +1712,74 @@ class PairTest : public QObject
         updater.checkForUpdates();
         const auto confirmation = [&] { return visibleUpdateMessage(window, "updateReleaseDialog"); };
         QTRY_VERIFY_WITH_TIMEOUT(confirmation(), 3000);
-        QVERIFY(confirmation()->icon() != QMessageBox::Question);
-        QVERIFY(!confirmation()->iconPixmap().isNull());
+        verifyFixedDialogSize(*confirmation(), 440);
+        QCOMPARE(confirmation()->windowModality(), Qt::WindowModal);
+        QCOMPARE(confirmation()->headerIcon(), UnifiedDialog::Icon::App);
+        auto *icon = confirmation()->findChild<QWidget *>("dialogHeaderIcon");
+        QVERIFY(icon && icon->isVisible() && !QIcon(":/icons/wwmm.png").pixmap(40).isNull());
         auto *download = confirmation()->findChild<QPushButton *>("downloadUpdate");
-        QVERIFY(download);
-        QCOMPARE(download, confirmation()->defaultButton());
+        auto *cancelRelease = confirmation()->findChild<QPushButton *>("messageCancelButton");
+        QVERIFY(download && download->isDefault());
+        QVERIFY(cancelRelease);
         QCOMPARE(download->text(), QStringLiteral("下载并更新"));
-        QCOMPARE(confirmation()->escapeButton()->text(), QStringLiteral("取消"));
-        QVERIFY(confirmation()->text().contains(tag));
+        QCOMPARE(cancelRelease->text(), QStringLiteral("取消"));
+        auto *badge = confirmation()->findChild<QLabel *>("dialogHeaderBadge");
+        QVERIFY(badge && badge->isVisible());
+        QCOMPARE(badge->text(), tag);
         QVERIFY(confirmation()->text().contains(QStringLiteral("当前版本：v" WWMM_VERSION_STRING)));
         if (!fallback) {
             QVERIFY(confirmation()->text().contains(QStringLiteral("安装包大小")));
             QVERIFY(confirmation()->text().contains(QStringLiteral("修复连接问题。")));
             QVERIFY(!confirmation()->text().contains("**"));
         }
-        QCOMPARE(confirmation()->buttons().size(), 3);
-        const auto buttons = confirmation()->buttons();
-        QVERIFY(std::any_of(buttons.cbegin(), buttons.cend(), [](const auto *button) {
+        const auto buttons = confirmation()->findChildren<QPushButton *>();
+        QCOMPARE(buttons.size(), 3);
+        const auto page = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto *button) {
             return button->text() == QStringLiteral("打开发布页");
-        }));
+        });
+        QVERIFY(page != buttons.cend());
+        verifySecondaryDialogButton(**page);
         const auto headers = server.requests.first().toLower();
         QVERIFY(headers.contains("\r\nuser-agent: wwmm-remote/" WWMM_VERSION_STRING "\r\n"));
         QVERIFY(headers.contains("\r\naccept: application/vnd.github+json\r\n"));
         download->click();
 
+        QPointer<ProgressDialog> progress(window.findChild<ProgressDialog *>("updateProgressDialog"));
+        QVERIFY(progress && progress->isVisible() && !progress->isModal());
+        QCOMPARE(progress->size(), QSize(400, 226));
+        QCOMPARE(progress->minimumSize(), progress->maximumSize());
+        QCOMPARE(progress->value(), 0);
+        QCOMPARE(progress->maximum(), needsSums ? 0 : 100);
+        QVERIFY(progress->statusText().contains(needsSums ? "SHA-256" : "下载安装包"));
+        QSignalSpy canceled(progress, &ProgressDialog::canceled);
+        const bool cancelDownload = mode.startsWith("cancel");
         QList<QByteArray> expectedPaths{releaseApiPath};
         if (fallback) expectedPaths.append("/releases/latest");
         if (needsSums) expectedPaths.append(sumsPath);
         if (!badSums) expectedPaths.append(packagePath);
         if (!untrustedRedirect && !badSums) {
             expectedPaths.append(finalPath);
-            QPointer<QProgressDialog> progress(window.findChild<QProgressDialog *>("updateProgressDialog"));
-            QVERIFY(progress && progress->isVisible());
             QTRY_VERIFY_WITH_TIMEOUT(progress && progress->value() == 50, 3000);
-            QVERIFY(progress->labelText().contains(QStringLiteral("50%")));
-            QVERIFY(progress->labelText().contains(QStringLiteral("MB / ")));
+            QCOMPARE(progress->size(), QSize(400, 226));
+            QCOMPARE(progress->minimumSize(), progress->maximumSize());
+            auto *percent = progress->findChild<QLabel *>("updateProgressPercent");
+            QVERIFY(percent && percent->isVisible());
+            QCOMPARE(percent->text(), QStringLiteral("50%"));
+            QVERIFY(progress->detailText().contains(QStringLiteral("MB / ")));
             QCOMPARE(downloads.entryList(QDir::Files), mode == "api" ? QStringList{firstName} : QStringList{});
-            if (mode == "cancel") {
-                auto *cancel = progress->findChild<QPushButton *>();
-                QVERIFY(cancel && cancel->text() == QStringLiteral("取消"));
-                cancel->click();
+            if (cancelDownload) {
+                if (mode == "cancel-escape") {
+                    QTest::keyClick(progress, Qt::Key_Escape);
+                } else if (mode == "cancel-close") {
+                    QCloseEvent event;
+                    QSpontaneKeyEvent::setSpontaneous(&event);
+                    qApp->notify(progress, &event);
+                    QVERIFY(event.isAccepted());
+                } else {
+                    auto *cancel = progress->findChild<QPushButton *>("cancelUpdateDownload");
+                    QVERIFY(cancel && cancel->text() == QStringLiteral("取消"));
+                    cancel->click();
+                }
                 QTRY_VERIFY(!progress);
             } else {
                 server.finishStream();
@@ -1676,16 +1790,22 @@ class PairTest : public QObject
         const auto saved = [&] { return visibleUpdateMessage(window, "updateSavedDialog"); };
         if (mode == "tampered" || untrustedRedirect || badSums) {
             QTRY_VERIFY_WITH_TIMEOUT(error(), 3000);
+            verifyFixedDialogSize(*error(), 400);
+            QCOMPARE(error()->headerIcon(), UnifiedDialog::Icon::Error);
             const auto detail = mode == "tampered" ? QStringLiteral("SHA-256 校验失败")
                 : untrustedRedirect ? QStringLiteral("重定向地址不受信任") : QStringLiteral("缺少有效的安装包摘要");
             QVERIFY(error()->text().contains(detail));
-            error()->button(QMessageBox::Ok)->click();
+            auto *ok = error()->findChild<QPushButton *>("messageAcceptButton");
+            QVERIFY(ok);
+            ok->click();
             QVERIFY(downloads.entryList(QDir::Files).isEmpty());
-        } else if (mode == "cancel") {
+        } else if (cancelDownload) {
             QVERIFY(!error() && !saved());
             QVERIFY(downloads.entryList(QDir::Files).isEmpty());
         } else {
             QTRY_VERIFY_WITH_TIMEOUT(saved(), 3000);
+            verifyFixedDialogSize(*saved(), 400);
+            QCOMPARE(saved()->headerIcon(), UnifiedDialog::Icon::Success);
             const auto name = mode == "api" ? baseName + " (1)" + suffix : firstName;
             QFile output(downloads.filePath(name));
             QVERIFY(output.open(QIODevice::ReadOnly));
@@ -1695,18 +1815,212 @@ class PairTest : public QObject
                 QVERIFY(existing.open(QIODevice::ReadOnly));
                 QCOMPARE(existing.readAll(), QByteArray("existing"));
             }
-            QVERIFY(saved()->text().contains(QStringLiteral("已通过 SHA-256 校验")));
-            const auto buttons = saved()->buttons();
-            QVERIFY(std::any_of(buttons.cbegin(), buttons.cend(), [](const auto *button) {
-                return button->text() == QStringLiteral("立即打开安装包");
-            }));
-            saved()->escapeButton()->click();
+            QCOMPARE(saved()->text(), QDir::toNativeSeparators(downloads.filePath(name)));
+            auto *subtitle = saved()->findChild<QLabel *>("dialogHeaderSubtitle");
+            QVERIFY(subtitle && subtitle->text().contains(QStringLiteral("已通过 SHA-256 校验")));
+            auto *open = saved()->findChild<QPushButton *>("messageAcceptButton");
+            QVERIFY(open && open->text() == QStringLiteral("立即打开安装包"));
+            auto *cancel = saved()->findChild<QPushButton *>("messageCancelButton");
+            QVERIFY(cancel && cancel->text() == QStringLiteral("取消"));
+            QTest::keyClick(saved(), Qt::Key_Escape);
+            QVERIFY(!saved());
         }
+        QCOMPARE(canceled.size(), cancelDownload ? 1 : 0);
         QCOMPARE(server.paths, expectedPaths);
         QVERIFY(otherServer.paths.isEmpty());
         QVERIFY(QDir(files.filePath("updates")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
         QVERIFY(action->isEnabled());
         QCOMPARE(action->text(), QStringLiteral("检查更新…"));
+    }
+
+    void updateProgressDialogKeepsFixedSize()
+    {
+        ProgressDialog dialog(nullptr, QStringLiteral("12345.67890.12345-r1234567890"));
+        dialog.show();
+        auto *percent = dialog.findChild<QLabel *>("updateProgressPercent");
+        auto *bar = dialog.findChild<QProgressBar *>();
+        QVERIFY(percent && percent->isVisible() && bar && bar->isVisible());
+        const auto verifySize = [&] {
+            QCOMPARE(dialog.size(), QSize(400, 226));
+            QCOMPARE(dialog.minimumSize(), QSize(400, 226));
+            QCOMPARE(dialog.minimumSize(), dialog.maximumSize());
+        };
+        verifySize();
+        QCOMPARE(dialog.headerIcon(), UnifiedDialog::Icon::Download);
+        QCOMPARE(dialog.maximum(), 0);
+        QCOMPARE(dialog.value(), 0);
+        QCOMPARE(dialog.statusText(), QStringLiteral("正在获取 SHA-256 校验清单…"));
+        QCOMPARE(dialog.detailText(), QStringLiteral("正在连接 GitHub 发布校验清单…"));
+        QCOMPARE(percent->text(), QStringLiteral("校验中"));
+        QCOMPARE(percent->font().weight(), QFont::DemiBold);
+        QCOMPARE(bar->height(), 8);
+
+        const QStringList details{QStringLiteral("已下载 0.0 MB"),
+                                  QStringLiteral("已下载 99999.9 MB / 999999999.9 MB ").repeated(20)};
+        for (const int value : {0, 50, 100}) {
+            for (const auto &detail : details) {
+                dialog.setDownloadProgress(detail, value);
+                QCoreApplication::processEvents();
+                verifySize();
+                QCOMPARE(dialog.maximum(), 100);
+                QCOMPARE(dialog.value(), value);
+                QCOMPARE(dialog.detailText(), detail);
+                QCOMPARE(percent->text(), QStringLiteral("%1%").arg(value));
+            }
+        }
+        QCOMPARE(dialog.statusText(), QStringLiteral("正在下载安装包…"));
+        dialog.setDownloadProgress(details.last());
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog.maximum(), 0);
+        QCOMPARE(percent->text(), QStringLiteral("下载中"));
+        verifySize();
+    }
+
+    void progressDialogCancelSources_data()
+    {
+        QTest::addColumn<QString>("trigger");
+        QTest::addColumn<int>("expected");
+        QTest::newRow("button") << QStringLiteral("取消按钮") << 1;
+        QTest::newRow("escape") << QStringLiteral("Esc") << 1;
+        QTest::newRow("window-close") << QStringLiteral("标题栏") << 1;
+        QTest::newRow("programmatic-close") << QStringLiteral("close") << 0;
+        QTest::newRow("accept") << QStringLiteral("accept") << 0;
+    }
+
+    void progressDialogCancelSources()
+    {
+        QFETCH(QString, trigger);
+        QFETCH(int, expected);
+        ProgressDialog dialog(nullptr, QStringLiteral(WWMM_VERSION_STRING));
+        dialog.show();
+        QSignalSpy canceled(&dialog, &ProgressDialog::canceled);
+        if (trigger == "取消按钮") {
+            auto *cancel = dialog.findChild<QPushButton *>("cancelUpdateDownload");
+            QVERIFY(cancel);
+            QTest::mouseClick(cancel, Qt::LeftButton);
+        } else if (trigger == "Esc") {
+            QTest::keyClick(&dialog, Qt::Key_Escape);
+        } else if (trigger == "标题栏") {
+            QCloseEvent event;
+            QSpontaneKeyEvent::setSpontaneous(&event);
+            qApp->notify(&dialog, &event);
+            QVERIFY(event.isAccepted());
+        } else if (trigger == "close") {
+            QVERIFY(dialog.close());
+        } else {
+            dialog.accept();
+        }
+        QVERIFY(!dialog.isVisible());
+        QCOMPARE(canceled.size(), expected);
+    }
+
+    void releaseMessageKeepsFixedSize()
+    {
+        const auto notes = QStringLiteral("修复连接问题并调整设备发现。\n").repeated(30).trimmed();
+        MessageDialog dialog(nullptr, QStringLiteral("发现新版本"), notes, UnifiedDialog::Icon::App,
+                             UnifiedDialog::Width::Standard, {}, QStringLiteral("v2.7.5"));
+        auto *page = dialog.addFooterButton(QStringLiteral("打开发布页"), UnifiedDialog::ButtonRole::Secondary,
+                                            UnifiedDialog::Side::Left);
+        dialog.addCancelButton(QStringLiteral("取消"));
+        auto *download = dialog.addAcceptButton(QStringLiteral("下载并更新"));
+        dialog.open();
+        verifyFixedDialogSize(dialog, 440);
+        verifySecondaryDialogButton(*page);
+        QCOMPARE(download->font().pixelSize(), 13);
+        QCOMPARE(download->font().weight(), QFont::DemiBold);
+        QCOMPARE(dialog.text(), notes);
+        auto *body = dialog.findChild<QTextEdit *>("dialogMessageText");
+        QVERIFY(body && body->isVisible());
+        QTRY_VERIFY(body->verticalScrollBar()->maximum() > 0);
+
+        const auto size = dialog.size();
+        dialog.resize(size.width(), size.height() + 100);
+        QCOMPARE(dialog.size(), size);
+    }
+
+    void unifiedDialogFollowsTheme()
+    {
+        auto *hints = QGuiApplication::styleHints();
+        const auto scheme = hints->colorScheme();
+        const auto original = QApplication::palette();
+        const auto restore = qScopeGuard([&] {
+            if (scheme != Qt::ColorScheme::Unknown)
+                hints->unsetColorScheme();
+            QApplication::setPalette(original);
+        });
+        auto light = original, dark = original;
+        light.setColor(QPalette::Window, QColor("#ECEEF2"));
+        dark.setColor(QPalette::Window, QColor("#1E222A"));
+        if (scheme != Qt::ColorScheme::Unknown) {
+            hints->setColorScheme(Qt::ColorScheme::Light);
+            if (hints->colorScheme() != Qt::ColorScheme::Light)
+                QSKIP("当前窗口平台不支持测试时覆盖系统主题");
+        }
+        QApplication::setPalette(light);
+        ProgressDialog dialog(nullptr, QStringLiteral(WWMM_VERSION_STRING));
+        dialog.setDownloadProgress(QStringLiteral("已下载 1.0 MB / 2.0 MB"), 50);
+        dialog.show();
+        auto *icon = dialog.findChild<QWidget *>("dialogHeaderIcon");
+        auto *bar = dialog.findChild<QProgressBar *>();
+        auto *subtitle = dialog.findChild<QLabel *>("dialogHeaderSubtitle");
+        auto *status = dialog.findChild<QLabel *>("updateProgressStatus");
+        auto *detail = dialog.findChild<QLabel *>("updateProgressDetail");
+        auto *percent = dialog.findChild<QLabel *>("updateProgressPercent");
+        QVERIFY(icon && bar && subtitle && status && detail && percent);
+        // 用实心字形抽样，避免细笔画的抗锯齿影响前景色断言。
+        for (auto *label : {subtitle, status, detail, percent})
+            label->setText(QStringLiteral("██"));
+        const auto overrideTextPalette = [subtitle, status, detail] {
+            for (auto *label : {subtitle, status, detail}) {
+                auto palette = label->palette();
+                palette.setColor(QPalette::WindowText, QColor("#FF00FF"));
+                label->setPalette(palette);
+            }
+        };
+        overrideTextPalette();
+        const auto sample = [](QWidget &widget, const QPoint &point) {
+            const auto image = widget.grab().toImage();
+            return image.pixelColor((QPointF(point) * image.devicePixelRatio()).toPoint());
+        };
+        const auto hasColor = [](QWidget &widget, const QColor &color) {
+            const auto image = widget.grab().toImage().convertToFormat(QImage::Format_RGB32);
+            for (int y = 0; y < image.height(); ++y) {
+                const auto *pixels = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+                if (std::find(pixels, pixels + image.width(), color.rgb()) != pixels + image.width())
+                    return true;
+            }
+            return false;
+        };
+        QCOMPARE(sample(dialog, {3, 3}), QColor("#ECEEF2"));
+        QCOMPARE(sample(*icon, {10, 10}), QColor("#E3EEFC"));
+        QCOMPARE(sample(*bar, {20, 4}), QColor("#245DB7"));
+        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#E2E6ED"));
+        QVERIFY(hasColor(*subtitle, QColor("#4C596B")));
+        QVERIFY(hasColor(*status, QColor("#263247")));
+        QVERIFY(hasColor(*detail, QColor("#4C596B")));
+        QVERIFY(hasColor(*percent, QColor("#245DB7")));
+        if (scheme == Qt::ColorScheme::Unknown) {
+            QApplication::setPalette(dark);
+        } else {
+            hints->setColorScheme(Qt::ColorScheme::Dark);
+            if (hints->colorScheme() != Qt::ColorScheme::Dark)
+                QSKIP("当前窗口平台不支持测试时覆盖系统主题");
+        }
+        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#1E222A"));
+        QCOMPARE(sample(*icon, {10, 10}), QColor("#263B59"));
+        QCOMPARE(sample(*bar, {20, 4}), QColor("#5B96F7"));
+        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#343B48"));
+        overrideTextPalette();
+        QVERIFY(hasColor(*subtitle, QColor("#9AA6B8")));
+        QVERIFY(hasColor(*status, QColor("#E8EDF5")));
+        QVERIFY(hasColor(*detail, QColor("#9AA6B8")));
+        QVERIFY(hasColor(*percent, QColor("#8DB8FF")));
+        QCOMPARE(dialog.size(), QSize(400, 226));
+        if (scheme == Qt::ColorScheme::Unknown)
+            dialog.setPalette(light);
+        else
+            hints->setColorScheme(Qt::ColorScheme::Light);
+        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#ECEEF2"));
     }
 
     void alreadyCurrentRelease()
@@ -1724,16 +2038,24 @@ class PairTest : public QObject
         DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path()});
         QString notice;
         Qt::WindowModality modality = Qt::NonModal;
-        bool hasIcon = false;
+        UnifiedDialog::Icon icon = UnifiedDialog::Icon::None;
+        int width = 0;
+        bool wasActive = false, enterClosed = false;
         QTimer dismissNotice;
         connect(&dismissNotice, &QTimer::timeout, &window, [&] {
-            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (box && box->button(QMessageBox::Ok)) {
-                notice = box->text();
-                modality = box->windowModality();
-                hasIcon = !box->iconPixmap().isNull();
-                box->button(QMessageBox::Ok)->click();
+            if (auto *dialog = visibleUpdateMessage(window, "updateCurrentDialog")) {
+                notice = dialog->text();
+                modality = dialog->windowModality();
+                icon = dialog->headerIcon();
+                width = dialog->width();
+                wasActive = QApplication::activeModalWidget() == dialog;
+                verifyFixedDialogSize(*dialog, 400);
                 dismissNotice.stop();
+                QPointer<MessageDialog> noticeDialog(dialog);
+                QTest::keyClick(dialog, Qt::Key_Return);
+                enterClosed = !noticeDialog || !noticeDialog->isVisible();
+                if (!enterClosed)
+                    noticeDialog->reject();
             }
         });
         dismissNotice.start(10);
@@ -1741,7 +2063,9 @@ class PairTest : public QObject
         QTRY_VERIFY_WITH_TIMEOUT(!notice.isEmpty(), 3000);
         QCOMPARE(notice, QStringLiteral("当前已是最新版本（WWMM Remote v" WWMM_VERSION_STRING "）。"));
         QCOMPARE(modality, Qt::ApplicationModal);
-        QVERIFY(hasIcon);
+        QCOMPARE(icon, UnifiedDialog::Icon::Info);
+        QCOMPARE(width, 400);
+        QVERIFY(wasActive && enterClosed);
         QCOMPARE(server.paths, QList<QByteArray>{releaseApiPath});
         QVERIFY(menu.findChild<QAction *>("checkForUpdates")->isEnabled());
     }
@@ -1881,24 +2205,37 @@ class PairTest : public QObject
         QVERIFY(!triggerCheckForUpdates(&panel));
 
         about->trigger();
-        QPointer<QDialog> dialog(panel.findChild<QDialog *>("aboutDialog"));
+        QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("aboutDialog"));
         QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
+        verifyFixedDialogSize(*dialog, 440);
+        const auto size = dialog->size();
         about->trigger();
-        QCOMPARE(panel.findChildren<QDialog *>("aboutDialog").size(), 1);
-        QCOMPARE(panel.findChild<QDialog *>("aboutDialog"), dialog.data());
+        QCOMPARE(panel.findChildren<UnifiedDialog *>("aboutDialog"), QList<UnifiedDialog *>{dialog.data()});
 
-        auto *info = dialog->findChild<QLabel *>("aboutVersionInfo");
+        auto *info = dialog->findChild<QWidget *>("aboutVersionInfo");
         QVERIFY(info && info->isVisible());
-        QVERIFY(info->text().contains(QStringLiteral("v%1").arg(version)));
-        QVERIFY(info->text().contains(architecture));
-        QVERIFY(info->text().contains(QSysInfo::prettyProductName()));
-        QVERIFY(info->text().contains(QStringLiteral("MIT License")));
+        auto *versionLabel = info->findChild<QLabel *>("aboutVersion");
+        auto *cpuLabel = info->findChild<QLabel *>("aboutArchitecture");
+        auto *osLabel = info->findChild<QLabel *>("aboutOperatingSystem");
+        auto *licenseLabel = info->findChild<QLabel *>("aboutLicense");
+        QVERIFY(versionLabel && cpuLabel && osLabel && licenseLabel);
+        QVERIFY(versionLabel->isVisible() && cpuLabel->isVisible() && osLabel->isVisible() && licenseLabel->isVisible());
+        auto versionInfo = QStringLiteral("v%1").arg(version);
         if constexpr (WWMM_BUILD_NUMBER > 0)
-            QVERIFY(info->text().contains(QStringLiteral("构建 %1").arg(WWMM_BUILD_NUMBER)));
+            versionInfo += QStringLiteral("（构建 %1）").arg(WWMM_BUILD_NUMBER);
+        QCOMPARE(versionLabel->text(), versionInfo);
+        QCOMPARE(cpuLabel->text(), architecture);
+        QCOMPARE(osLabel->text(), QSysInfo::prettyProductName());
+        QCOMPARE(licenseLabel->text(), QStringLiteral("MIT License"));
+        for (auto *value : {versionLabel, cpuLabel, osLabel, licenseLabel})
+            QCOMPARE(value->alignment(), Qt::AlignRight | Qt::AlignVCenter);
+        for (auto *value : {versionLabel, cpuLabel})
+            QCOMPARE(value->fontMetrics().horizontalAdvance(u'i'), value->fontMetrics().horizontalAdvance(u'W'));
 
         auto *aboutCheck = dialog->findChild<QPushButton *>("aboutCheckUpdates");
         QVERIFY(aboutCheck && aboutCheck->isVisible());
         QCOMPARE(aboutCheck->text(), QStringLiteral("检查更新"));
+        verifySecondaryDialogButton(*aboutCheck);
         aboutCheck->click();
         QVERIFY(!triggerCheckForUpdates(dialog));
 
@@ -1908,24 +2245,32 @@ class PairTest : public QObject
         const auto updateError = [&] { return visibleUpdateMessage(window, "updateErrorDialog"); };
         localCheck->trigger();
         QTRY_VERIFY(updateError());
+        verifyFixedDialogSize(*updateError(), 400);
         QCOMPARE(updateError()->text(), QStringLiteral("更新地址不受信任。"));
-        updateError()->button(QMessageBox::Ok)->click();
+        auto *ok = updateError()->findChild<QPushButton *>("messageAcceptButton");
+        QVERIFY(ok);
+        ok->click();
         aboutCheck->click();
         QTRY_VERIFY(updateError());
         QCOMPARE(updateError()->text(), QStringLiteral("更新地址不受信任。"));
-        updateError()->button(QMessageBox::Ok)->click();
+        ok = updateError()->findChild<QPushButton *>("messageAcceptButton");
+        QVERIFY(ok);
+        ok->click();
 
         auto *copy = dialog->findChild<QPushButton *>("copyVersionInfo");
         QVERIFY(copy && copy->isVisible());
+        verifySecondaryDialogButton(*copy);
         const auto copyText = copy->text();
         QTest::mouseClick(copy, Qt::LeftButton);
-        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("WWMM Remote\n") + info->text());
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("WWMM Remote\n版本：%1\nCPU 架构：%2\n操作系统：%3\n开源协议：MIT License")
+                     .arg(versionInfo, architecture, QSysInfo::prettyProductName()));
         QCOMPARE(copy->text(), QStringLiteral("已复制"));
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->size(), size);
         QTRY_COMPARE(copy->text(), copyText);
+        QCOMPARE(dialog->size(), size);
 
-        auto *buttons = dialog->findChild<QDialogButtonBox *>();
-        QVERIFY(buttons);
-        auto *close = buttons->button(QDialogButtonBox::Close);
+        auto *close = dialog->findChild<QPushButton *>("closeAboutDialog");
         QVERIFY(close && close->isVisible());
         QTest::mouseClick(copy, Qt::LeftButton);
         QTest::mouseClick(close, Qt::LeftButton);
@@ -2187,17 +2532,21 @@ class PairTest : public QObject
         auto *scope = panel.settingsMenu()->findChild<QAction *>("privateRoutedSetting");
         QVERIFY(manual && scope);
         manual->click();
-        QPointer<QDialog> dialog(panel.findChild<QDialog *>("manualPairDialog"));
-        QVERIFY(dialog && dialog->isVisible());
+        QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("manualPairDialog"));
+        QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
+        verifyFixedDialogSize(*dialog, 440);
+        QCOMPARE(dialog->headerIcon(), UnifiedDialog::Icon::None);
+        const auto size = dialog->size();
         manual->click();
-        QCOMPARE(panel.findChildren<QDialog *>("manualPairDialog").size(), 1);
-        QCOMPARE(panel.findChild<QDialog *>("manualPairDialog"), dialog.data());
+        QCOMPARE(panel.findChildren<UnifiedDialog *>("manualPairDialog"), QList<UnifiedDialog *>{dialog.data()});
         auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");
         auto *code = dialog->findChild<QLineEdit *>("manualCodeInput");
         auto *allowRouted = dialog->findChild<QCheckBox *>("manualPrivateRoutedCheck");
         auto *hint = dialog->findChild<QLabel *>("manualPairHint");
         auto *confirm = dialog->findChild<QPushButton *>("manualPairConfirm");
         QVERIFY(address && code && allowRouted && hint && confirm);
+        QCOMPARE(address->height(), 34);
+        QCOMPARE(code->height(), 34);
         QVERIFY(!allowRouted->isChecked() && !confirm->isEnabled());
         code->setText("a1234 56789");
         QCOMPARE(code->text(), QStringLiteral("12345678"));
@@ -2205,6 +2554,9 @@ class PairTest : public QObject
         QVERIFY(!confirm->isEnabled() && hint->text().contains("端口无效"));
         address->setText("10.126.126.2");
         QVERIFY(!confirm->isEnabled() && hint->text().contains("不在直连局域网内"));
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->size(), size);
+        QVERIFY(hint->height() >= hint->heightForWidth(hint->width()));
         allowRouted->click();
         QCOMPARE(node.probe.scope(), NetworkScope::PrivateRouted);
         QVERIFY(scope->isChecked() && confirm->isEnabled() && hint->text().isEmpty());
@@ -2216,6 +2568,10 @@ class PairTest : public QObject
         node.links.clear();
         node.probe.refresh();
         QVERIFY(!confirm->isEnabled() && hint->text().contains("虚拟网卡"));
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->size(), size);
+        QTest::keyClick(address, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog);
     }
 
     void manualPairDialogPairsAndAutoConnects()
@@ -2239,7 +2595,7 @@ class PairTest : public QObject
         QVERIFY(manual && devices && devices->currentItem());
         QCOMPARE(devices->currentItem()->data(Qt::UserRole).toByteArray(), previous.store.publicKey());
         manual->click();
-        QPointer<QDialog> dialog(panel.findChild<QDialog *>("manualPairDialog"));
+        QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("manualPairDialog"));
         QVERIFY(dialog && dialog->isVisible());
         auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");
         auto *code = dialog->findChild<QLineEdit *>("manualCodeInput");
@@ -2376,34 +2732,44 @@ class PairTest : public QObject
         auto *devices = panel.findChild<QListWidget *>("deviceList");
         QVERIFY(edit && edit->isEnabled() && devices && devices->currentItem());
         edit->trigger();
-        QPointer<QDialog> dialog(panel.findChild<QDialog *>("editEndpointDialog"));
+        QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("editEndpointDialog"));
         QVERIFY(dialog && dialog->isVisible());
+        verifyFixedDialogSize(*dialog, 400);
+        QCOMPARE(dialog->headerIcon(), UnifiedDialog::Icon::None);
+        auto *subtitle = dialog->findChild<QLabel *>("dialogHeaderSubtitle");
+        QVERIFY(subtitle && subtitle->isVisible());
+        QCOMPARE(subtitle->text(), QStringLiteral("为已配对设备指定固定 IP 或端口，留空则清除"));
+        QCOMPARE(dialog->windowModality(), Qt::WindowModal);
+        const auto size = dialog->size();
         auto *input = dialog->findChild<QLineEdit *>("editEndpointInput");
-        auto *buttons = dialog->findChild<QDialogButtonBox *>();
-        QVERIFY(input && buttons);
-        auto *save = buttons->button(QDialogButtonBox::Save);
-        QVERIFY(save && save->isEnabled());
+        auto *save = dialog->findChild<QPushButton *>("saveEndpointButton");
+        QVERIFY(input && save && save->isEnabled());
+        QCOMPARE(input->accessibleName(), QStringLiteral("连接地址"));
         QCOMPARE(input->text(), formatEndpoint(original));
         for (const auto *invalid : {"8.8.8.8", "10.1.2.3:0", "peer.local"}) {
             input->setText(QString::fromLatin1(invalid));
             QVERIFY(!save->isEnabled());
         }
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->size(), size);
         input->setText("fd00::2");
         QVERIFY(save->isEnabled());
-        save->click();
+        QTest::keyClick(input, Qt::Key_Return);
         QTRY_VERIFY(dialog.isNull());
         const Endpoint updated{QHostAddress("fd00::2"), defaultProbePort};
         QCOMPARE(node.store.savedEndpoint(key), std::optional(updated));
         QVERIFY(devices->currentItem()->toolTip().contains(formatEndpoint(updated)));
 
         edit->trigger();
-        dialog = panel.findChild<QDialog *>("editEndpointDialog");
+        dialog = panel.findChild<UnifiedDialog *>("editEndpointDialog");
         QVERIFY(dialog && dialog->isVisible());
         input = dialog->findChild<QLineEdit *>("editEndpointInput");
         QVERIFY(input);
         QCOMPARE(input->text(), formatEndpoint(updated));
         input->clear();
-        dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+        save = dialog->findChild<QPushButton *>("saveEndpointButton");
+        QVERIFY(save);
+        save->click();
         QTRY_VERIFY(dialog.isNull());
         QVERIFY(!node.store.savedEndpoint(key));
         QCOMPARE(devices->currentItem()->toolTip(), fingerprint(key));
@@ -5457,8 +5823,8 @@ int main(int argc, char **argv)
             return 6;
         home.hide();
         about->trigger();
-        auto *dialog = home.findChild<QDialog *>("aboutDialog");
-        if (!dialog || !dialog->isVisible() || home.isVisible())
+        auto *dialog = home.findChild<UnifiedDialog *>("aboutDialog");
+        if (!dialog || !dialog->isVisible() || dialog->width() != 440 || home.isVisible())
             return 7;
         dialog->close();
         home.show();

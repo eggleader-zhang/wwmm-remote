@@ -4,11 +4,11 @@
 #include "desktop_update.h"
 #include "desktop_viewer.h"
 #include "devices_panel.h"
+#include "dialog_kit.h"
 #include "release_version.h"
 #include <QAction>
 #include <QApplication>
 #include <QCursor>
-#include <QMessageBox>
 #include <QSignalBlocker>
 #include <QSysInfo>
 #ifdef Q_OS_MACOS
@@ -157,7 +157,7 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
             const QSignalBlocker block(autoStart);
             autoStart->setChecked(!enabled);
         }
-        QMessageBox::warning(&window_, autoStart->text(), error);
+        MessageDialog::warning(&window_, autoStart->text(), error);
     });
     stop_ = menu_.addAction(tr("停止共享"));
     stop_->setVisible(false);
