@@ -469,6 +469,84 @@ struct DesktopTransportTest {
 };
 } // wwmm 命名空间
 
+namespace {
+struct HostPrivacyBarSession {
+    const IsolatedViewerSettings settings;
+    Node viewer{"查看工作站"}, host{"共享工作站"};
+    const bool ready = settings.isValid() && prepare();
+    DesktopSession receive{viewer.probe, viewer.store, {}};
+    DesktopSession share{host.probe, host.store, [](QString &) { return true; }};
+    Discovery discovery{host.probe, host.store.publicKey(), host.name,
+                        [](QObject *parent) { return new FakeDns(parent); }};
+    QWidget window;
+    QMenu menu;
+    DesktopControls controls{share, discovery, &menu, &window};
+
+    void request(bool interactive = true)
+    {
+        DesktopTransportTest::startUiSession(receive, share, host.links.first(), host.store.publicKey(), interactive);
+    }
+
+    bool start(bool interactive = true)
+    {
+        request(interactive);
+        if (!QTest::qWaitFor([this] { return share.state() == DesktopSession::Requested; }))
+            return false;
+        share.accept();
+        return QTest::qWaitFor([this] {
+            return share.state() == DesktopSession::Sharing && receive.state() == DesktopSession::Viewing;
+        });
+    }
+
+  private:
+    bool prepare()
+    {
+        QString error;
+        if (host.links.isEmpty() || !viewer.store.open(error) || !host.store.open(error))
+            return false;
+        host.probe.setReceiving(true);
+        return viewer.store.remember(host.store.publicKey(), host.name, error) &&
+               host.store.remember(viewer.store.publicKey(), viewer.name, error);
+    }
+};
+
+QWidget *findHostPrivacyBar()
+{
+    for (auto *widget : QApplication::topLevelWidgets())
+        if (widget->objectName() == "hostPrivacyBar")
+            return widget;
+    return nullptr;
+}
+
+void sendPrivacyMouse(QWidget &widget, QEvent::Type type, QPoint global, Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, QPointF(widget.mapFromGlobal(global)), QPointF(global), button, buttons, Qt::NoModifier);
+    QCoreApplication::sendEvent(&widget, &event);
+}
+
+void dragPrivacyBarTo(QWidget &bar, QPoint position)
+{
+    // 从胶囊状态点处抓起，使用全局坐标，避免窗口移动后改变测试事件的落点。
+    const QPoint grip(14, bar.height() / 2);
+    sendPrivacyMouse(bar, QEvent::MouseButtonPress, bar.mapToGlobal(grip), Qt::LeftButton, Qt::LeftButton);
+    sendPrivacyMouse(bar, QEvent::MouseMove, position + grip, Qt::NoButton, Qt::LeftButton);
+    sendPrivacyMouse(bar, QEvent::MouseButtonRelease, position + grip, Qt::LeftButton, Qt::NoButton);
+}
+
+void enterPrivacyBar(QWidget &bar)
+{
+    const auto local = bar.rect().center();
+    QEnterEvent event{QPointF(local), QPointF(local), QPointF(bar.mapToGlobal(local))};
+    QCoreApplication::sendEvent(&bar, &event);
+}
+
+void leavePrivacyBar(QWidget &bar)
+{
+    QEvent event(QEvent::Leave);
+    QCoreApplication::sendEvent(&bar, &event);
+}
+} // 匿名命名空间
+
 class PairTest : public QObject
 {
     Q_OBJECT
@@ -4667,47 +4745,30 @@ class PairTest : public QObject
 
     void hostPrivacyBarSharingLifecycle()
     {
-        const IsolatedViewerSettings settings;
-        QVERIFY(settings.isValid());
-        Node viewer("查看工作站"), host("共享工作站");
-        QVERIFY(!host.links.isEmpty());
-        QString error;
-        QVERIFY(viewer.store.open(error) && host.store.open(error));
-        host.probe.setReceiving(true);
-        QVERIFY(viewer.store.remember(host.store.publicKey(), host.name, error));
-        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
-        DesktopSession receive(viewer.probe, viewer.store, {});
-        DesktopSession share(host.probe, host.store, [](QString &) { return true; });
-        Discovery discovery(host.probe, host.store.publicKey(), host.name,
-                            [](QObject *parent) { return new FakeDns(parent); });
-        QWidget hostWindow;
-        QMenu hostSettings;
-        DesktopControls controls(share, discovery, &hostSettings, &hostWindow);
-        auto findBar = []() -> QWidget * {
-            for (auto *widget : QApplication::topLevelWidgets())
-                if (widget->objectName() == "hostPrivacyBar")
-                    return widget;
-            return nullptr;
-        };
+        HostPrivacyBarSession session;
+        QVERIFY(session.ready);
+        auto &share = session.share;
+        auto &receive = session.receive;
 
         for (const bool interactive : {false, true}) {
-            DesktopTransportTest::startUiSession(receive, share, host.links.first(), host.store.publicKey(), interactive);
+            session.request(interactive);
             QTRY_COMPARE(share.state(), DesktopSession::Requested);
-            QVERIFY(!findBar());
+            QVERIFY(!findHostPrivacyBar());
             share.accept();
             QTRY_COMPARE(share.state(), DesktopSession::Sharing);
             QTRY_COMPARE(receive.state(), DesktopSession::Viewing);
-            const QPointer<QWidget> bar(findBar());
+            const QPointer<QWidget> bar(findHostPrivacyBar());
             QVERIFY(bar && bar->isVisible() && bar->windowType() == Qt::Tool);
             QVERIFY(bar->testAttribute(Qt::WA_TranslucentBackground));
             QVERIFY(bar->testAttribute(Qt::WA_ShowWithoutActivating));
             QVERIFY(bar->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
             QVERIFY(bar->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
 #ifdef Q_OS_MACOS
+            QVERIFY(bar->testAttribute(Qt::WA_MacAlwaysShowToolWindow));
             if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
                 QVERIFY(isMacNonActivatingPanel(bar->windowHandle()));
 #endif
-            hostWindow.hide();
+            session.window.hide();
             QTRY_VERIFY(!hasVisibleAppWindow());
             QVERIFY(shouldShowDevicesOnActivate());
             auto *status = bar->findChild<QLabel *>("hostPrivacyStatus");
@@ -4715,9 +4776,13 @@ class PairTest : public QObject
             auto *collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
             auto *stop = bar->findChild<QPushButton *>("hostPrivacyStop");
             QVERIFY(status && sound && collapse && stop);
+            QCOMPARE(bar->cursor().shape(), Qt::OpenHandCursor);
+            for (const auto *button : {sound, collapse, stop})
+                QCOMPARE(button->cursor().shape(), Qt::PointingHandCursor);
             const auto message = (interactive ? QStringLiteral("正在被 %1 控制") : QStringLiteral("正在向 %1 共享"))
-                                     .arg(viewer.name);
+                                     .arg(session.viewer.name);
             QCOMPARE(status->text(), message);
+            QCOMPARE(bar->accessibleName(), message);
             QCOMPARE(sound->isVisible(), interactive);
             const auto area = bar->screen()->availableGeometry();
             QTRY_COMPARE(bar->pos(), QPoint(area.x() + (area.width() - bar->width()) / 2, area.y() + 8));
@@ -4742,18 +4807,15 @@ class PairTest : public QObject
                 const auto initial = bar->pos();
                 const QPoint local(14, bar->height() / 2);
                 const auto global = bar->mapToGlobal(local);
-                QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(global),
-                                  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-                QCoreApplication::sendEvent(bar, &press);
+                sendPrivacyMouse(*bar, QEvent::MouseButtonPress, global, Qt::LeftButton, Qt::LeftButton);
                 QVERIFY(!shouldShowDevicesOnActivate());
-                QMouseEvent drag(QEvent::MouseMove, QPointF(local + QPoint(34, 12)), QPointF(global + QPoint(34, 12)),
-                                 Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-                QCoreApplication::sendEvent(bar, &drag);
+                QCOMPARE(bar->cursor().shape(), Qt::ClosedHandCursor);
+                const auto destination = global + QPoint(34, 12);
+                sendPrivacyMouse(*bar, QEvent::MouseMove, destination, Qt::NoButton, Qt::LeftButton);
                 QVERIFY(!shouldShowDevicesOnActivate());
-                QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(global + QPoint(34, 12)),
-                                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-                QCoreApplication::sendEvent(bar, &release);
-                QCOMPARE(bar->pos(), initial + QPoint(34, 0));
+                sendPrivacyMouse(*bar, QEvent::MouseButtonRelease, destination, Qt::LeftButton, Qt::NoButton);
+                QCOMPARE(bar->pos(), initial + QPoint(34, 12));
+                QCOMPARE(bar->cursor().shape(), Qt::OpenHandCursor);
                 QVERIFY(shouldShowDevicesOnActivate());
 #ifdef Q_OS_MACOS
                 if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
@@ -4767,7 +4829,287 @@ class PairTest : public QObject
             }
             QTRY_COMPARE(share.state(), DesktopSession::Idle);
             QTRY_COMPARE(receive.state(), DesktopSession::Idle);
-            QTRY_VERIFY(!bar && !findBar());
+            QTRY_VERIFY(!bar && !findHostPrivacyBar());
+        }
+    }
+
+    void hostPrivacyBarPositionMemory()
+    {
+        HostPrivacyBarSession session;
+        QVERIFY(session.ready && session.start());
+        QPointer<QWidget> bar(findHostPrivacyBar());
+        QVERIFY(bar && bar->isVisible());
+        const auto area = bar->screen()->availableGeometry();
+        const auto defaultPosition = QPoint(area.left() + (area.width() - bar->width()) / 2, area.top() + 8);
+        QCOMPARE(bar->pos(), defaultPosition);
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("none"));
+        const auto origin = bar->mapToGlobal(QPoint(14, bar->height() / 2));
+        const auto jitter = origin - QPoint(0, 2);
+        sendPrivacyMouse(*bar, QEvent::MouseButtonPress, origin, Qt::LeftButton, Qt::LeftButton);
+        sendPrivacyMouse(*bar, QEvent::MouseMove, jitter, Qt::NoButton, Qt::LeftButton);
+        QCOMPARE(bar->pos(), defaultPosition);
+        sendPrivacyMouse(*bar, QEvent::MouseButtonRelease, jitter, Qt::LeftButton, Qt::NoButton);
+        leavePrivacyBar(*bar);
+        QTest::qWait(450);
+        QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+        QCOMPARE(bar->pos(), defaultPosition);
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("none"));
+        QVERIFY(!QSettings().childGroups().contains(QStringLiteral("hostPrivacyBar")));
+
+        // 达到阈值后沿原抓取点移动，向上拖 8 像素即可从默认位置吸附。
+        enterPrivacyBar(*bar);
+        sendPrivacyMouse(*bar, QEvent::MouseButtonPress, origin, Qt::LeftButton, Qt::LeftButton);
+        const QPoint threshold(1, -3);
+        sendPrivacyMouse(*bar, QEvent::MouseMove, origin + threshold, Qt::NoButton, Qt::LeftButton);
+        QCOMPARE(bar->pos(), defaultPosition + threshold);
+        const auto atTop = origin - QPoint(0, 8);
+        sendPrivacyMouse(*bar, QEvent::MouseMove, atTop, Qt::NoButton, Qt::LeftButton);
+        QCOMPARE(bar->y(), area.top());
+        sendPrivacyMouse(*bar, QEvent::MouseButtonRelease, atTop, Qt::LeftButton, Qt::NoButton);
+        QVERIFY(bar->property("wwmmPrivacyHidden").toBool());
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("top"));
+
+        // 拖动吸附时没有收到离开事件，直接点击把手后仍应能自动缩回。
+        const auto handleCenter = bar->mapToGlobal(bar->rect().center());
+        sendPrivacyMouse(*bar, QEvent::MouseButtonPress, handleCenter, Qt::LeftButton, Qt::LeftButton);
+        QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+        sendPrivacyMouse(*bar, QEvent::MouseButtonRelease, handleCenter, Qt::LeftButton, Qt::NoButton);
+        QTRY_VERIFY_WITH_TIMEOUT(bar->property("wwmmPrivacyHidden").toBool(), 1000);
+        enterPrivacyBar(*bar);
+        QCOMPARE(bar->pos(), defaultPosition);
+
+        const auto expanded = bar->size();
+        const auto destination = area.topLeft() + QPoint((area.width() - expanded.width()) * 3 / 5,
+                                                         (area.height() - expanded.height()) / 2);
+        const auto center = destination + QPoint(expanded.width() / 2, expanded.height() / 2);
+        dragPrivacyBarTo(*bar, destination);
+        QCOMPARE(bar->pos(), destination);
+        QSettings saved;
+        QCOMPARE(saved.value("hostPrivacyBar/posX").toDouble(), double(center.x() - area.left()) / area.width());
+        QCOMPARE(saved.value("hostPrivacyBar/posY").toDouble(), double(center.y() - area.top()) / area.height());
+        QCOMPARE(saved.value("hostPrivacyBar/edge").toString(), QStringLiteral("none"));
+
+        auto *collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
+        auto *status = bar->findChild<QLabel *>("hostPrivacyStatus");
+        QVERIFY(collapse && status);
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QCOMPARE(collapse->text(), QStringLiteral("▾"));
+        QCOMPARE(status->text(), QStringLiteral("控制中"));
+        QVERIFY(bar->width() < expanded.width());
+        QCOMPARE(bar->pos() + QPoint(bar->width() / 2, bar->height() / 2), center);
+        session.share.stop();
+        QTRY_COMPARE(session.receive.state(), DesktopSession::Idle);
+        QTRY_VERIFY(!bar);
+
+        QVERIFY(session.start());
+        bar = findHostPrivacyBar();
+        QVERIFY(bar && bar->isVisible());
+        QCOMPARE(bar->size(), expanded);
+        QCOMPARE(bar->pos(), destination);
+        collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
+        QVERIFY(collapse && !collapse->isChecked());
+        QCOMPARE(collapse->text(), QStringLiteral("▴"));
+
+        // 底边仅限制拖动范围，松手后维持完整胶囊。
+        dragPrivacyBarTo(*bar, QPoint(destination.x(), area.bottom() + 24));
+        QCOMPARE(bar->geometry().bottom(), area.bottom());
+        QCOMPARE(bar->x(), destination.x());
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("none"));
+        leavePrivacyBar(*bar);
+        QTest::qWait(450);
+        QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+        QCOMPARE(bar->size(), expanded);
+    }
+
+    void hostPrivacyBarEdgeHiding_data()
+    {
+        QTest::addColumn<QString>("edge");
+        QTest::newRow("top") << QStringLiteral("top");
+        QTest::newRow("left") << QStringLiteral("left");
+        QTest::newRow("right") << QStringLiteral("right");
+    }
+
+    void hostPrivacyBarEdgeHiding()
+    {
+        QFETCH(QString, edge);
+        const bool top = edge == QStringLiteral("top");
+        const bool left = edge == QStringLiteral("left");
+        HostPrivacyBarSession session;
+        QVERIFY(session.ready && session.start(!left));
+        auto *bar = findHostPrivacyBar();
+        QVERIFY(bar && bar->isVisible());
+        auto *status = bar->findChild<QLabel *>("hostPrivacyStatus");
+        auto *collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
+        auto *sound = bar->findChild<QPushButton *>("hostPrivacySound");
+        auto *stop = bar->findChild<QPushButton *>("hostPrivacyStop");
+        QVERIFY(status && collapse && sound && stop);
+        const auto area = bar->screen()->availableGeometry();
+        const auto expanded = bar->size();
+        const auto freePosition = area.center() - QPoint(expanded.width() / 2, expanded.height() / 2);
+        const int rightmost = area.right() + 1 - expanded.width();
+        const auto hidden = [bar] { return bar->property("wwmmPrivacyHidden").toBool(); };
+        const auto gap = [&] {
+            if (top)
+                return bar->y() - area.top();
+            return left ? bar->x() - area.left() : area.right() - bar->geometry().right();
+        };
+        const auto anchor = [&] { return top ? bar->x() + bar->width() / 2 : bar->y() + bar->height() / 2; };
+        const QSize handleSize = top ? QSize(68, 6) : QSize(6, 68);
+
+        // 顶边用例同时距左边 12 像素，验证临界吸附和等距优先级。
+        const QPoint drop(left || top ? area.left() + 12 : rightmost - 12,
+                          top ? area.top() + 12 : freePosition.y());
+        const int expectedAnchor = top ? drop.x() + expanded.width() / 2 : drop.y() + expanded.height() / 2;
+        dragPrivacyBarTo(*bar, drop);
+        QVERIFY(hidden());
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), edge);
+        QCOMPARE(QSettings().value("hostPrivacyBar/edge").toString(), edge);
+        QCOMPARE(bar->size(), handleSize);
+        QCOMPARE(gap(), 0);
+        QCOMPARE(anchor(), expectedAnchor);
+        QVERIFY(!status->isVisible() && !collapse->isVisible() && !sound->isVisible() && !stop->isVisible());
+        QCOMPARE(bar->findChild<QPushButton *>("hostPrivacyStop"), stop);
+
+        // 统一按顶边方向取样，核对贴屏直角、向内圆弧、描边和两种状态微光。
+        const auto rendered = bar->grab().toImage();
+        const auto pixel = [&](int x, int y) {
+            const QPoint point = top ? QPoint(x, y) : left ? QPoint(y, 67 - x) : QPoint(5 - y, x);
+            const auto scale = rendered.devicePixelRatio();
+            return rendered.pixelColor(int((point.x() + 0.5) * scale), int((point.y() + 0.5) * scale));
+        };
+        const auto fill = pixel(11, 2);
+        QCOMPARE(fill.alpha(), 238);
+        QVERIFY(qAbs(fill.red() - 30) <= 1 && qAbs(fill.green() - 34) <= 1 && qAbs(fill.blue() - 42) <= 1);
+        QVERIFY(pixel(0, 0).alpha() > 200 && pixel(0, 5).alpha() == 0);
+        QVERIFY(pixel(11, 0).red() > fill.red());
+        const auto light = pixel(34, 2);
+        QVERIFY(left ? light.green() > light.red() : light.red() > light.green());
+        QVERIFY(pixel(34, 1).green() > fill.green());
+
+        enterPrivacyBar(*bar);
+        QVERIFY(!hidden() && stop->isVisible());
+        QCOMPARE(bar->size(), expanded);
+        QCOMPARE(gap(), 8);
+        QCOMPARE(anchor(), expectedAnchor);
+        if (top) {
+            leavePrivacyBar(*bar);
+            QTest::qWait(150);
+            enterPrivacyBar(*bar);
+            QTest::qWait(450);
+            QVERIFY(!hidden());
+
+            // 拖出按钮的按压外观会提前消失，窗口仍需维持交互状态直至松手。
+            QTest::mousePress(collapse, Qt::LeftButton);
+            const auto outside = collapse->mapToGlobal(collapse->rect().bottomRight() + QPoint(10, 10));
+            sendPrivacyMouse(*collapse, QEvent::MouseMove, outside, Qt::NoButton, Qt::LeftButton);
+            QVERIFY(!collapse->isDown() && bar->property("wwmmToolInteracting").toBool());
+            leavePrivacyBar(*bar);
+            QTest::qWait(450);
+            QVERIFY(!hidden());
+            sendPrivacyMouse(*collapse, QEvent::MouseButtonRelease, outside, Qt::LeftButton, Qt::NoButton);
+            QVERIFY(!bar->property("wwmmToolInteracting").toBool());
+        }
+        enterPrivacyBar(*bar);
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QVERIFY(collapse->isChecked() && bar->width() < expanded.width());
+        const auto collapsed = bar->size();
+        QCOMPARE(gap(), 8);
+        QCOMPARE(anchor(), expectedAnchor);
+
+        QElapsedTimer delay;
+        delay.start();
+        leavePrivacyBar(*bar);
+        QTest::qWait(200);
+        QVERIFY(!hidden());
+        QTRY_VERIFY_WITH_TIMEOUT(hidden(), 1000);
+        QVERIFY(delay.elapsed() >= 400);
+        QCOMPARE(bar->size(), handleSize);
+        QCOMPARE(gap(), 0);
+        QCOMPARE(anchor(), expectedAnchor);
+
+        if (top) {
+            const auto handleCenter = bar->mapToGlobal(bar->rect().center());
+            sendPrivacyMouse(*bar, QEvent::MouseButtonPress, handleCenter, Qt::LeftButton, Qt::LeftButton);
+            QVERIFY(bar->property("wwmmToolInteracting").toBool());
+            sendPrivacyMouse(*bar, QEvent::MouseButtonRelease, handleCenter, Qt::LeftButton, Qt::NoButton);
+            QVERIFY(!bar->property("wwmmToolInteracting").toBool());
+        } else {
+            enterPrivacyBar(*bar);
+        }
+        QVERIFY(!hidden() && collapse->isVisible() && collapse->isChecked() && !stop->isVisible());
+        QCOMPARE(collapse->text(), QStringLiteral("▾"));
+        QCOMPARE(bar->size(), collapsed);
+        QCOMPARE(gap(), 8);
+        QCOMPARE(anchor(), expectedAnchor);
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QVERIFY(!collapse->isChecked() && stop->isVisible());
+        QCOMPARE(bar->size(), expanded);
+        QCOMPARE(gap(), 8);
+        QCOMPARE(anchor(), expectedAnchor);
+
+        const QPoint detached(top ? freePosition.x() : left ? area.left() + 13 : rightmost - 13,
+                              top ? area.top() + 13 : freePosition.y());
+        dragPrivacyBarTo(*bar, detached);
+        QCOMPARE(bar->pos(), detached);
+        QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("none"));
+        QCOMPARE(QSettings().value("hostPrivacyBar/edge").toString(), QStringLiteral("none"));
+        QVERIFY(!hidden());
+    }
+
+    void hostPrivacyBarEdgeReconnectReminder()
+    {
+        HostPrivacyBarSession session;
+        QVERIFY(session.ready && session.start());
+        QPointer<QWidget> bar(findHostPrivacyBar());
+        QVERIFY(bar);
+        const auto area = bar->screen()->availableGeometry();
+        const auto expanded = bar->size();
+        auto *collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
+        QVERIFY(collapse);
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QVERIFY(collapse->isChecked());
+        const int centerY = area.center().y();
+        dragPrivacyBarTo(*bar, QPoint(area.right() + 1 - bar->width(), centerY - bar->height() / 2));
+        QVERIFY(bar->property("wwmmPrivacyHidden").toBool());
+        session.share.stop();
+        QTRY_COMPARE(session.receive.state(), DesktopSession::Idle);
+        QTRY_VERIFY(!bar);
+
+        for (const bool hovering : {false, true}) {
+            session.request();
+            QTRY_COMPARE(session.share.state(), DesktopSession::Requested);
+            QElapsedTimer reminder;
+            reminder.start();
+            session.share.accept();
+            QTRY_COMPARE(session.receive.state(), DesktopSession::Viewing);
+            bar = findHostPrivacyBar();
+            QVERIFY(bar && bar->isVisible());
+            collapse = bar->findChild<QPushButton *>("hostPrivacyCollapse");
+            QVERIFY(collapse && !collapse->isChecked());
+            QCOMPARE(bar->property("wwmmPrivacyEdge").toString(), QStringLiteral("right"));
+            QCOMPARE(bar->size(), expanded);
+            QCOMPARE(bar->geometry().right(), area.right() - 8);
+            QCOMPARE(bar->y() + bar->height() / 2, centerY);
+            leavePrivacyBar(*bar);
+            if (hovering)
+                enterPrivacyBar(*bar);
+            QTest::qWait(2000);
+            QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+            if (hovering) {
+                QTest::qWait(650);
+                QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+                leavePrivacyBar(*bar);
+                QTest::qWait(200);
+                QVERIFY(!bar->property("wwmmPrivacyHidden").toBool());
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(bar->property("wwmmPrivacyHidden").toBool(), 1300);
+            QVERIFY(reminder.elapsed() >= 2500);
+            QCOMPARE(bar->size(), QSize(6, 68));
+            QCOMPARE(bar->geometry().right(), area.right());
+            QCOMPARE(bar->y() + bar->height() / 2, centerY);
+            session.share.stop();
+            QTRY_COMPARE(session.receive.state(), DesktopSession::Idle);
+            QTRY_VERIFY(!bar);
         }
     }
 

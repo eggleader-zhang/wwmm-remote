@@ -183,6 +183,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 完整更新日志见 [`docs/releases/`](docs/releases/) 目录：
 
+- [v2.7.4](docs/releases/v2.7.4.md) 被控端悬浮隐私栏支持屏幕内自由拖动、记住上次位置及上/左/右边缘自动隐藏与悬停呼出，保留折叠缩短功能。
 - [v2.7.3](docs/releases/v2.7.3.md) 默认透传物理按键，修复切换应用后中文输入法失效的问题，避免 Windows 控制 Mac 时 Shift 误切本机输入法。
 - [v2.7.2](docs/releases/v2.7.2.md) 改善跨网段和锁屏切换时的远控稳定性，修复 Windows 采集退出卡顿和 macOS 退出菜单频繁刷新。
 - [v2.7.1](docs/releases/v2.7.1.md) 私有跨网段连接使用系统路由，改善 Surge 和 VPN 下的媒体连接，优化 macOS `⌘Q` 和按地址配对提示。

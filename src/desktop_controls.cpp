@@ -25,10 +25,12 @@
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLinearGradient>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QMutex>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
 #include <QPushButton>
@@ -117,6 +119,11 @@ QScreen *screenForDisplay(quint64 id)
 
 class HostPrivacyBar final : public QWidget {
     Q_DECLARE_TR_FUNCTIONS(HostPrivacyBar)
+    enum class Edge { None, Top, Left, Right };
+    static constexpr const char *edgeNames[] = {"none", "top", "left", "right"};
+    static constexpr int edgeInset = 8, snapDistance = 12, dragThreshold = 4;
+    static constexpr int handleLength = 68, handleThickness = 6;
+
   public:
     explicit HostPrivacyBar(DesktopSession &session)
         : QWidget(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
@@ -131,7 +138,7 @@ class HostPrivacyBar final : public QWidget {
         setAttribute(Qt::WA_MacAlwaysShowToolWindow);
 #endif
         setFocusPolicy(Qt::NoFocus);
-        setCursor(Qt::SizeHorCursor);
+        setCursor(Qt::OpenHandCursor);
         setStyleSheet(QStringLiteral(R"(
             QLabel { color: #F1F4FA; font-weight: 600; }
             QPushButton { color: #E4EBF5; background: #3A4556; border: none;
@@ -144,7 +151,9 @@ class HostPrivacyBar final : public QWidget {
             QPushButton#hostPrivacyCollapse:hover { background: #4C5A70; }
         )"));
 
-        auto *row = new QHBoxLayout(this);
+        // 单独约束内容尺寸，让顶层窗口可以缩成贴边把手。
+        content_ = new QWidget(this);
+        auto *row = new QHBoxLayout(content_);
         row->setContentsMargins(25, 4, 5, 4);
         row->setSpacing(5);
         row->setSizeConstraint(QLayout::SetFixedSize);
@@ -152,18 +161,18 @@ class HostPrivacyBar final : public QWidget {
         message_ = (interactive_ ? tr("正在被 %1 控制") : tr("正在向 %1 共享")).arg(name);
         setAccessibleName(message_);
         setToolTip(message_);
-        label_ = new QLabel(this);
+        label_ = new QLabel(content_);
         label_->setObjectName("hostPrivacyStatus");
         label_->setTextFormat(Qt::PlainText);
         label_->setAttribute(Qt::WA_TransparentForMouseEvents);
         row->addWidget(label_);
 
-        sound_ = new QPushButton(this);
+        sound_ = new QPushButton(content_);
         sound_->setObjectName("hostPrivacySound");
         sound_->setCheckable(true);
-        stop_ = new QPushButton(tr("停止"), this);
+        stop_ = new QPushButton(tr("停止"), content_);
         stop_->setObjectName("hostPrivacyStop");
-        collapse_ = new QPushButton(this);
+        collapse_ = new QPushButton(content_);
         collapse_->setObjectName("hostPrivacyCollapse");
         collapse_->setCheckable(true);
         for (auto *button : {sound_, stop_, collapse_}) {
@@ -171,15 +180,33 @@ class HostPrivacyBar final : public QWidget {
             button->setAutoDefault(false);
             button->setCursor(Qt::PointingHandCursor);
             row->addWidget(button);
+            button->installEventFilter(this);
             connect(button, &QPushButton::pressed, this, &HostPrivacyBar::updateInteraction);
             connect(button, &QPushButton::released, this, &HostPrivacyBar::updateInteraction);
         }
         connect(sound_, &QPushButton::clicked, &session, &DesktopSession::enableSound);
         connect(stop_, &QPushButton::clicked, &session, [&session] { session.stop(); });
         connect(collapse_, &QPushButton::toggled, this, &HostPrivacyBar::updateContents);
+        restorePosition();
+        setProperty("wwmmPrivacyHidden", false);
+        for (auto *timer : {&hideTimer_, &reminderTimer_}) {
+            timer->setSingleShot(true);
+            timer->setTimerType(Qt::PreciseTimer);
+            connect(timer, &QTimer::timeout, this, [this] {
+                if (canAutoHide())
+                    setHandleVisible(true);
+            });
+        }
+        hideTimer_.setInterval(400);
+        reminderTimer_.setInterval(2500);
         updateContents();
         pulse_.start();
-        connect(&pulseTimer_, &QTimer::timeout, this, [this] { update(7, 0, 14, height()); });
+        connect(&pulseTimer_, &QTimer::timeout, this, [this] {
+            if (hidden_)
+                update();
+            else
+                update(7, 0, 14, height());
+        });
         pulseTimer_.start(75);
     }
 
@@ -197,19 +224,17 @@ class HostPrivacyBar final : public QWidget {
     void placeOnScreen(QScreen *screen)
     {
         if (screen_ != screen) {
+            if (screen_)
+                disconnect(screen_, &QScreen::availableGeometryChanged, this, &HostPrivacyBar::updatePlacement);
             screen_ = screen;
-            offset_ = 0;
             if (screen) {
+                connect(screen, &QScreen::availableGeometryChanged, this, &HostPrivacyBar::updatePlacement);
                 setScreen(screen);
                 if (isVisible())
                     ensureNonActivating();
             }
         }
-        layout()->activate();
-        if (screen_) {
-            const auto area = screen_->availableGeometry();
-            placeHorizontally(area.x() + (area.width() - width()) / 2 + offset_);
-        }
+        updatePlacement();
     }
 
   protected:
@@ -224,19 +249,64 @@ class HostPrivacyBar final : public QWidget {
         return handled;
     }
 
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        const auto type = event->type();
+        if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) &&
+            static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+            pressedWidget_ = watched;
+            updateInteraction();
+        } else if (pressedWidget_ == watched &&
+                   (type == QEvent::Hide || type == QEvent::UngrabMouse ||
+                    (type == QEvent::MouseButtonRelease &&
+                     static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton))) {
+            // 指针拖出按钮时，按钮会提前解除按下外观，仍需等到松手才允许缩回。
+            pressedWidget_ = nullptr;
+            updateInteraction();
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
     void showEvent(QShowEvent *event) override
     {
         QWidget::showEvent(event);
         ensureNonActivating();
+        if (!screen_)
+            placeOnScreen(screen());
+        if (std::exchange(firstShow_, false) && edge_ != Edge::None)
+            reminderTimer_.start();
+        else
+            scheduleHide();
     }
 
     void hideEvent(QHideEvent *event) override
     {
-        dragOrigin_.reset();
+        dragOffset_.reset();
+        pressedWidget_ = nullptr;
+        hovered_ = false;
+        hideTimer_.stop();
+        reminderTimer_.stop();
+        setCursor(Qt::OpenHandCursor);
         for (auto *button : {sound_, stop_, collapse_})
             button->setDown(false);
         updateInteraction();
         QWidget::hideEvent(event);
+    }
+
+    void enterEvent(QEnterEvent *event) override
+    {
+        hovered_ = true;
+        hideTimer_.stop();
+        if (hidden_)
+            setHandleVisible(false);
+        QWidget::enterEvent(event);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        hovered_ = false;
+        scheduleHide();
+        QWidget::leaveEvent(event);
     }
 
 #ifdef Q_OS_WIN
@@ -257,12 +327,16 @@ class HostPrivacyBar final : public QWidget {
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        QColor dot(interactive_ ? "#FFAC62" : "#7FD7A5");
+        dot.setAlphaF(float(0.8 + 0.2 * std::cos(double(pulse_.elapsed()) * 0.003)));
+        if (hidden_) {
+            paintHandle(painter, dot);
+            return;
+        }
         painter.setPen(QColor(255, 255, 255, 58));
         painter.setBrush(QColor(30, 34, 42, 238));
         const qreal radius = height() / 2.0;
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
-        QColor dot(interactive_ ? "#FFAC62" : "#7FD7A5");
-        dot.setAlphaF(float(0.8 + 0.2 * std::cos(double(pulse_.elapsed()) * 0.003)));
         painter.setPen(Qt::NoPen);
         painter.setBrush(dot);
         painter.drawEllipse(QPointF(14, radius), 4.5, 4.5);
@@ -271,8 +345,17 @@ class HostPrivacyBar final : public QWidget {
     void mousePressEvent(QMouseEvent *event) override
     {
         if (event->button() == Qt::LeftButton) {
-            dragOrigin_ = event->globalPosition().toPoint().x() - x();
-            updateInteraction();
+            if (hidden_) {
+                pressedWidget_ = this;
+                updateInteraction();
+                setHandleVisible(false);
+            } else {
+                dragStart_ = event->globalPosition();
+                dragOffset_ = dragStart_ - QPointF(pos());
+                dragMoved_ = false;
+                setCursor(Qt::ClosedHandCursor);
+                updateInteraction();
+            }
             event->accept();
         } else
             QWidget::mousePressEvent(event);
@@ -280,8 +363,8 @@ class HostPrivacyBar final : public QWidget {
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        if (dragOrigin_ && event->buttons().testFlag(Qt::LeftButton)) {
-            placeHorizontally(event->globalPosition().toPoint().x() - *dragOrigin_);
+        if (dragOffset_ && event->buttons().testFlag(Qt::LeftButton)) {
+            moveDuringDrag(event->globalPosition());
             event->accept();
         } else
             QWidget::mouseMoveEvent(event);
@@ -290,14 +373,23 @@ class HostPrivacyBar final : public QWidget {
     void mouseReleaseEvent(QMouseEvent *event) override
     {
         if (event->button() == Qt::LeftButton) {
-            const bool dragging = dragOrigin_.has_value();
-            dragOrigin_.reset();
-            // 按钮在区域外松开时可能不会发出 released 信号。
-            updateInteraction();
-            if (dragging) {
+            if (dragOffset_) {
+                moveDuringDrag(event->globalPosition());
+                dragOffset_.reset();
+                setCursor(Qt::OpenHandCursor);
+                if (dragMoved_ && screen_ && !screen_->availableGeometry().isEmpty())
+                    finishDrag(screen_->availableGeometry());
+                updateInteraction();
                 event->accept();
                 return;
             }
+            if (pressedWidget_ == this) {
+                pressedWidget_ = nullptr;
+                updateInteraction();
+                event->accept();
+                return;
+            }
+            updateInteraction();
         }
         QWidget::mouseReleaseEvent(event);
     }
@@ -323,23 +415,190 @@ class HostPrivacyBar final : public QWidget {
 
     void updateInteraction()
     {
-        bool interacting = dragOrigin_.has_value();
-        for (auto *button : {sound_, stop_, collapse_}) {
+        for (auto *button : {sound_, stop_, collapse_})
             if (button->isHidden())
                 button->setDown(false);
-            interacting |= button->isDown();
-        }
-        setProperty("wwmmToolInteracting", interacting);
+        const bool active = interacting();
+        setProperty("wwmmToolInteracting", active);
+        if (active)
+            hideTimer_.stop();
+        else
+            scheduleHide();
     }
 
-    void placeHorizontally(int requested)
+    bool interacting() const
     {
+        return dragOffset_ || pressedWidget_ || sound_->isDown() || stop_->isDown() || collapse_->isDown();
+    }
+
+    bool canAutoHide() const
+    {
+        return isVisible() && edge_ != Edge::None && !hidden_ && !hovered_ &&
+               !reminderTimer_.isActive() && !interacting();
+    }
+
+    void scheduleHide()
+    {
+        if (canAutoHide() && !hideTimer_.isActive())
+            hideTimer_.start();
+    }
+
+    void setHandleVisible(bool hidden)
+    {
+        hidden_ = hidden;
+        if (hidden)
+            hovered_ = false;
+        content_->setVisible(!hidden);
+        updatePlacement();
+        setProperty("wwmmPrivacyHidden", hidden_);
+        update();
+    }
+
+    void paintHandle(QPainter &painter, const QColor &dot) const
+    {
+        // 统一绘制上边缘的轮廓，再旋转到左右两边，保留贴屏一侧的直角。
+        if (edge_ == Edge::Left) {
+            painter.translate(0, handleLength);
+            painter.rotate(-90);
+        } else if (edge_ == Edge::Right) {
+            painter.translate(handleThickness, 0);
+            painter.rotate(90);
+        }
+        constexpr qreal radius = 6;
+        QPainterPath outline;
+        outline.moveTo(0, 0);
+        outline.lineTo(handleLength, 0);
+        outline.arcTo(QRectF(handleLength - 2 * radius, -radius, 2 * radius, 2 * radius), 0, -90);
+        outline.lineTo(radius, handleThickness);
+        outline.arcTo(QRectF(0, -radius, 2 * radius, 2 * radius), 270, -90);
+        outline.closeSubpath();
+        painter.fillPath(outline, QColor(30, 34, 42, 238));
+        painter.setClipPath(outline);
+        painter.strokePath(outline, QPen(QColor(255, 255, 255, 61), 2));
+
+        const QRectF light((handleLength - 28) / 2.0, (handleThickness - 2) / 2.0, 28, 2);
+        QLinearGradient glow(0, 0, 0, handleThickness);
+        QColor halo = dot;
+        halo.setAlphaF(dot.alphaF() * 0.32f);
+        glow.setColorAt(0, Qt::transparent);
+        glow.setColorAt(0.5, halo);
+        glow.setColorAt(1, Qt::transparent);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(glow);
+        painter.drawRoundedRect(light.adjusted(-2, -2, 2, 2), 3, 3);
+        painter.setBrush(dot);
+        painter.drawRoundedRect(light, 1, 1);
+    }
+
+    static QString edgeName(Edge edge) { return QString::fromLatin1(edgeNames[static_cast<int>(edge)]); }
+
+    void restorePosition()
+    {
+        QSettings settings;
+        settings.beginGroup("hostPrivacyBar");
+        bool validX = false, validY = false;
+        const double rx = settings.value("posX").toDouble(&validX);
+        const double ry = settings.value("posY").toDouble(&validY);
+        if (validX && validY && std::isfinite(rx) && std::isfinite(ry)) {
+            anchor_ = QPointF(qBound(0.0, rx, 1.0), qBound(0.0, ry, 1.0));
+            const auto savedEdge = settings.value("edge").toString();
+            for (const auto edge : {Edge::Top, Edge::Left, Edge::Right})
+                if (savedEdge == edgeName(edge))
+                    edge_ = edge;
+        }
+        setProperty("wwmmPrivacyEdge", edgeName(edge_));
+    }
+
+    QPoint centerOffset() const { return {width() / 2, height() / 2}; }
+
+    QPointF relativeCenter(const QRect &area) const
+    {
+        const auto center = pos() + centerOffset() - area.topLeft();
+        return {qBound(0.0, double(center.x()) / area.width(), 1.0),
+                qBound(0.0, double(center.y()) / area.height(), 1.0)};
+    }
+
+    QPoint clampPosition(QPoint position, const QRect &area) const
+    {
+        return {qBound(area.left(), position.x(), qMax(area.left(), area.right() + 1 - width())),
+                qBound(area.top(), position.y(), qMax(area.top(), area.bottom() + 1 - height()))};
+    }
+
+    void updatePlacement()
+    {
+        if (hidden_) {
+            setFixedSize(edge_ == Edge::Top ? QSize(handleLength, handleThickness)
+                                          : QSize(handleThickness, handleLength));
+        } else {
+            content_->layout()->activate();
+            setFixedSize(content_->size());
+        }
         if (!screen_)
             return;
         const auto area = screen_->availableGeometry();
-        const int left = qBound(area.left(), requested, qMax(area.left(), area.right() + 1 - width()));
-        offset_ = left - (area.x() + (area.width() - width()) / 2);
-        move(left, area.y() + 8);
+        if (area.isEmpty())
+            return;
+        if (dragOffset_) {
+            move(clampPosition(pos(), area));
+            return;
+        }
+        if (!anchor_) {
+            move(clampPosition({area.x() + (area.width() - width()) / 2, area.top() + edgeInset}, area));
+            anchor_ = relativeCenter(area);
+            return;
+        }
+
+        // 记住中心的相对位置，折叠、切屏或把手尺寸改变时仍沿同一锚点对齐。
+        QPoint position = area.topLeft() + QPoint(qRound(anchor_->x() * area.width()),
+                                                  qRound(anchor_->y() * area.height())) - centerOffset();
+        const int inset = hidden_ ? 0 : edgeInset;
+        if (edge_ == Edge::Top)
+            position.setY(area.top() + inset);
+        else if (edge_ == Edge::Left)
+            position.setX(area.left() + inset);
+        else if (edge_ == Edge::Right)
+            position.setX(area.right() + 1 - width() - inset);
+        move(clampPosition(position, area));
+    }
+
+    void moveDuringDrag(QPointF pointer)
+    {
+        if (!dragMoved_) {
+            if ((pointer - dragStart_).manhattanLength() < dragThreshold)
+                return;
+            dragMoved_ = true;
+        }
+        // 越过阈值后仍使用按下时的偏移，保持抓取点与指针对齐。
+        if (screen_)
+            move(clampPosition((pointer - *dragOffset_).toPoint(), screen_->availableGeometry()));
+    }
+
+    void finishDrag(const QRect &area)
+    {
+        const int top = y() - area.top();
+        const int left = x() - area.left();
+        const int right = qMax(0, area.right() + 1 - (x() + width()));
+        const int nearest = std::min({top, left, right});
+        // 等距时按上、左、右的顺序吸附，避开屏幕底部的系统控件。
+        if (nearest > snapDistance)
+            edge_ = Edge::None;
+        else if (nearest == top)
+            edge_ = Edge::Top;
+        else
+            edge_ = nearest == left ? Edge::Left : Edge::Right;
+
+        anchor_ = relativeCenter(area);
+        QSettings settings;
+        settings.beginGroup("hostPrivacyBar");
+        settings.setValue("posX", anchor_->x());
+        settings.setValue("posY", anchor_->y());
+        settings.setValue("edge", edgeName(edge_));
+        setProperty("wwmmPrivacyEdge", edgeName(edge_));
+
+        reminderTimer_.stop();
+        hideTimer_.stop();
+        if (edge_ != Edge::None)
+            setHandleVisible(true);
     }
 
     void updateContents()
@@ -353,19 +612,24 @@ class HostPrivacyBar final : public QWidget {
         collapse_->setToolTip(collapsed ? tr("展开共享状态") : tr("折叠共享状态"));
         collapse_->setAccessibleName(collapse_->toolTip());
         updateInteraction();
-        placeOnScreen(screen_);
+        if (!hidden_)
+            updatePlacement();
     }
 
     const bool interactive_;
-    bool rich_ = false;
+    bool rich_ = false, hidden_ = false, hovered_ = false, firstShow_ = true, dragMoved_ = false;
     QString message_;
+    QWidget *content_;
     QLabel *label_;
     QPushButton *sound_, *stop_, *collapse_;
+    QObject *pressedWidget_ = nullptr;
     QPointer<QScreen> screen_;
     QElapsedTimer pulse_;
-    QTimer pulseTimer_;
-    int offset_ = 0;
-    std::optional<int> dragOrigin_;
+    QTimer pulseTimer_, hideTimer_, reminderTimer_;
+    Edge edge_ = Edge::None;
+    std::optional<QPointF> anchor_;
+    QPointF dragStart_;
+    std::optional<QPointF> dragOffset_;
 };
 
 QList<InputEvent> remoteShortcutEvents(RemoteShortcut shortcut, DesktopOS target)
