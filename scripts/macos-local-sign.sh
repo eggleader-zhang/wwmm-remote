@@ -154,13 +154,14 @@ sign_sorted_targets() {
 
 xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 
-# 与更新器一致，先签更新助手、插件和框架，再签应用包本身。
-HELPER="$APP_PATH/Contents/Helpers/wwmm-update"
+# 与更新器一致，先签辅助进程、插件和框架，再签应用包本身。
 PLUGINS="$APP_PATH/Contents/PlugIns"
 FRAMEWORKS="$APP_PATH/Contents/Frameworks"
-if [[ -e "$HELPER" ]]; then
-    sign_item "$HELPER"
-fi
+for HELPER in "$APP_PATH/Contents/Helpers/wwmm-update" "$APP_PATH/Contents/Helpers/wwmm-network"; do
+    if [[ -e "$HELPER" ]]; then
+        sign_item "$HELPER"
+    fi
+done
 if [[ -d "$PLUGINS" ]]; then
     find "$PLUGINS" -type f -name '*.dylib' -print0 | sign_sorted_targets || fail "无法完成插件签名。"
 fi

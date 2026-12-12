@@ -830,7 +830,7 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     internetDetail_->setTextFormat(Qt::PlainText);
     internetDetail_->setStyleSheet("font-size:12px;");
     column_->addWidget(internetDetail_);
-    auto *row = new QHBoxLayout;
+    auto *row = sessionActions_ = new QHBoxLayout;
     column_->addLayout(row);
     label_ = new QLabel(this);
     label_->setTextFormat(Qt::PlainText);
@@ -1412,7 +1412,7 @@ void DesktopControls::updateState()
     internetTitle_->setVisible(publicHost);
     internetPath_->setVisible(publicHost);
     internetDetail_->setVisible(publicHost && s == DesktopSession::Requested);
-    auto *row = static_cast<QHBoxLayout *>(column_->itemAt(2)->layout());
+    auto *row = sessionActions_;
     row->removeWidget(stop_);
     if (publicHost) {
         row->insertWidget(row->indexOf(yes_), stop_);
@@ -1432,7 +1432,9 @@ void DesktopControls::updateState()
     } else {
         row->addWidget(stop_);
     }
-    yes_->setStyleSheet(publicHost ? "background:#346AC4; color:white; border-radius:6px; padding:7px 12px; font-weight:600;" : "");
+    yes_->setStyleSheet(publicHost ? QStringLiteral("background:%1; color:white; border-radius:6px; padding:7px 12px; font-weight:600;")
+                                         .arg(qGray(palette().window().color().rgb()) < 128 ? "#346AC4" : "#245DB7")
+                                    : QString());
     soundCheck_->setVisible(s == DesktopSession::Sharing && session_.richMedia());
     yes_->setText(control ? tr("允许本次控制") : tr("允许本次查看"));
     stop_->setText(s == DesktopSession::Requested ? tr("拒绝")

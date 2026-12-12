@@ -187,7 +187,11 @@ func (a *Client) command(m Command) {
 		}
 	case "stop":
 		if c := a.current.Load(); c != nil && c.invite.SID == m.SID {
-			a.finish("closed", true)
+			reason := "closed"
+			if m.TransportLost {
+				reason = "transport"
+			}
+			a.finish(reason, true)
 		}
 	}
 }

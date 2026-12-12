@@ -16,11 +16,11 @@ import (
 )
 
 type Command struct {
-	Op, URL, Hub, ID, Code, SID, Kind string
-	Key, Digest, Signature            []byte
-	Platform                          int
-	Receive, Relay, Open              bool
-	Peers                             map[string][]byte
+	Op, URL, Hub, ID, Code, SID, Kind   string
+	Key, Digest, Signature              []byte
+	Platform                            int
+	Receive, Relay, Open, TransportLost bool
+	Peers                               map[string][]byte
 }
 type Event struct {
 	Op, Hub, ID, SID, Kind, Message, Route string

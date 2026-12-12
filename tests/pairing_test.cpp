@@ -5586,7 +5586,8 @@ class PairTest : public QObject
                 QTRY_VERIFY(sendStatus->text().contains("/s") && sendStatus->text().contains("约"));
                 QTRY_VERIFY(receiveStatus->text().contains("/s") && receiveStatus->text().contains("约"));
             }
-            QTRY_VERIFY(QFileInfo::exists(saved));
+            // 离屏 CI 上首个文件需跨越 64 轮写盘与确认，允许较慢的虚拟化文件系统。
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(saved), 20000);
             QFile result(saved);
             QVERIFY(result.open(QIODevice::ReadOnly));
             QCOMPARE(result.readAll(), contents.at(i));

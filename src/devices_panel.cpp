@@ -1919,6 +1919,8 @@ void DevicesPanel::updateActions()
     repair_->setText(repairing ? tr("取消重新配对") : tr("重新配对…"));
     editEndpoint_->setEnabled(trusted);
     forget_->setEnabled(trusted && !busy);
+    directAccess_->setText(internet_->enabled() ? tr("允许此设备在局域网内免确认查看和控制本机")
+                                                : tr("允许此设备免确认查看和控制本机"));
     directAccess_->setChecked(store_.allowsDirectAccess(key));
     const bool beingControlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
     directAccess_->setEnabled(trusted && !busy && (!beingControlled || directAccess_->isChecked()));

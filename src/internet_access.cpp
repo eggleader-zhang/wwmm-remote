@@ -66,9 +66,9 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
             !dial(desktop_.peerKey(), desktop_.interactive()))
             emit notice(tr("尚未连接公网服务，请先检查网络或服务器设置。"));
     });
-    connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover) {
+    connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover, bool lost) {
         if (request_.sessionId == sid)
-            stopCall(true);
+            stopCall(true, lost);
         if (!recover)
             return;
         // 只允许从已建立的直连恢复一次。用户取消或其他会话接管后，旧回调失效。
@@ -169,7 +169,10 @@ void InternetAccess::launch(const QString &url, const QString &code)
     } else {
         cmd["Code"] = code;
     }
-    send(cmd);
+    if (!send(cmd)) {
+        failed();
+        return;
+    }
     emit changed();
 }
 void InternetAccess::setPolicy(bool receive, bool relay)
@@ -388,7 +391,7 @@ void InternetAccess::stopCall(bool notify, bool lost)
     request_ = {};
     dialCode_.clear();
     if (notify)
-        send({{"Op","stop"}, {"SID",hex(sid)}});
+        send({{"Op","stop"}, {"SID",hex(sid)}, {"TransportLost",lost}});
     if (auto *t = transport_.data()) {
         transport_.clear();
         t->finish(lost);

@@ -1,6 +1,13 @@
 #include "internet_access.h"
 #include "video_packets.h"
 #include "desktop_viewer.h"
+#include "desktop_controls.h"
+#include "internet_dialogs.h"
+#include <QMenu>
+#include <QVBoxLayout>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include "devices_panel.h"
 #include <QCheckBox>
 #include <QDialog>
@@ -132,7 +139,10 @@ private slots:
         p->findChild<QPushButton *>("internetPairTab1")->click();
         QCOMPARE(apply->text(), QStringLiteral("前往设置"));
         preview(*p, "receive-off");
-        p->reject();
+        QSignalSpy closed(p, &QDialog::finished);
+        net->online_ = false;
+        emit net->changed();
+        QCOMPARE(closed.count(), 1);
         QVERIFY(!net->process_);
         DesktopViewer viewer(nullptr, true, true);
         viewer.resize(960, 600);
@@ -204,23 +214,60 @@ private slots:
         QTRY_COMPARE(host.attemptsLeft(), 4);
         QVERIFY(client.peerId(second).isEmpty());
         QTRY_VERIFY(!host.pairing());
+        if (relay) {
+            const auto old = host.code();
+            for (int attempt = 2; attempt <= 5; ++attempt) {
+                client.pair(host.id(), wrong);
+                QTRY_COMPARE_WITH_TIMEOUT(pairing.count(), attempt, 15000);
+                QVERIFY(!pairing.last().first().toBool());
+                QTRY_VERIFY(!host.pairing());
+            }
+            QCOMPARE(host.attemptsLeft(), 0);
+            QVERIFY(host.code().isEmpty());
+            // 第六次即使给出原来的正确配对码，也不能继续握手。
+            client.pair(host.id(), old);
+            QTRY_COMPARE_WITH_TIMEOUT(pairing.count(), 6, 15000);
+            QVERIFY(!pairing.last().first().toBool());
+            QVERIFY(client.peerId(second).isEmpty());
+            host.offer();
+            QTRY_COMPARE(host.attemptsLeft(), 5);
+            QTest::qWait(150);
+        }
+        pairing.clear();
         client.pair(InternetAccess::formatId(host.id()), host.code());
-        QTRY_COMPARE_WITH_TIMEOUT(pairing.count(), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(pairing.count(), 1, 15000);
         QVERIFY2(pairing.last().first().toBool(), qPrintable(pairing.last().last().toString()));
         QCOMPARE(host.peerId(first), client.id());
         QCOMPARE(client.peerId(second), host.id());
         QVERIFY(b.store.allowsDirectAccess(first));
         QTRY_VERIFY(client.available(second));
         QTRY_VERIFY(host.kind_.isEmpty());
+        QWidget window;
+        QMenu menu;
+        QVBoxLayout layout(&window);
+        Discovery discovery(b.probe, b.store.publicKey(), "Host");
+        auto *controls = new DesktopControls(b.desktop, discovery, &menu, &window);
+        layout.addWidget(controls);
+        window.resize(420, 260);
+        window.show();
         QVERIFY(client.dial(second, true));
         QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
         QVERIFY(!b.desktop.authorizedForLockScreen());
         QSignalSpy frames(&a.desktop, &DesktopSession::frame);
         QVERIFY(!b.desktop.dataLink().ready());
         QCOMPARE(a.desktop.state(), DesktopSession::Waiting);
-        b.desktop.stop();
+        QVERIFY(!controls->findChild<QPushButton *>("rememberAccess")->isVisible());
+        QVERIFY(controls->findChild<QPushButton *>("allowDesktop")->isVisible());
+        auto *deny = controls->findChild<QPushButton *>("endDesktop");
+        QVERIFY(deny && deny->isVisible());
+        QVERIFY(controls->findChild<QLabel *>("internetRequestTitle")->text().contains("控制"));
+        showInternetWaiting(&window, a.desktop);
+        auto *waiting = window.findChild<QDialog *>("internetWaiting");
+        QVERIFY(waiting && waiting->isVisible());
+        deny->click();
         QTRY_COMPARE(a.desktop.state(), DesktopSession::Idle);
         QCOMPARE(frames.count(), 0);
+        delete controls;
 
         QVERIFY(client.dial(second, true));
         QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
@@ -232,7 +279,8 @@ private slots:
         QVERIFY(!a.desktop.dataLink().clipboardEnabled());
         QFile f(QFINDTESTDATA("fixtures/test-pattern-idr.h264"));
         QVERIFY(f.open(QIODevice::ReadOnly));
-        b.desktop.updateHostDisplays({{1, "Main", {1920, 1080}, true, "screen"}});
+        b.desktop.updateHostDisplays({{1, "Main", {1920, 1080}, true, "screen"},
+                                      {2, "Second", {1280, 720}, false, "second"}});
         QTRY_COMPARE(a.desktop.displayId(), quint64(1));
         b.desktop.sendFrame(f.readAll(), rtpTime(videoClockUs()), true);
         QTRY_VERIFY(!frames.isEmpty());
@@ -243,6 +291,28 @@ private slots:
         text.text = QStringLiteral("公网测试");
         a.desktop.sendInput(text);
         QTRY_COMPARE(inputs.size(), 1);
+        a.desktop.chooseDisplay(2);
+        QTRY_COMPARE(b.desktop.displayId(), quint64(2));
+        QTRY_COMPARE(a.desktop.displayId(), quint64(2));
+        a.desktop.enableSound(true);
+        b.desktop.enableSound(true);
+        QTRY_VERIFY(a.desktop.sound() && b.desktop.sound());
+        std::array<float, AudioStream::frames * 4> tone{};
+        for (size_t i = 0; i < tone.size(); ++i)
+            tone[i] = float(std::sin(i * 0.1) * 0.5);
+        b.desktop.sound()->capture(tone.data(), tone.data(), 1, int(tone.size()));
+        bool heard = false;
+        auto audible = [&] {
+            if (!heard && a.desktop.sound()) {
+                std::array<float, 2 * AudioStream::frames> output{};
+                a.desktop.sound()->render(output.data(), AudioStream::frames);
+                heard = std::any_of(output.cbegin(), output.cend(), [](float v) { return std::abs(v) > 0.01f; });
+            }
+            return heard;
+        };
+        QTRY_VERIFY(audible());
+        b.desktop.enableSound(false);
+        QTRY_VERIFY(!a.desktop.sound());
         auto &up = a.desktop.dataLink();
         auto &down = b.desktop.dataLink();
         up.enableClipboard(true);
@@ -251,19 +321,34 @@ private slots:
         QSignalSpy clips(&down, &SessionData::clipboardText);
         up.copyText("clipboard");
         QTRY_VERIFY(!clips.isEmpty());
-        const auto dst = QDir(QDir(b.dir.path()).canonicalPath()).filePath("test.h264");
-        up.offerFile(f.fileName());
+        QSignalSpy replies(&up, &SessionData::clipboardText);
+        down.copyText("reply");
+        QTRY_VERIFY(!replies.isEmpty());
+        b.desktop.setHostScreenLocked(true);
+        QTRY_VERIFY(!up.ready() && !down.ready());
+        b.desktop.setHostScreenLocked(false);
+        QTRY_VERIFY(up.ready() && down.ready());
+        QVERIFY(!up.clipboardEnabled() && !down.clipboardEnabled());
+
+        // 跨越文件分片、TLS 记录与管道窗口，验证背压不会截断内容。
+        const auto dst = QDir(QDir(b.dir.path()).canonicalPath()).filePath("received.bin");
+        const auto path = QDir(QDir(a.dir.path()).canonicalPath()).filePath("source.bin");
+        QFile source(path);
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        const auto content = QByteArray("WWMM Remote\n").repeated(24576);
+        QCOMPARE(source.write(content), content.size());
+        source.close();
+        up.offerFile(path);
         QTRY_COMPARE(down.fileState(), SessionData::Offered);
         down.acceptFile(dst);
         QTRY_COMPARE(down.fileState(), SessionData::NoFile);
         QFile result(dst);
         QVERIFY(result.open(QIODevice::ReadOnly));
-        QVERIFY(f.seek(0));
-        QCOMPARE(result.readAll(), f.readAll());
+        QCOMPARE(result.readAll(), content);
         if (!relay) {
             // 注入一次链路丢失，验证恢复重新协商、仍然等待人确认及无旧输入重放。
             const auto old = a.desktop.route().sessionId;
-            client.transport_->finish(true);
+            host.transport_->finish(true);
             QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
             QVERIFY(a.desktop.route().sessionId != old);
             QCOMPARE(a.desktop.route().route, ConnectionRoute::Relay);
@@ -280,6 +365,21 @@ private slots:
         b.desktop.accept();
         QTRY_COMPARE(a.desktop.state(), DesktopSession::Viewing);
         QVERIFY(!up.ready());
+        if (!relay) {
+            client.transport_->finish(true);
+            QCOMPARE(a.desktop.state(), DesktopSession::Interrupted);
+            a.desktop.cancelInternetRecovery();
+            QVERIFY(a.desktop.recoveryCancelled());
+            QTRY_COMPARE(b.desktop.state(), DesktopSession::Idle);
+            QTest::qWait(650);
+            QCOMPARE(a.desktop.state(), DesktopSession::Interrupted);
+            QVERIFY(client.kind_.isEmpty());
+            emit a.desktop.retryInternet();
+            QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
+            b.desktop.accept();
+            QTRY_COMPARE(a.desktop.state(), DesktopSession::Viewing);
+            QVERIFY(!a.desktop.interactive());
+        }
         QVERIFY(b.store.forget(first, error));
         QTRY_COMPARE(a.desktop.state(), DesktopSession::Idle);
         QVERIFY(host.peerId(first).isEmpty());

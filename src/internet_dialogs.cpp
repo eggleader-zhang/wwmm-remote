@@ -376,7 +376,11 @@ public:
                 code_->setFocus();
             updatePage();
         });
-        connect(this, &QDialog::finished, &a, &InternetAccess::cancelPair);
+        connect(this, &QDialog::finished, this, [this] {
+            // 离线关窗时取消配对也会发出 changed，先解除订阅，避免再次关闭本窗口。
+            access_.disconnect(this);
+            access_.cancelPair();
+        });
         for (auto *box : {id_, code_})
             connect(box, &QLineEdit::textChanged, this, &PairDialog::updatePage);
         auto *timer = new QTimer(this);

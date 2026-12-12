@@ -237,11 +237,16 @@ func findMatchingIdentity(out, sha1Hex string) bool {
 func collectBundleSignTargets(appPath string) ([]string, error) {
 	contents := filepath.Join(appPath, "Contents")
 	var targets []string
-	helper := filepath.Join(contents, "Helpers", "wwmm-update")
-	if _, err := os.Stat(helper); err == nil {
-		targets = append(targets, helper)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	for _, name := range []string{"wwmm-update", "wwmm-network"} {
+		helper := filepath.Join(contents, "Helpers", name)
+		if info, err := os.Lstat(helper); err == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("辅助进程文件类型无效：%s", name)
+			}
+			targets = append(targets, helper)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
 	}
 
 	plugins := filepath.Join(contents, "PlugIns")

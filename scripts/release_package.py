@@ -120,8 +120,20 @@ def main():
     subprocess.run(["cmake", "--build", build, "--target", *targets, "--parallel",
                     str(min(os.cpu_count() or 2, 8))], check=True)
     selection = [] if args.ci else ["-R", "^wwmm_(ci_smoke|internet)$"]
-    subprocess.run(["ctest", "--test-dir", build, *selection,
-                    "--no-tests=error", "--output-on-failure"], check=True)
+    for log in build.glob("wwmm_*.qt-test.txt"):
+        log.unlink()
+    try:
+        subprocess.run(["ctest", "--test-dir", build, *selection,
+                        "--no-tests=error", "--output-on-failure"], check=True)
+    finally:
+        # Qt 的 Windows GUI 进程可能没有控制台。保留精确断言及源位置，不依赖调试器输出。
+        for log in sorted(build.glob("wwmm_*.qt-test.txt")):
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+            for i, line in enumerate(lines):
+                if line.startswith(("FAIL!", "QFATAL", "XPASS")):
+                    print("\n".join(lines[i:i + 5]), flush=True)
+                elif line.startswith(("Totals:", "SKIP ")):
+                    print(f"{log.stem} {line}", flush=True)
     if args.ci:
         with tempfile.TemporaryDirectory(dir=build) as temp:
             stage = Path(temp) / "stage"

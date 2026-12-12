@@ -3115,6 +3115,15 @@ void DesktopViewer::updateTheme()
     headerFullScreen_->setDark(dark);
     updateFullscreenButton();
     controlCenter_->setIcon(headerIcon(HeaderIcon::Sliders, theme));
+    // 混排中文、快捷键和符号时字体回退可能相差一像素，按同一行的最高内容对齐。
+    QPushButton *const buttons[]{quickActions_, capsLockButton_, headerFullScreen_, controlCenter_};
+    int buttonHeight = 26;
+    for (auto *button : buttons)
+        if (button)
+            buttonHeight = qMax(buttonHeight, button->sizeHint().height());
+    for (auto *button : buttons)
+        if (button)
+            button->setFixedHeight(qMin(buttonHeight, header_->height() - 4));
     shield_->setPixmap(headerPixmap(HeaderIcon::Shield, QColor(theme.shield), QColor(theme.shieldFill), 3));
     if (fullscreenBall_)
         fullscreenBall_->setTheme(theme);

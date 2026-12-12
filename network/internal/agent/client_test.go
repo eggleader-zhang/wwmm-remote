@@ -53,7 +53,7 @@ func (d *testPeer) wait(t *testing.T, want string) Event {
 		}
 	}
 }
-func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server) {
+func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server, *hub.Store) {
 	t.Helper()
 	db, e := hub.Open(filepath.Join(t.TempDir(), "hub.db"))
 	if e != nil {
@@ -88,7 +88,7 @@ func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server) {
 		return d
 	}
 	a, b := peer(), peer()
-	return a, b, h
+	return a, b, h, db
 }
 func (d *testPeer) trust(o *testPeer, receive, relay bool) {
 	d.Submit(Command{Op: "settings", Peers: map[string][]byte{o.id: o.key.Public().(ed25519.PublicKey)}, Receive: receive, Relay: relay})
@@ -96,7 +96,7 @@ func (d *testPeer) trust(o *testPeer, receive, relay bool) {
 func TestNetwork(t *testing.T) {
 	for _, mode := range []string{"relay", "direct", "fallback"} {
 		t.Run(mode, func(t *testing.T) {
-			a, b, h := setup(t, mode != "fallback")
+			a, b, h, _ := setup(t, mode != "fallback")
 			b.trust(a, true, mode == "relay")
 			a.trust(b, true, false)
 			for !a.wait(t, "presence").Online {
@@ -138,12 +138,14 @@ func TestNetwork(t *testing.T) {
 			}
 			a.Submit(Command{Op: "stop", SID: sid})
 			a.wait(t, "ended")
-			b.wait(t, "ended")
+			if b.wait(t, "ended").Message != "closed" {
+				t.Fatal("主动关闭不能触发自动重连")
+			}
 		})
 	}
 }
 func TestPairingWindow(t *testing.T) {
-	a, b, _ := setup(t, true)
+	a, b, _, _ := setup(t, true)
 	sid := p.Random(16)
 	a.Submit(Command{Op: "dial", SID: sid, Kind: "pair", ID: b.id})
 	if a.wait(t, "ended").Message != "unavailable" {
@@ -164,6 +166,52 @@ func TestPairingWindow(t *testing.T) {
 		t.Fatal("配对不应建立直连")
 	}
 }
+func TestUntrustedCertificate(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("不应向未受信任的服务发送接入码")
+	}))
+	defer ts.Close()
+	pub, private, _ := ed25519.GenerateKey(rand.Reader)
+	d := &testPeer{key: private, events: make(chan Event, 8)}
+	d.Client = New(d)
+	go d.Run(t.Context())
+	d.Submit(Command{Op: "start", URL: ts.URL, Code: p.Random(16), Key: pub, Platform: 1})
+	if d.wait(t, "offline").Message != "certificate" {
+		t.Fatal("未拒绝未知服务端证书")
+	}
+}
+
+func TestPeerIdentityAndRevocation(t *testing.T) {
+	a, b, h, db := setup(t, true)
+	b.trust(a, true, false)
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	a.Submit(Command{Op: "settings", Peers: map[string][]byte{b.id: other}})
+	if a.wait(t, "presence").Online {
+		t.Fatal("错误公钥获得在线状态")
+	}
+	a.Submit(Command{Op: "dial", SID: p.Random(16), Kind: "view", ID: b.id})
+	if a.wait(t, "ended").Message != "unavailable" {
+		t.Fatal("错误公钥发起了请求")
+	}
+	a.trust(b, false, false)
+	if !a.wait(t, "presence").Online {
+		t.Fatal("未能恢复正确身份")
+	}
+	sid := p.Random(16)
+	a.Submit(Command{Op: "dial", SID: sid, Kind: "view", ID: b.id})
+	b.wait(t, "invite")
+	b.Submit(Command{Op: "allow", SID: sid})
+	if a.wait(t, "connected").Route != "direct" || b.wait(t, "connected").Route != "direct" {
+		t.Fatal("未建立直连")
+	}
+	if err := db.Disable(b.id); err != nil {
+		t.Fatal(err)
+	}
+	if a.wait(t, "ended").Message != "withdrawn" || b.wait(t, "ended").Message != "revoked" || h.Forwarded() != 0 {
+		t.Fatal("封禁未撤销双方直连")
+	}
+}
+
 func TestPrivacy(t *testing.T) {
 	for _, v := range []string{"127.0.0.1", "::1", "192.168.1.1", "fc00::1", "169.254.1.1", "100.64.0.5", "::ffff:10.0.0.1", "224.0.0.1", "fe80::1", "198.51.100.2"} {
 		if public(net.ParseIP(v)) {

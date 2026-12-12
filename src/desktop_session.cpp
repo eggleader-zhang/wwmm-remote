@@ -574,7 +574,7 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
             stats_.tlsVersion = control_->tlsVersion();
             stats_.cipherSuite = control_->cipherSuite();
             if (!prepareNetwork())
-                return stop(tr("无法准备局域网视频接收。"));
+                return stop(internet() ? tr("无法准备公网视频接收。") : tr("无法准备局域网视频接收。"));
             const char op = interactive_ ? (extended_ ? 'c' : 'C') : (extended_ ? 'v' : 'V');
             auto request = internet() ? QByteArray(1, op) : portMessage(op, network_->port);
             if (interactive_)
@@ -589,7 +589,7 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
             }
             appendMediaOptions(request);
             if (!control_->send(request))
-                return stop(tr("无法准备局域网视频接收。"));
+                return stop(internet() ? tr("无法准备公网视频接收。") : tr("无法准备局域网视频接收。"));
             setState(Waiting);
         }
     });
@@ -606,8 +606,22 @@ bool DesktopSession::prepareNetwork()
         return false;
     network_ = std::make_unique<Network>(this, host_, link_, probe_.scope(), mediaFactory_);
     if (internet()) {
-        connect(network_->link, &VideoLink::mediaToSend, transport_, &SessionTransport::sendMedia, Qt::QueuedConnection);
-        connect(transport_, &SessionTransport::mediaReceived, network_->link, &VideoLink::receiveMedia, Qt::QueuedConnection);
+        // 在跨线程投递之前限制双向媒体队列，避免界面繁忙时积压过期的 SRTP 数据包。
+        const auto forwardMedia = [](auto *from, auto signal, auto *to, auto method) {
+            auto pending = std::make_shared<std::atomic_int>(0);
+            QObject::connect(from, signal, to, [pending, to, method](const QByteArray &wire) {
+                if (pending->load() >= 256)
+                    return;
+                ++*pending;
+                if (!QMetaObject::invokeMethod(to, [pending, to, method, wire] {
+                    --*pending;
+                    (to->*method)(wire);
+                }, Qt::QueuedConnection))
+                    --*pending;
+            }, Qt::DirectConnection);
+        };
+        forwardMedia(network_->link, &VideoLink::mediaToSend, transport_.data(), &SessionTransport::sendMedia);
+        forwardMedia(transport_.data(), &SessionTransport::mediaReceived, network_->link, &VideoLink::receiveMedia);
     } else if (!network_->port) {
         return false;
     }
@@ -1378,7 +1392,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     retrying_ = resume;
     setState(resume ? Interrupted : Idle);
     if (closingRoute.internet())
-        emit internetEnded(closingRoute.sessionId, recover);
+        emit internetEnded(closingRoute.sessionId, recover, transportLost);
     if (hadFrameRateControl)
         emit frameRateChanged();
     if (!resume)

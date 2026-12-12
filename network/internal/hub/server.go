@@ -32,6 +32,7 @@ type client struct {
 	receive   bool
 	limit     *rate.Limiter
 	invites   *rate.Limiter
+	incoming  *rate.Limiter
 }
 type room struct {
 	sides                 [2]*client
@@ -163,10 +164,14 @@ func (s *Server) signal(w http.ResponseWriter, r *http.Request) {
 	challenge := s.challenge()
 	var proof p.Message
 	if wsjson.Write(auth, ws, challenge) != nil || wsjson.Read(auth, ws, &proof) != nil || proof.Op != "auth" ||
-		proof.Nonce != challenge.Nonce || !proof.Valid(s.db.ID) || !s.db.allowed(proof.From, proof.Key) {
+		proof.Nonce != challenge.Nonce || !proof.Valid(s.db.ID) {
 		return
 	}
-	c := &client{id: proof.From, key: proof.Key, out: make(chan p.Envelope, 64), end: cancel, last: time.Now(), limit: rate.NewLimiter(12, 80), invites: rate.NewLimiter(1, 10)}
+	if !s.db.allowed(proof.From, proof.Key) {
+		_ = wsjson.Write(auth, ws, p.Envelope{Message: p.Message{Op: "revoked"}})
+		return
+	}
+	c := &client{id: proof.From, key: proof.Key, out: make(chan p.Envelope, 64), end: cancel, last: time.Now(), limit: rate.NewLimiter(12, 80), invites: rate.NewLimiter(1, 10), incoming: rate.NewLimiter(2, 12)}
 	s.mu.Lock()
 	if old := s.leases[c.id]; old != nil {
 		old.end()
@@ -261,7 +266,7 @@ func (s *Server) route(c *client, m p.Message) {
 	if m.Op == "invite" {
 		if !c.invites.Allow() || other == nil || other == c || !other.receive || a != nil || !p.ValidKind(m.Kind) || m.Gen != 1 ||
 			(m.Kind == "pair" && (time.Now().After(other.openUntil) || m.Direct)) ||
-			(m.Kind != "pair" && !bytes.Equal(other.key, m.Peer)) || len(s.rooms) >= s.config.MaxSessions {
+			(m.Kind != "pair" && !bytes.Equal(other.key, m.Peer)) || !other.incoming.Allow() || len(s.rooms) >= s.config.MaxSessions {
 			fail()
 			return
 		}

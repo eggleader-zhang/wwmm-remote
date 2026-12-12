@@ -149,7 +149,7 @@ class DesktopSession final : public QObject {
     void reconnectAvailabilityChanged();
     void localUnreachable(const QByteArray &peer, bool control);
     void retryInternet();
-    void internetEnded(const QByteArray &sessionId, bool recover);
+    void internetEnded(const QByteArray &sessionId, bool recover, bool lost);
     void ended(bool targetUnreachable);
     void displaysChanged();
     void displaySwitched(bool formatOnly);

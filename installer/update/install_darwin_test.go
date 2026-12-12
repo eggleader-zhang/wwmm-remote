@@ -141,6 +141,7 @@ func TestCollectBundleSignTargets(t *testing.T) {
 		"Contents/PlugIns/platforms/libqcocoa.dylib",
 		"Contents/PlugIns/platforms-extra.dylib",
 		"Contents/Helpers/wwmm-update",
+		"Contents/Helpers/wwmm-network",
 	} {
 		path := filepath.Join(app, rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -159,6 +160,7 @@ func TestCollectBundleSignTargets(t *testing.T) {
 
 	want := []string{
 		filepath.Join(app, "Contents/Helpers/wwmm-update"),
+		filepath.Join(app, "Contents/Helpers/wwmm-network"),
 		filepath.Join(app, "Contents/PlugIns/platforms-extra.dylib"),
 		filepath.Join(app, "Contents/PlugIns/platforms/libqcocoa.dylib"),
 		filepath.Join(app, "Contents/PlugIns/styles/libqmacstyle.dylib"),

@@ -128,6 +128,14 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 		d.dc[k] = dc
 		dc.OnOpen(func() {
 			if d.opened.Add(1) == 3 {
+				// 只有三条通道都已就绪且 ICE 实际选出可用 UDP 候选对，才允许提交直连。
+				pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+				if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil ||
+					pair.Local.Protocol != rtc.ICEProtocolUDP || pair.Remote.Protocol != rtc.ICEProtocolUDP ||
+					(!local && !public(net.ParseIP(pair.Remote.Address))) {
+					c.report("iceFailed", "")
+					return
+				}
 				c.report("direct", "")
 			}
 		})

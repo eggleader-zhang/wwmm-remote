@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/eggleader-zhang/wwmm-remote/network/internal/hub"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/eggleader-zhang/wwmm-remote/network/internal/hub"
 )
 
 // 仅编入测试二进制。Qt 集成用例的两个进程复用真实的标准流协议和信令流程。

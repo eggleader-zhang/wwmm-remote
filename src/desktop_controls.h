@@ -13,6 +13,7 @@ class QAction;
 class QMenu;
 class QPushButton;
 class QVariant;
+class QHBoxLayout;
 class QVBoxLayout;
 
 namespace wwmm {
@@ -76,6 +77,7 @@ class DesktopControls final : public QWidget {
     std::shared_ptr<AudioStream> audioStream_;
     std::unique_ptr<NativeAudio> audio_;
     QVBoxLayout *column_;
+    QHBoxLayout *sessionActions_;
     TransferBar *transfer_ = nullptr;
     QPushButton *yes_, *stop_, *rememberAccess_;
     QPointer<DesktopViewer> viewer_;
