@@ -2156,7 +2156,7 @@ class PairTest : public QObject
 #endif
         QStringList expectedSettings{
             localDeviceName(), "允许局域网发现本机", "允许跨网段和虚拟组网连接", {},
-            "开机自动启动", "自动连接上次的设备",
+            "公网访问…", "开机自动启动", "自动连接上次的设备",
             "连接时自动开启剪贴板同步", "虚拟显示器",
         };
 #ifdef Q_OS_WIN
@@ -2176,7 +2176,8 @@ class PairTest : public QObject
             auto *action = settingsMenu->findChild<QAction *>(name);
             QVERIFY(action && action->isCheckable());
         }
-        QVERIFY(settingsMenu->actions().at(7)->menu());
+        QVERIFY(settingsMenu->findChild<QAction *>("internetSettings"));
+        QVERIFY(settingsMenu->actions().at(expectedSettings.indexOf("虚拟显示器"))->menu());
         QVERIFY(settingsMenu->findChild<QAction *>("openPermissions"));
         QVERIFY(settingsMenu->findChild<QAction *>("openDiagnosticsAction"));
         QList<const QMenu *> menus{settingsMenu, aboutMenu};

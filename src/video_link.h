@@ -23,6 +23,8 @@ public:
     ~VideoLink() override;
     quint16 bind(const LanAddress &link, NetworkScope scope = NetworkScope::DirectLinkOnly);
     bool connectPeer(const Endpoint &peer, const QByteArray &keys, const QByteArray &audioKey = {});
+    void useSessionTransport();
+    void receiveMedia(QByteArray wire);
     void setQuality(VideoQuality quality, bool keepEstimate = false, int fps = videoFps,
                     VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420);
     void setAudio(std::shared_ptr<AudioStream> stream);
@@ -30,6 +32,7 @@ public:
     void requestKeyframe();
     void sendPointer(const QByteArray &input);
 signals:
+    void mediaToSend(const QByteArray &wire);
     void pointerReceived(const QByteArray &input);
     void frameReady(const QByteArray &annexB, quint32 timestamp, wwmm::VideoCodec codec);
     void keyframeNeeded();

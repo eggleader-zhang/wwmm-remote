@@ -8,6 +8,7 @@
 #include "native_desktop.h"
 #include "desktop_input.h"
 #include "trusted_channel.h"
+#include "session_transport.h"
 #include <QElapsedTimer>
 #include <QFutureWatcher>
 #include <QTimer>
@@ -19,6 +20,7 @@ class VideoLink;
 struct ConnectionStats {
     QString tlsVersion, cipherSuite;
     Endpoint peer{};
+    ConnectionInfo route;
     std::optional<double> tcpConnectMs, rttMs, jitterMs, lossPercent;
     qint64 mediaBytesPerSecond = 0, videoBitsPerSecond = 0;
     VideoQuality quality = VideoQuality::FullHD;
@@ -45,17 +47,26 @@ class DesktopSession final : public QObject {
     State state() const { return state_; }
     void setHostScreenLocked(bool locked);
     static qint64 heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition);
-    bool authorizedForLockScreen() const { return state_ == Sharing && store_.allowsDirectAccess(selected_); }
+    bool authorizedForLockScreen() const { return !internet() && state_ == Sharing && store_.allowsDirectAccess(selected_); }
     bool canInstallUpdate() const { return state_ == Idle && !control_ && data_.fileState() == SessionData::NoFile; }
     bool reserveUpdate() { return installing_ = canInstallUpdate(); }
     void releaseUpdate() { installing_ = false; }
 
     QString peerName() const;
     ConnectionStats connectionStats() const;
-    void view(const NearbyDevice &peer, bool withInput = false);
-    void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false);
+    void view(const NearbyDevice &peer, bool withInput = false, bool fallback = false);
+    void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false, bool fallback = false);
     std::optional<Endpoint> reconnectEndpoint() const;
 
+    bool beginInternet(const ConnectionInfo &info);
+    bool attachInternet(SessionTransport *transport);
+    bool recovering() const { return retrying_; }
+    bool recoveryPending() const { return recoverPending_; }
+    bool recoveryCancelled() const { return recoverCancelled_; }
+    void cancelInternetRecovery();
+    void pauseInternetRecovery();
+    bool internet() const { return route_.internet(); }
+    const ConnectionInfo &route() const { return route_; }
     bool interactive() const { return interactive_; }
 
     bool extended() const { return extended_; }
@@ -136,6 +147,9 @@ class DesktopSession final : public QObject {
   signals:
     void changed();
     void reconnectAvailabilityChanged();
+    void localUnreachable(const QByteArray &peer, bool control);
+    void retryInternet();
+    void internetEnded(const QByteArray &sessionId, bool recover);
     void ended(bool targetUnreachable);
     void displaysChanged();
     void displaySwitched(bool formatOnly);
@@ -166,10 +180,11 @@ class DesktopSession final : public QObject {
     Format preferredVideoFormat() const;
     Format localFormatLimit(bool encoding) const;
     void startControl();
-    void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint);
+    void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback);
     void setPeerProtocol(DesktopOS os, int version, bool withInput);
     void applyVideoFormat(Format active, Format preferred);
     void attach(QTcpSocket *socket, const LanAddress &link, QByteArray expected, bool withInput = false);
+    void attachStream(QIODevice *socket, const LanAddress *link, QByteArray expected, bool withInput);
     bool prepareNetwork();
     bool startNetwork();
     bool displayMessage(const QByteArray &data);
@@ -199,6 +214,8 @@ class DesktopSession final : public QObject {
     std::function<bool(QString &)> allowInput_;
     SessionData data_;
     TrustedChannel *control_ = nullptr;
+    ConnectionInfo route_;
+    QPointer<SessionTransport> transport_;
     std::unique_ptr<Network> network_;
     State state_ = Idle;
     bool installing_ = false;
@@ -207,6 +224,7 @@ class DesktopSession final : public QObject {
     QByteArray selected_;
     QString peerName_;
     ConnectionStats stats_;
+    bool localFallback_ = false, recoverPending_ = false, recoverCancelled_ = false;
     bool host_ = false, received_ = false, rich_ = false, adaptive_ = false, retrying_ = false;
     bool usingDirectAccess_ = false;
     bool hostScreenLocked_ = false, signInDisplay_ = false;

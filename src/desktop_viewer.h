@@ -68,6 +68,7 @@ class DesktopViewer final : public QDialog {
                          wwmm::VideoCodec activeCodec, wwmm::VideoChroma activeChroma,
                          bool supported, bool hevcSupported, bool chroma444Supported);
     void showInterrupted(const QString &message, bool canRetry);
+    void showInternetInterrupted(const QString &title, const QString &detail, bool pending, bool cancelled = false);
     void showDesktop(bool rich, bool frameRateControl = false);
     void showSound(bool local, bool peer);
     void setDisplays(const QList<DesktopDisplay> &list, quint64 selected);
@@ -85,6 +86,7 @@ class DesktopViewer final : public QDialog {
     void fileDropped(const QString &path);
     void filesDropped(const QStringList &paths);
     void reconnectRequested();
+    void cancelRecoveryRequested();
     void viewportChanged();
 
   protected:
@@ -130,7 +132,9 @@ class DesktopViewer final : public QDialog {
     QWidget *picturePage_;
     QScrollBar *horizontal_, *vertical_;
     QStackedWidget *pages_;
-    QLabel *interrupted_;
+    QLabel *interrupted_, *routeBadge_, *recoveryTitle_, *recoveryDetail_, *recoveryIcon_;
+    QWidget *recoveryCard_;
+    QPushButton *recoveryRetry_, *recoveryCancel_;
     QPushButton *retry_;
     QWidget *header_ = nullptr;
     QPushButton *quickActions_ = nullptr, *controlCenter_ = nullptr;

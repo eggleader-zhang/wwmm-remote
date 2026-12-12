@@ -1,0 +1,5 @@
+services:
+  hub:
+    command: ["-listen", ":8443", "-cert", "/tls/fullchain.pem", "-key", "/tls/privkey.pem", "-stun", ":3478", "serve"]
+    ports:
+      - "3478:3478/udp"

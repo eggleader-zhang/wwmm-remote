@@ -41,11 +41,11 @@ def supports_windows_arch(path):
 
 def package_windows(stage, archive):
     required = [f"{APP}.exe", "Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll", "Qt6Network.dll",
-                "plugins/platforms/qwindows.dll", "wwmm-update.exe", "vcruntime140.dll", "msvcp140.dll",
+                "plugins/platforms/qwindows.dll", "wwmm-update.exe", "wwmm-network.exe", "vcruntime140.dll", "msvcp140.dll",
                 "wwmm-vdd-setup.exe", "wwmm-session-host.exe", f"vdd/{DLL}", f"vdd/{INF}", f"vdd/{CAT}"]
     for name in required:
         require_file(stage / name)
-    binaries = [stage / required[0], stage / "wwmm-update.exe", stage / "wwmm-vdd-setup.exe", stage / "wwmm-session-host.exe", *stage.rglob("*.dll")]
+    binaries = [stage / required[0], stage / "wwmm-update.exe", stage / "wwmm-network.exe", stage / "wwmm-vdd-setup.exe", stage / "wwmm-session-host.exe", *stage.rglob("*.dll")]
     for binary in binaries:
         if not supports_windows_arch(binary):
             raise ValueError(f"{binary.name} (PE 0x{windows_machine(binary):04x}) cannot run natively on x64")
@@ -69,8 +69,10 @@ def package_mac(stage, archive):
         raise ValueError(f"Expected arm64 executable, found {actual}")
     require_file(contents / "Frameworks/QtWidgets.framework/QtWidgets")
     require_file(contents / "Resources/WWMM.icns")
-    helper = require_file(contents / "Helpers/wwmm-update")
-    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", helper], check=True)
+    for program in ("wwmm-update", "wwmm-network"):
+        helper = require_file(contents / "Helpers" / program)
+        subprocess.run(["lipo", helper, "-verify_arch", "arm64"], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", helper], check=True)
     require_file(contents / "PlugIns/platforms/libqcocoa.dylib")
     for framework in (contents / "Frameworks").glob("*.framework"):
         subprocess.run(["lipo", framework / framework.stem, "-verify_arch", "arm64"], check=True)
@@ -90,6 +92,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("--qt", type=Path, help="Use an installed Qt 6.12.1 base SDK")
+    parser.add_argument("--ci", action="store_true", help="运行完整测试并验证临时安装目录，不生成发行包")
     args = parser.parse_args()
     windows = args.target == "windows-x64"
     if (os.name == "nt") != windows:
@@ -109,13 +112,31 @@ def main():
     else:
         configure.append("-DCMAKE_OSX_ARCHITECTURES=arm64")
     subprocess.run(configure, check=True)
-    targets = ["wwmm_remote", "wwmm_desktop_tests"]
+    targets = ["wwmm_remote", "wwmm_desktop_tests", "wwmm_internet_tests"]
+    if args.ci:
+        targets.extend(["wwmm_tests", "wwmm_pair_tests"])
     if windows:
         targets.extend(["wwmm_vdd_setup", "wwmm_session_host"])
     subprocess.run(["cmake", "--build", build, "--target", *targets, "--parallel",
                     str(min(os.cpu_count() or 2, 8))], check=True)
-    subprocess.run(["ctest", "--test-dir", build, "-R", "^wwmm_ci_smoke$",
+    selection = [] if args.ci else ["-R", "^wwmm_(ci_smoke|internet)$"]
+    subprocess.run(["ctest", "--test-dir", build, *selection,
                     "--no-tests=error", "--output-on-failure"], check=True)
+    if args.ci:
+        with tempfile.TemporaryDirectory(dir=build) as temp:
+            stage = Path(temp) / "stage"
+            subprocess.run(["cmake", "--install", build, "--prefix", stage], check=True)
+            if windows:
+                for binary in (stage / f"{APP}.exe", stage / "wwmm-network.exe"):
+                    if not supports_windows_arch(binary):
+                        raise ValueError(binary)
+            else:
+                contents = stage / f"{APP}.app/Contents"
+                for binary in (contents / "MacOS" / APP, contents / "Helpers/wwmm-network"):
+                    subprocess.run(["lipo", require_file(binary), "-verify_arch", "arm64"], check=True)
+            if list(stage.rglob("wwmm-network-test*")):
+                raise ValueError("测试程序不得进入安装目录")
+        return
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     version = re.search(r"^CMAKE_PROJECT_VERSION:STATIC=([\d.]+)$", cache, re.MULTILINE).group(1)
     output = ROOT / "dist" / version
@@ -138,6 +159,7 @@ def main():
                         "-o", helper, "."], cwd=ROOT / "installer/update", env=goenv, check=True)
         from release_installers import helper_notices
         helper_notices(notices, goenv)
+        helper_notices(notices, goenv, "network", "./cmd/wwmm-network", "network-helper")
         if windows:
             subprocess.run([sys.executable, ROOT / "scripts/build_windows_vdd.py",
                             "--output-dir", stage / "vdd", "--version", version], check=True)

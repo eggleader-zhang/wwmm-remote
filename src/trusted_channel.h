@@ -10,8 +10,8 @@ class TrustedChannel final : public QObject
     Q_OBJECT
 public:
   enum class Mode { Control, DataClient, DataServer };
-  TrustedChannel(QTcpSocket *socket, DeviceStore &store, QByteArray expectedHost, QObject *parent,
-                 Mode mode = Mode::Control);
+  TrustedChannel(QIODevice *socket, DeviceStore &store, QByteArray expectedHost, QObject *parent,
+                 Mode mode = Mode::Control, QByteArray binding = {}, bool server = false);
   ~TrustedChannel() override;
 
   qint64 pendingBytes() const { return socket_->bytesToWrite(); }
@@ -34,7 +34,10 @@ private:
     static ssl_verify_result_t verify(SSL *ssl, uint8_t *alert);
     bool flush();
     void pump();
-    QTcpSocket *socket_;
+    QIODevice *socket_;
+    QTcpSocket *tcp_;
+    QByteArray binding_;
+    bool server_, bound_ = false;
     DeviceStore &store_;
     QByteArray expected_, peer_, clear_;
     bssl::UniquePtr<SSL> tls_;

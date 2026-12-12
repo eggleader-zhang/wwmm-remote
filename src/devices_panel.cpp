@@ -4,6 +4,8 @@
 #include "desktop_tray.h"
 #include "desktop_update.h"
 #include "dialog_kit.h"
+#include "internet_access.h"
+#include "internet_dialogs.h"
 #include "main_window.h"
 #include "native_input.h"
 #include "release_version.h"
@@ -38,6 +40,7 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
+#include <QStyleHints>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStringList>
@@ -610,7 +613,9 @@ class DeviceDelegate final : public QStyledItemDelegate {
             painter.drawText(badge, Qt::AlignCenter, label);
             next += width + gap;
         };
-        if (showState)
+        if (showState && state == DevicesPanel::tr("公网可用"))
+            paintBadge(state, stateWidth, QColor(dark ? "#263B59" : "#E3EEFC"), QColor(dark ? "#8DB8FF" : "#245DB7"));
+        else if (showState)
             paintBadge(state, stateWidth, QColor(dark ? "#3B485C" : "#E6ECF4"), text);
         if (showAccess)
             paintBadge(access, accessWidth, QColor(dark ? "#30463E" : "#DFEEE6"), QColor(dark ? "#B9E7D0" : "#285840"));
@@ -1006,6 +1011,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     : QWidget(parent), recentSetting_(QStringLiteral("desktop/recent/") + store.publicKey().toHex()),
       probe_(probe), discovery_(discovery), pairing_(pairing), store_(store),
       desktop_(new DesktopSession(probe, store, allowRemoteInput, this)),
+      internet_(new InternetAccess(store, *desktop_, this)),
       settingsMenu_(new QMenu(tr("设置"), this)), aboutMenu_(new QMenu(tr("关于"), this))
 {
     const QSettings preferences;
@@ -1018,6 +1024,12 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *header = new QHBoxLayout(toolbar);
     header->setContentsMargins(12, 6, 12, 6);
     header->setSpacing(8);
+    auto *wanBadge = new QPushButton(toolbar);
+    wanBadge->setObjectName("internetStatus");
+    wanBadge->setFixedHeight(22);
+    wanBadge->setCursor(Qt::PointingHandCursor);
+    wanBadge->setToolTip(tr("公网访问设置"));
+    header->addWidget(wanBadge);
     header->addStretch();
     layout->addWidget(toolbar);
     auto *divider = new QFrame(this);
@@ -1054,6 +1066,12 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     manualPair_->setText(tr("按地址配对"));
     manualPair_->setToolTip(tr("通过 IP 地址和配对码连接无法自动发现的设备"));
     header->addWidget(manualPair_);
+    auto *wanPair = new QPushButton(tr("公网配对"), toolbar);
+    wanPair->setObjectName("internetPairButton");
+    wanPair->setFixedHeight(30);
+    wanPair->setCursor(Qt::PointingHandCursor);
+    header->addWidget(wanPair);
+    connect(wanPair, &QPushButton::clicked, this, [this] { openInternetPairing(this, *internet_); });
     connect(manualPair_, &QPushButton::clicked, this, &DevicesPanel::openManualPairDialog);
 
     settingsMenu_->setObjectName("settingsMenu");
@@ -1092,6 +1110,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         privateRoutedSetting->setChecked(scope == NetworkScope::PrivateRouted);
     });
     settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
+    auto *wanSettings = addMenuAction(settingsMenu_, tr("公网访问…"));
+    wanSettings->setObjectName("internetSettings");
+    connect(wanSettings, &QAction::triggered, this, [this] { openInternetSettings(this, *internet_); });
+    connect(wanBadge, &QPushButton::clicked, wanSettings, &QAction::trigger);
     auto *autoStart = addMenuAction(settingsMenu_, tr("开机自动启动"));
     autoStart->setObjectName("autoStartSetting");
     autoStart->setToolTip(tr("登录系统后自动在后台启动 WWMM Remote"));
@@ -1311,6 +1333,31 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(&refresh_, &QTimer::timeout, this, &DevicesPanel::refreshList);
     connect(&discovery, &Discovery::changed, this, schedule);
     connect(&store, &DeviceStore::changed, this, schedule);
+    const auto updateInternet = [this, header, wanBadge, wanPair] {
+        const bool enabled = internet_->enabled();
+        wanBadge->setVisible(enabled);
+        wanPair->setVisible(enabled);
+#ifndef Q_OS_MACOS
+        header->setSpacing(enabled ? 1 : 8);
+        header->setContentsMargins(enabled ? 4 : 12, 6, enabled ? 4 : 12, 6);
+#endif
+        if (!enabled)
+            return;
+        const bool online = internet_->online();
+        const bool dark = darkPalette(palette());
+        wanBadge->setText(online ? tr("● 公网在线") : internet_->starting() ? tr("● 连接中") : tr("● 公网离线"));
+        wanBadge->setStyleSheet(networkBadgeStyle(dark, online ? NetworkTone::Online : NetworkTone::Pending));
+        wanPair->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route, true));
+    };
+    connect(internet_, &InternetAccess::changed, this, updateInternet);
+    connect(internet_, &InternetAccess::changed, this, schedule);
+    connect(internet_, &InternetAccess::notice, this, &DevicesPanel::showStatus);
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, updateInternet);
+    updateInternet();
+    connect(desktop_, &DesktopSession::localUnreachable, this, [this](const QByteArray &key, bool control) {
+        if (!asleep_ && canStartConnection() && internet_->available(key))
+            internet_->dial(key, control);
+    });
     connect(&probe, &LanProbe::scopeChanged, this, schedule);
     connect(&probe, &LanProbe::networkRefreshed, this, schedule);
     connect(&store, &DeviceStore::openFinished, this, [this](const QString &error) {
@@ -1473,7 +1520,9 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             pairing_.cancelOffer();
         if (state == DesktopSession::Interrupted)
             tryAutoConnect();
-        if (state == DesktopSession::Viewing) {
+        if (desktop_->internet() && state == DesktopSession::Waiting && !desktop_->recovering())
+            showInternetWaiting(this, *desktop_);
+        if (state == DesktopSession::Viewing && !desktop_->internet()) {
             retryDelayMs_ = 0;
             rememberTarget(desktop_->peerKey(), desktop_->interactive());
         }
@@ -1753,8 +1802,9 @@ void DevicesPanel::refreshList()
             continue;
         const auto saved = store_.savedEndpoint(it.key());
         const bool reachable = saved && selectOutboundLink(saved->address, links, probe_.scope());
-        append(it.key(), *it, reachable ? tr("手动地址") : tr("离线"),
-               reachable ? Group::ManualAddress : Group::Offline, saved);
+        const bool wan = internet_->available(it.key());
+        append(it.key(), *it, reachable ? tr("手动地址") : wan ? tr("公网可用") : tr("离线"),
+               reachable ? Group::ManualAddress : wan ? Group::PairedOnline : Group::Offline, saved);
     }
     std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
         if (a.group != b.group)
@@ -1793,15 +1843,16 @@ void DevicesPanel::refreshList()
         const bool present = peer != online.cend();
         if (present)
             item->setData(osRole, static_cast<int>(peer->os));
-        const auto badge = store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
         const bool manual = row.group == Group::ManualAddress;
+        const bool wan = !present && !manual && internet_->available(row.key);
+        const auto badge = !wan && store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
         auto tooltip = fingerprint(row.key);
         if (row.endpoint)
             tooltip += u'\n' + formatEndpoint(*row.endpoint);
         item->setToolTip(tooltip);
         item->setText(name);
         item->setData(statusRole, row.status);
-        item->setData(onlineRole, present || manual);
+        item->setData(onlineRole, present || manual || wan);
         item->setData(manualAddressRole, manual);
         item->setData(accessBadgeRole, badge);
         item->setData(pairedRole, trusted.contains(row.key));
@@ -1842,7 +1893,8 @@ void DevicesPanel::updateActions()
     const bool repairing = trusted && reachable && key == repairKey_;
     const bool pairable = reachable && (!trusted || repairing);
     const bool busy = pairing_.busy();
-    const bool canView = trusted && (present ? peer->canRequestDesktop(false) : manual);
+    const bool wan = internet_->available(key);
+    const bool canView = trusted && (present ? peer->canRequestDesktop(false) : manual || wan);
     const bool canControl = canView && (!present || peer->canRequestDesktop(true));
     const bool idle = desktop_->state() == DesktopSession::Idle;
     const bool ready = canStartConnection();
@@ -1853,7 +1905,7 @@ void DevicesPanel::updateActions()
         const bool found = device != online.cend();
         auto connection = DeviceConnection::Unavailable;
         if (ready && target != repairKey_ && item->data(pairedRole).toBool() &&
-            (found ? device->canRequestDesktop(false) : item->data(manualAddressRole).toBool())) {
+            (found ? device->canRequestDesktop(false) : item->data(manualAddressRole).toBool() || internet_->available(target))) {
             const bool preferControl = (!found || device->canRequestDesktop(true)) &&
                                        !recent_.contains(QStringLiteral("v") + target.toHex());
             connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
@@ -1876,7 +1928,9 @@ void DevicesPanel::updateActions()
     pair_->setEnabled(busy || (pairable && isPairCode(code_->text())));
     auto hint = discovery_.issue();
     const auto saved = trusted && !reachable ? store_.savedEndpoint(key) : std::nullopt;
-    if (saved) {
+    if (wan && !reachable)
+        hint.clear();
+    else if (saved) {
         const auto address = formatEndpoint(*saved);
         hint = probe_.scope() == NetworkScope::DirectLinkOnly && isPrivateAddress(saved->address)
                    ? tr("已保存地址 %1，请在「设置」中开启「允许跨网段和虚拟组网连接」后连接。").arg(address)
@@ -1928,7 +1982,7 @@ void DevicesPanel::updateOffer()
 
 bool DevicesPanel::canStartConnection() const
 {
-    return desktop_->state() == DesktopSession::Idle && !pairing_.busy();
+    return desktop_->state() == DesktopSession::Idle && !pairing_.busy() && !internet_->pairing();
 }
 
 void DevicesPanel::connectSelectedDevice(bool explicitRequest)
@@ -1952,9 +2006,12 @@ void DevicesPanel::requestDesktop(bool control)
     const auto peer = online.constFind(key);
     if (peer != online.cend()) {
         const auto target = *peer;
-        desktop_->view(target, control);
+        desktop_->view(target, control, internet_->available(key));
     } else if (const auto saved = reachableEndpoint(key)) {
-        desktop_->viewEndpoint(key, *saved, control);
+        desktop_->viewEndpoint(key, *saved, control, internet_->available(key));
+    } else if (internet_->available(key)) {
+        if (!internet_->dial(key, control))
+            showStatus(tr("公网设备暂不可用。"));
     } else {
         showStatus(tr("设备已离线。请在对方电脑上打开 WWMM Remote。"));
     }
@@ -1998,7 +2055,7 @@ void DevicesPanel::hideEvent(QHideEvent *event)
 void DevicesPanel::tryAutoConnect(bool timerDue)
 {
     const bool resuming = desktop_->state() == DesktopSession::Interrupted;
-    if (!autoConnect_->isChecked() || asleep_ || (!resuming && desktop_->state() != DesktopSession::Idle))
+    if (desktop_->internet() || internet_->pairing() || !autoConnect_->isChecked() || asleep_ || (!resuming && desktop_->state() != DesktopSession::Idle))
         return;
     if (!resuming && (!isVisible() || window()->isMinimized() || pairing_.busy() || pairing_.preparing() ||
                       !pairing_.code().isEmpty())) {

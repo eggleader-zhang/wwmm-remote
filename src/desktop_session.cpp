@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <utility>
 #include <QThread>
+#include <QUuid>
 #include <QMutex>
 #include <QtConcurrentRun>
 #include <QtEndian>
@@ -162,7 +163,10 @@ struct DesktopSession::Network {
             worker,
             [&] {
                 link = create ? create(host, worker) : new VideoLink(host, worker);
-                port = link->bind(local, scope);
+                if (session->internet())
+                    link->useSessionTransport();
+                else
+                    port = link->bind(local, scope);
             },
             Qt::BlockingQueuedConnection);
         frames = std::make_shared<Frames>(session, link);
@@ -226,7 +230,7 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     connect(&probe, &LanProbe::receivingChanged, this, &DesktopSession::check);
     connect(&probe, &LanProbe::networkRefreshed, this, &DesktopSession::reconnectAvailabilityChanged);
     connect(&probe, &LanProbe::scopeChanged, this, [this] {
-        if (control_)
+        if (control_ && !internet())
             stop(tr("网络范围已改变，请重新连接桌面。"));
         emit reconnectAvailabilityChanged();
     });
@@ -346,19 +350,19 @@ void DesktopSession::setState(State s)
         emit frameRateChanged();
 }
 
-void DesktopSession::view(const NearbyDevice &peer, bool withInput)
+void DesktopSession::view(const NearbyDevice &peer, bool withInput, bool fallback)
 {
-    requestView(peer, withInput, false);
+    requestView(peer, withInput, false, fallback);
 }
 
-void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput)
+void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput, bool fallback)
 {
     const auto link = selectOutboundLink(endpoint.address, probe_.links(), probe_.scope());
     if (!endpoint.port || !link) {
         emit notice(tr("在当前网络范围内无法确定桌面地址或接口。"));
         return;
     }
-    requestView({peerKey, store_.peers().value(peerKey), platform_, endpoint, *link}, withInput, true);
+    requestView({peerKey, store_.peers().value(peerKey), platform_, endpoint, *link}, withInput, true, fallback);
 }
 
 std::optional<Endpoint> DesktopSession::reconnectEndpoint() const
@@ -389,9 +393,9 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     macKeyboardProtocol_ = version >= 15 && withInput && platform_ == DesktopOS::windows && os == DesktopOS::macOS;
 }
 
-void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint)
+void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback)
 {
-    if (installing_ || control_ || (state_ == Interrupted && (peer.key != selected_ || withInput != interactive_)))
+    if (installing_ || control_ || internet() || (state_ == Interrupted && (peer.key != selected_ || withInput != interactive_)))
         return;
     if (!peer.canRequestDesktop(withInput)) {
         emit notice(tr("对方不支持所选的桌面模式。"));
@@ -418,12 +422,21 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
     auto *channel = control_;
     if (!channel || socket->parent() != channel)
         return;
+    // 只有用户显式选择了同时具备公网身份的设备，且尚未开始认证，才允许改走公网。
+    localFallback_ = fallback && !retrying_;
+    if (localFallback_) {
+        QTimer::singleShot(1200, channel, [this, channel] {
+            if (control_ == channel && localFallback_)
+                interrupt(tr("本地连接超时。"));
+        });
+    }
     remote_.address = peer.endpoint.address;
     auto dial = [this, channel, socket, peer] {
         QElapsedTimer tcpConnect;
         tcpConnect.start();
         connect(socket, &QTcpSocket::connected, channel, [this, channel, tcpConnect] {
             if (control_ == channel) {
+                localFallback_ = false;
                 stats_.tcpConnectMs = double(tcpConnect.nsecsElapsed()) / 1000000.0;
                 startControl();
             }
@@ -436,8 +449,11 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
                          [this, channel, withInput, dial](const EndpointQueryResult &result) {
         if (control_ != channel)
             return;
-        if (const auto *failure = std::get_if<EndpointQueryFailure>(&result))
+        if (const auto *failure = std::get_if<EndpointQueryFailure>(&result)) {
+            if (failure->error == EndpointQueryError::InvalidReply || failure->error == EndpointQueryError::Refused)
+                localFallback_ = false;
             return interrupt(failure->message());
+        }
         const auto &info = std::get<EndpointInfo>(result);
         setPeerProtocol(info.os, info.desktopVersion, withInput);
         dial();
@@ -461,10 +477,61 @@ void DesktopSession::startControl()
 
 void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteArray expected, bool withInput)
 {
+    route_ = {};
+    attachStream(socket, &local, std::move(expected), withInput);
+}
+
+bool DesktopSession::beginInternet(const ConnectionInfo &info)
+{
+    if (installing_ || control_ || info.route != ConnectionRoute::Negotiating ||
+        info.sessionId.size() != 16 || !store_.peers().contains(info.peerKey) ||
+        (state_ != Idle && !(state_ == Interrupted && !info.host && internet() &&
+                             info.peerKey == selected_ && info.control == interactive_)))
+        return false;
+    retrying_ = state_ == Interrupted;
+    recoverPending_ = recoverCancelled_ = false;
+    selected_ = info.peerKey;
+    peerName_ = store_.peers().value(selected_);
+    interactive_ = info.control;
+    host_ = info.host;
+    route_ = info;
+    setState(Connecting);
+    return route_.sessionId == info.sessionId && state_ == Connecting;
+}
+
+bool DesktopSession::attachInternet(SessionTransport *transport)
+{
+    if (!transport || state_ != Connecting || control_ || route_.route != ConnectionRoute::Negotiating)
+        return false;
+    const auto &info = transport->info();
+    if (info.sessionId != route_.sessionId || info.peerKey != selected_ || info.control != interactive_ ||
+        info.host != host_ || info.peerId != route_.peerId || info.service != route_.service ||
+        (info.platform != 1 && info.platform != 2) || info.binding.size() != 32 ||
+        (info.route != ConnectionRoute::Direct && info.route != ConnectionRoute::Relay))
+        return false;
+    auto *stream = transport->openControl();
+    if (!stream)
+        return false;
+    if (!host_)
+        setPeerProtocol(DesktopOS(info.platform), 23, interactive_);
+    route_ = info;
+    transport_ = transport;
+    connect(transport, &SessionTransport::finished, this, [this, transport](bool lost) {
+        if (transport_ == transport)
+            finishSession(tr("公网连接已断开。"), lost);
+    });
+    attachStream(stream, nullptr, selected_, interactive_);
+    if (control_)
+        startControl();
+    return control_ != nullptr;
+}
+
+void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QByteArray expected, bool withInput)
+{
     ++epoch_;
     resetCursorShapes();
     remoteCapsLock_.reset();
-    host_ = expected.isEmpty();
+    host_ = internet() ? route_.host : expected.isEmpty();
     interactive_ = withInput;
     format_ = preferredFormat_ = formatLimit_ = Avc420;
     if (host_) {
@@ -480,28 +547,36 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
     pointerSequence_ = pointerFence_ = lastPosition_ = 0;
     latestPosition_.reset();
     selected_ = expected;
-    link_ = local;
+    if (local)
+        link_ = *local;
     remote_ = {};
     received_ = false;
     lastSent_.reset();
     lastReceived_.reset();
     wanted_.reset();
-    control_ = new TrustedChannel(socket, store_, std::move(expected), this);
+    control_ = new TrustedChannel(socket, store_, std::move(expected), this, TrustedChannel::Mode::Control,
+                                  route_.binding, host_);
     connect(control_, &TrustedChannel::closed, this, &DesktopSession::finishSession);
     connect(control_, &TrustedChannel::authenticated, this, [this, socket] {
         selected_ = control_->peerKey();
-        remote_.address = socket->peerAddress();
-        if (!probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()) ||
-            !store_.peers().contains(selected_))
-            return stop(tr("对方已离开局域网或信任已撤销。"));
+        if (!store_.peers().contains(selected_))
+            return stop(tr("设备信任已撤销。"));
+        if (!internet()) {
+            auto *tcp = qobject_cast<QTcpSocket *>(socket);
+            if (!tcp || !probe_.hasLink(link_) || !isAllowedPeer(tcp->peerAddress(), link_, probe_.scope()))
+                return stop(tr("对方已离开局域网或信任已撤销。"));
+            remote_.address = tcp->peerAddress();
+            stats_.peer = {remote_.address, tcp->peerPort()};
+        } else {
+            stats_.route = route_;
+        }
         if (!host_) {
-            stats_.peer = {remote_.address, socket->peerPort()};
             stats_.tlsVersion = control_->tlsVersion();
             stats_.cipherSuite = control_->cipherSuite();
             if (!prepareNetwork())
                 return stop(tr("无法准备局域网视频接收。"));
             const char op = interactive_ ? (extended_ ? 'c' : 'C') : (extended_ ? 'v' : 'V');
-            auto request = portMessage(op, network_->port);
+            auto request = internet() ? QByteArray(1, op) : portMessage(op, network_->port);
             if (interactive_)
                 request.append(char(platform_));
             if (codecProtocol_) {
@@ -527,11 +602,15 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
 
 bool DesktopSession::prepareNetwork()
 {
-    if (!probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
+    if (internet() ? !transport_ : (!probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope())))
         return false;
     network_ = std::make_unique<Network>(this, host_, link_, probe_.scope(), mediaFactory_);
-    if (!network_->port)
+    if (internet()) {
+        connect(network_->link, &VideoLink::mediaToSend, transport_, &SessionTransport::sendMedia, Qt::QueuedConnection);
+        connect(transport_, &SessionTransport::mediaReceived, network_->link, &VideoLink::receiveMedia, Qt::QueuedConnection);
+    } else if (!network_->port) {
         return false;
+    }
     auto *n = network_.get();
     auto e = epoch_;
     if (!host_)
@@ -670,7 +749,15 @@ void DesktopSession::handle(const QByteArray &data)
     if (extended_ && (state_ == Sharing || state_ == Viewing)) {
         if (rich_ && mediaMessage(data))
             return;
-        if (state_ == Viewing && interactive_ && data.size() == 19 && data[0] == 'B') {
+        if (internet() && state_ == Viewing && interactive_ && transport_ && op == 'B' && data.size() == 17) {
+            data_.bindInternet(*transport_, data.sliced(1));
+            return;
+        }
+        if (internet() && data == "wan/lock" && state_ == Viewing) {
+            data_.reset();
+            return;
+        }
+        if (!internet() && state_ == Viewing && interactive_ && data.size() == 19 && data[0] == 'B') {
             data_.join(link_, remote_.address, selected_, data, rich_, probe_.scope(), codecProtocol_);
             return;
         }
@@ -695,7 +782,7 @@ void DesktopSession::handle(const QByteArray &data)
     if (stopReasonProtocol_ && op == 'X' && data.size() > 1)
         return stop(QString::fromUtf8(QByteArrayView(data).sliced(1)));
     if (data == "D" && adaptive_ && (state_ == Viewing || state_ == Sharing || state_ == Waiting))
-        return interrupt(tr("对方的局域网连接已中断。"));
+        return interrupt(internet() ? tr("对方的公网连接已中断。") : tr("对方的局域网连接已中断。"));
     if (data == "N")
         return stop(tr("对方拒绝了本次桌面请求。"));
     if (state_ == Sharing && interactive_ && data.startsWith('I')) {
@@ -711,7 +798,9 @@ void DesktopSession::handle(const QByteArray &data)
     }
     const bool modern = op == 'v' || op == 'y' || op == 'c' || op == 'a';
     const bool controlOffer = op == 'C' || op == 'A' || op == 'c' || op == 'a';
-    const int baseSize = controlOffer ? 4 : 3;
+    // 公网控制帧由已绑定的媒体通道代替 UDP 端口，不能向局域网分支注入地址。
+    const int osOffset = internet() ? 1 : 3;
+    const int baseSize = osOffset + int(controlOffer);
     const bool cursorOptions = modern && data.size() == baseSize + 2 && quint8(data.back()) <= 1;
     const bool initialMediaPrefsOffer = modern && data.size() == baseSize + 6 &&
                                         (data[baseSize] == 22 || data[baseSize] == 23);
@@ -728,8 +817,8 @@ void DesktopSession::handle(const QByteArray &data)
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
     const bool v15 = modern && data.size() == baseSize + 1 && data.back() == 15;
     const bool macKeysOffer = (cursorOffer || v15) && controlOffer &&
-        ((host_ && platform_ == DesktopOS::macOS && quint8(data[3]) == quint8(DesktopOS::windows)) ||
-         (!host_ && platform_ == DesktopOS::windows && quint8(data[3]) == quint8(DesktopOS::macOS)));
+        ((host_ && platform_ == DesktopOS::macOS && quint8(data[osOffset]) == quint8(DesktopOS::windows)) ||
+         (!host_ && platform_ == DesktopOS::windows && quint8(data[osOffset]) == quint8(DesktopOS::macOS)));
     const bool adaptiveOffer = cursorOffer || macKeysOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 14);
     const bool richOffer = adaptiveOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 13);
     const auto requestedQuality = initialMediaPrefsOffer ? VideoQuality(qint8(data[baseSize + 4])) : VideoQuality::FullHD;
@@ -737,12 +826,20 @@ void DesktopSession::handle(const QByteArray &data)
     if (data.size() < baseSize || (!richOffer && data.size() != baseSize) ||
         (initialMediaPrefsOffer && (requestedQuality < VideoQuality::FullHD || requestedQuality > VideoQuality::UHD ||
                                    !validFrameRate(requestedFps))) ||
-        (controlOffer && quint8(data[3]) != quint8(DesktopOS::macOS) &&
-         quint8(data[3]) != quint8(DesktopOS::windows)))
+        (controlOffer && quint8(data[osOffset]) != quint8(DesktopOS::macOS) &&
+         quint8(data[osOffset]) != quint8(DesktopOS::windows)))
         return stop(tr("对方发送了无效的桌面消息。"));
-    remote_.port = qFromBigEndian<quint16>(data.constData() + 1);
-    if (!remote_.port || !store_.peers().contains(selected_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))
-        return stop(tr("桌面端口或设备身份无效。"));
+    if (!store_.peers().contains(selected_))
+        return stop(tr("设备信任已撤销。"));
+    if (internet()) {
+        if (!stopReasonOffer || controlOffer != route_.control ||
+            (controlOffer && quint8(data[osOffset]) != route_.platform))
+            return stop(tr("公网请求与已验证的访问模式不符。"));
+    } else {
+        remote_.port = qFromBigEndian<quint16>(data.constData() + 1);
+        if (!remote_.port || !isAllowedPeer(remote_.address, link_, probe_.scope()))
+            return stop(tr("桌面端口或设备身份无效。"));
+    }
     if (host_ && state_ == Connecting &&
         (op == 'V' || op == 'v' || (controlOffer && (op == 'C' || op == 'c')))) {
         extended_ = modern;
@@ -769,8 +866,8 @@ void DesktopSession::handle(const QByteArray &data)
         captureCursor_ = !cursorOffer || data[baseSize + 1] != 0;
         interactive_ = controlOffer;
         if (interactive_)
-            peerOS_ = DesktopOS(quint8(data[3]));
-        if (store_.allowsDirectAccess(selected_)) {
+            peerOS_ = DesktopOS(quint8(data[osOffset]));
+        if (!internet() && store_.allowsDirectAccess(selected_)) {
             usingDirectAccess_ = true;
             startSharing(false);
         } else {
@@ -786,7 +883,7 @@ void DesktopSession::handle(const QByteArray &data)
                 (interactive_ && controlOffer && (op == 'A' || op == 'a')))) {
         stopReasonProtocol_ = stopReasonOffer;
         if (interactive_)
-            peerOS_ = DesktopOS(quint8(data[3]));
+            peerOS_ = DesktopOS(quint8(data[osOffset]));
         if (codecOffer) {
             const auto limit = Format(quint8(data[baseSize + 2]));
             const auto preferred = Format(quint8(data[baseSize + 3]));
@@ -808,13 +905,13 @@ void DesktopSession::handle(const QByteArray &data)
 void DesktopSession::accept(bool rememberDevice)
 {
     if (state_ == Requested)
-        startSharing(rememberDevice && interactive_);
+        startSharing(!internet() && rememberDevice && interactive_);
 }
 
 void DesktopSession::startSharing(bool rememberDevice)
 {
-    if (!probe_.receiving() || !probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope())
-        || !store_.peers().contains(selected_))
+    if (!store_.peers().contains(selected_) || (internet() ? !transport_ :
+        (!probe_.receiving() || !probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))))
         return stop(tr("无法在当前局域网共享桌面。"));
     QString reason;
     if (interactive_ && !allowInput_(reason))
@@ -827,7 +924,7 @@ void DesktopSession::startSharing(bool rememberDevice)
         usingDirectAccess_ = true;
     }
     const char op = interactive_ ? (extended_ ? 'a' : 'A') : (extended_ ? 'y' : 'Y');
-    auto reply = portMessage(op, network_->port);
+    auto reply = internet() ? QByteArray(1, op) : portMessage(op, network_->port);
     if (interactive_)
         reply.append(char(platform_));
     appendMediaOptions(reply);
@@ -846,6 +943,8 @@ void DesktopSession::setHostScreenLocked(bool locked)
     screenTransition_.start();
     if (locked) {
         data_.reset();
+        if (internet() && control_ && !control_->send("wan/lock"))
+            return interrupt(tr("公网连接已断开。"));
         afterPaste_.clear();
         imagePaste_.reset();
     } else {
@@ -861,6 +960,12 @@ void DesktopSession::setHostScreenLocked(bool locked)
 void DesktopSession::offerHostData()
 {
     if (state_ == Sharing && !hostScreenLocked_ && extended_ && interactive_ && !data_.ready()) {
+        if (internet()) {
+            const auto token = QUuid::createUuid().toRfc4122();
+            if (transport_ && data_.bindInternet(*transport_, token) && !control_->send("B" + token))
+                interrupt(tr("公网连接已断开。"));
+            return;
+        }
         const auto offer = data_.listen(link_, remote_.address, selected_, rich_, probe_.scope(), codecProtocol_);
         if (!offer.isEmpty() && !control_->send(offer))
             interrupt(tr("桌面连接已断开。"));
@@ -1117,11 +1222,11 @@ void DesktopSession::check()
 {
     if (usingDirectAccess_ && !store_.allowsDirectAccess(selected_))
         return stop(tr("已撤销此设备的免确认访问，本次共享已结束。"));
-    if ((!selected_.isEmpty() && !store_.peers().contains(selected_)) || (host_ && !probe_.receiving()))
+    if ((!selected_.isEmpty() && !store_.peers().contains(selected_)) || (host_ && !internet() && !probe_.receiving()))
         return stop(tr("设备信任或接收开关已改变。"));
     if (!control_)
         return;
-    if (!probe_.hasLink(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope())))
+    if (!internet() && (!probe_.hasLink(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope()))))
         return interrupt(tr("本机局域网接口已改变。"));
     if (state_ == Connecting && stateClock_.elapsed() > 7000)
         return interrupt(tr("桌面连接超时。"));
@@ -1131,17 +1236,19 @@ void DesktopSession::check()
         return;
     const bool screenTransition = hostScreenLocked_ || signInDisplay_ ||
                                   (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
-    if (lastSeen_.elapsed() > heartbeatTimeoutMs(interactive_, probe_.scope(), screenTransition))
-        return interrupt(tr("局域网桌面连接已超时。"));
-    if (keepalive_.elapsed() >= (interactive_ ? 900 : 2500)) {
+    const bool checkDirect = route_.route == ConnectionRoute::Direct && !screenTransition &&
+                             (state_ == Viewing || state_ == Sharing);
+    if (lastSeen_.elapsed() > (checkDirect ? 3000 : heartbeatTimeoutMs(interactive_, probe_.scope(), screenTransition)))
+        return interrupt(internet() ? tr("公网桌面连接已超时。") : tr("局域网桌面连接已超时。"));
+    if (keepalive_.elapsed() >= (interactive_ || checkDirect ? 900 : 2500)) {
         if (!control_->send("K"))
             return interrupt(tr("桌面连接已断开。"));
         keepalive_.restart();
     }
     if (state_ == Viewing && wanted_ && received_) {
         refreshVideo();
-        if (missingSince_.elapsed() > 12000)
-            return interrupt(tr("无法更新桌面，请检查局域网 UDP 连接。"));
+        if (missingSince_.elapsed() > (checkDirect ? 3000 : 12000))
+            return interrupt(internet() ? tr("公网画面更新超时。") : tr("无法更新桌面，请检查局域网 UDP 连接。"));
     }
     if (state_ == Viewing && !received_) {
         refreshVideo();
@@ -1153,6 +1260,26 @@ void DesktopSession::check()
         if (stateClock_.elapsed() > 15000)
             stop(tr("未收到桌面画面，请检查共享端的录屏权限和局域网 UDP。"));
     }
+}
+
+void DesktopSession::pauseInternetRecovery()
+{
+    if (internet() && state_ == Interrupted && recoverPending_) {
+        recoverPending_ = false;
+        emit changed();
+    }
+}
+
+void DesktopSession::cancelInternetRecovery()
+{
+    if (!internet() || !retrying_ || host_ || (state_ != Interrupted && state_ != Waiting && state_ != Connecting))
+        return;
+    recoverPending_ = false;
+    recoverCancelled_ = true;
+    if (state_ == Interrupted)
+        emit changed();
+    else
+        finishSession(tr("已取消重连。"), false);
 }
 
 void DesktopSession::stop(const QString &reason)
@@ -1167,14 +1294,19 @@ void DesktopSession::interrupt(const QString &reason)
 
 void DesktopSession::finishSession(const QString &reason, bool transportLost)
 {
-    if (!control_ && (state_ != Interrupted || transportLost))
+    if (!control_ && !(internet() && state_ == Connecting) && (state_ != Interrupted || transportLost))
         return;
     if (network_)
         network_->deactivateFrames();
     stillFrame_.stop();
-    const bool resume = transportLost && !host_ && (state_ == Viewing || retrying_) &&
+    const bool resume = (transportLost || (recoverCancelled_ && state_ != Interrupted)) && !host_ && (state_ == Viewing || retrying_) &&
                         store_.peers().contains(selected_);
-    const bool targetUnreachable = transportLost && !host_ && state_ == Connecting;
+    const bool targetUnreachable = transportLost && !host_ && !internet() && state_ == Connecting;
+    const auto fallbackKey = targetUnreachable && localFallback_ ? selected_ : QByteArray{};
+    const bool fallbackControl = interactive_;
+    localFallback_ = false;
+    const auto closingRoute = route_;
+    const bool recover = resume && state_ == Viewing && route_.route == ConnectionRoute::Direct;
     const auto noticeText = reason.isEmpty() ? tr("本次桌面会话已结束。") : reason;
     QByteArray last = transportLost && adaptive_ ? "D" : (state_ == Requested && reason.isEmpty() ? "N" : "X");
     auto *channel = std::exchange(control_, nullptr);
@@ -1231,19 +1363,28 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     sound_.reset();
     network_.reset();
     stats_ = {};
+    transport_ = nullptr;
     if (!resume) {
+        route_ = {};
         initialQuality_.reset();
         initialFrameRate_.reset();
         selected_.clear();
         peerName_.clear();
         interactive_ = false;
     }
+    recoverPending_ = recover;
+    if (!resume)
+        recoverCancelled_ = false;
     retrying_ = resume;
     setState(resume ? Interrupted : Idle);
+    if (closingRoute.internet())
+        emit internetEnded(closingRoute.sessionId, recover);
     if (hadFrameRateControl)
         emit frameRateChanged();
     if (!resume)
         emit ended(targetUnreachable);
     emit notice(noticeText);
+    if (!fallbackKey.isEmpty() && state_ == Idle)
+        emit localUnreachable(fallbackKey, fallbackControl);
 }
 } // namespace wwmm

@@ -70,7 +70,7 @@ class DesktopControls final : public QWidget {
     void refreshCapsLock(bool force = false);
     DesktopSession &session_;
     Discovery &discovery_;
-    QLabel *label_;
+    QLabel *label_, *internetTitle_, *internetPath_, *internetDetail_;
     QCheckBox *soundCheck_;
     std::shared_ptr<Callbacks> soundCallbacks_;
     std::shared_ptr<AudioStream> audioStream_;

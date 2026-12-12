@@ -16,6 +16,8 @@
 #include "desktop_viewer.h"
 #include "desktop_tray.h"
 #include "input_window.h"
+#include "internet_access.h"
+#include "internet_dialogs.h"
 #include "transfer_bar.h"
 #include "video_packets.h"
 #include "virtual_display.h"
@@ -813,6 +815,21 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     column_ = new QVBoxLayout(this);
     column_->setContentsMargins(9, 6, 9, 6);
     column_->setSpacing(6);
+    auto *heading = new QHBoxLayout;
+    internetTitle_ = new QLabel(this);
+    internetTitle_->setObjectName("internetRequestTitle");
+    internetTitle_->setTextFormat(Qt::PlainText);
+    internetTitle_->setStyleSheet("font-size:14px; font-weight:600;");
+    internetPath_ = new QLabel(this);
+    internetPath_->setFixedHeight(22);
+    heading->addWidget(internetTitle_, 1);
+    heading->addWidget(internetPath_);
+    column_->addLayout(heading);
+    internetDetail_ = new QLabel(this);
+    internetDetail_->setWordWrap(true);
+    internetDetail_->setTextFormat(Qt::PlainText);
+    internetDetail_->setStyleSheet("font-size:12px;");
+    column_->addWidget(internetDetail_);
     auto *row = new QHBoxLayout;
     column_->addLayout(row);
     label_ = new QLabel(this);
@@ -1230,6 +1247,15 @@ void DesktopControls::updateReconnect()
     if (!viewer_ || session_.state() != DesktopSession::Interrupted)
         return;
     const auto name = session_.peerName();
+    if (session_.internet()) {
+        const bool pending = session_.recoveryPending(), cancelled = session_.recoveryCancelled();
+        viewer_->showInternetInterrupted(pending ? tr("直连已中断，正在切换到中继") :
+                                         cancelled ? tr("已取消重连") : tr("公网连接已中断"),
+            pending ? tr("已暂停键鼠输入。中继接通后，需要对方重新确认。") :
+            cancelled ? tr("画面和输入已停止。再次连接需要对方重新确认。") :
+                        tr("请检查网络和公网服务。重新连接需要对方再次确认。"), pending, cancelled);
+        return;
+    }
     if (reconnectPeer())
         viewer_->showInterrupted(tr("已在局域网中找到 %1。").arg(name), true);
     else if (const auto endpoint = session_.reconnectEndpoint())
@@ -1381,7 +1407,32 @@ void DesktopControls::updateState()
     }
     setVisible(s != DesktopSession::Idle);
     yes_->setVisible(s == DesktopSession::Requested);
-    rememberAccess_->setVisible(s == DesktopSession::Requested && control);
+    rememberAccess_->setVisible(s == DesktopSession::Requested && control && !session_.internet());
+    const bool publicHost = session_.internet() && (s == DesktopSession::Requested || s == DesktopSession::Sharing);
+    internetTitle_->setVisible(publicHost);
+    internetPath_->setVisible(publicHost);
+    internetDetail_->setVisible(publicHost && s == DesktopSession::Requested);
+    auto *row = static_cast<QHBoxLayout *>(column_->itemAt(2)->layout());
+    row->removeWidget(stop_);
+    if (publicHost) {
+        row->insertWidget(row->indexOf(yes_), stop_);
+        const bool direct = session_.route().route == ConnectionRoute::Direct;
+        const bool dark = qGray(palette().window().color().rgb()) < 128;
+        internetPath_->setText(direct ? tr("●  P2P 直连") : tr("●  加密中继"));
+        internetPath_->setStyleSheet(networkBadgeStyle(dark, direct ? NetworkTone::Online : NetworkTone::Route));
+        const auto name = session_.peerName();
+        const auto title = s == DesktopSession::Requested ?
+            (control ? tr("%1 请求控制本机") : tr("%1 请求查看本机")) :
+            (control ? tr("%1 正在控制本机") : tr("%1 正在查看本机"));
+        internetTitle_->setText(title.arg(internetTitle_->fontMetrics().elidedText(name, Qt::ElideRight, 155)));
+        internetTitle_->setToolTip(name);
+        internetDetail_->setText(control ? tr("可查看屏幕、切换显示器和使用键鼠。文件需单独接收，剪贴板需双方开启。")
+                                         : tr("可查看屏幕并切换显示器，不能使用键鼠、传输文件或同步剪贴板。"));
+        label_->setText(tr("ID    %1").arg(InternetAccess::formatId(session_.route().peerId)));
+    } else {
+        row->addWidget(stop_);
+    }
+    yes_->setStyleSheet(publicHost ? "background:#346AC4; color:white; border-radius:6px; padding:7px 12px; font-weight:600;" : "");
     soundCheck_->setVisible(s == DesktopSession::Sharing && session_.richMedia());
     yes_->setText(control ? tr("允许本次控制") : tr("允许本次查看"));
     stop_->setText(s == DesktopSession::Requested ? tr("拒绝")
@@ -1399,16 +1450,23 @@ void DesktopControls::updateState()
     case DesktopSession::Connecting:
         loadPeerInitialPreferences();
         label_->setText(tr("正在验证设备身份…"));
-        if (viewer_)
+        if (viewer_ && session_.internet())
+            viewer_->showInternetInterrupted(tr("正在重新建立公网连接"), tr("正在验证设备身份。键鼠输入已暂停。"), true);
+        else if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
         break;
     case DesktopSession::Waiting:
         label_->setText(tr("等待 %1 同意桌面请求…").arg(name));
-        if (viewer_)
+        if (viewer_ && session_.internet())
+            viewer_->showInternetInterrupted((control ? tr("等待 %1 允许控制") : tr("等待 %1 允许查看")).arg(name),
+                session_.route().route == ConnectionRoute::Relay ? tr("已通过加密中继验证设备身份。对方同意后才会恢复会话。")
+                                                                  : tr("已通过直连验证设备身份。对方同意后才会恢复会话。"), true);
+        else if (viewer_)
             viewer_->showInterrupted(label_->text(), false);
         break;
     case DesktopSession::Requested: {
-        label_->setText(
+        if (!publicHost)
+            label_->setText(
             (session_.extended()
                  ? (control ? tr("%1 请求查看和切换显示器、使用键鼠。文件需逐次接收，剪贴板需双方开启。")
                             : tr("%1 请求查看桌面并切换显示器。"))
@@ -1428,7 +1486,8 @@ void DesktopControls::updateState()
                 }
             }
             privacyBar_ = std::make_unique<HostPrivacyBar>(session_);
-            label_->setText(tr("正在准备共享桌面…"));
+            if (!publicHost)
+                label_->setText(tr("正在准备共享桌面…"));
         }
         updateSound();
         if (control && session_.extended())
@@ -1738,7 +1797,8 @@ void DesktopControls::switchDisplay(bool formatOnly)
         for (const auto &d : session_.displays())
             if (d.id == session_.displayId())
                 name = d.name;
-        label_->setText(
+        if (!session_.internet())
+            label_->setText(
             tr("%1 正在%2 %3")
                 .arg(session_.peerName(), session_.interactive() ? tr("控制") : tr("查看"), name));
         startCapture();
@@ -1891,9 +1951,14 @@ void DesktopControls::openViewer()
     viewer_->setLocalCursorVisible(localCursor_->isChecked());
     viewer_->showQuality(session_.qualityLimit(), session_.quality());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
+    connect(viewer_, &DesktopViewer::cancelRecoveryRequested, &session_, &DesktopSession::cancelInternetRecovery);
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {
         if (session_.state() != DesktopSession::Interrupted)
             return;
+        if (session_.internet()) {
+            emit session_.retryInternet();
+            return;
+        }
         if (const auto peer = reconnectPeer())
             session_.view(*peer, session_.interactive());
         else if (const auto endpoint = session_.reconnectEndpoint())

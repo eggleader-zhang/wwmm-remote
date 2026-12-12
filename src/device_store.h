@@ -3,6 +3,7 @@
 #include "lan_address.h"
 #include <QByteArray>
 #include <QMap>
+#include <QJsonObject>
 #include <QObject>
 #include <QSet>
 #include <functional>
@@ -39,6 +40,9 @@ class DeviceStore final : public QObject
     void saveEndpoint(const QByteArray &peer, const std::optional<Endpoint> &endpoint) const;
     const QByteArray &publicKey() const { return publicKey_; }
     const QMap<QByteArray, QString> &peers() const { return peers_; }
+    const QJsonObject &internetProfile() const { return internet_; }
+    bool saveInternetProfile(const QJsonObject &profile, QString &error);
+    bool rememberInternet(const QByteArray &key, const QString &name, const QString &id, bool pending, QString &error);
     QByteArray sign(const QByteArray &message) const;
     bool addTlsIdentity(SSL_CTX *context) const;
     static bool verify(const QByteArray &key, const QByteArray &message, const QByteArray &signature);
@@ -47,8 +51,9 @@ class DeviceStore final : public QObject
     void openFinished(const QString &error);
 
   private:
-    enum class Change { Load, Pair, PairWithDirectAccess, Forget, AllowDirect, RequireConsent };
-    bool update(Change change, const QByteArray &key, const QString &name, QString &error);
+    enum class Change { Load, Pair, PairWithDirectAccess, Forget, AllowDirect, RequireConsent, Configure, PrepareInternet, PairInternet };
+    bool update(Change change, const QByteArray &key, const QString &name, QString &error, QJsonObject profile = {});
+    QJsonObject internet_;
     QString directory_;
     VaultIO vault_;
     QByteArray publicKey_;

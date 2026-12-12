@@ -449,6 +449,12 @@ void UnifiedDialog::setHeader(Icon icon, const QString &title, const QString &su
 
 UnifiedDialog::Icon UnifiedDialog::headerIcon() const { return icon_->icon(); }
 
+void UnifiedDialog::replaceHeader(QWidget *widget)
+{
+    body_->itemAt(0)->widget()->hide();
+    body_->insertWidget(1, widget);
+}
+
 void UnifiedDialog::setHeaderTitle(const QString &title)
 {
     if (title_->text() != title)

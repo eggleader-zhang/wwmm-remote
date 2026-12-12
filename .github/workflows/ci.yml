@@ -1,0 +1,76 @@
+name: Desktop and network CI
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  network:
+    name: Network · Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: network
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: network/go.sum
+      - name: Check network modules
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -timeout 3m ./...
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/wwmm-hub" ./cmd/wwmm-hub
+          "$RUNNER_TEMP/wwmm-hub" -db "$RUNNER_TEMP/ci.db" list
+      - name: Verify self-hosted container and persistent registration store
+        run: |
+          docker compose config -q
+          docker compose -f compose.yaml -f compose.direct.yaml config -q
+          docker build -t wwmm-hub:ci .
+          docker volume create wwmm-ci
+          docker run --rm -v wwmm-ci:/data wwmm-hub:ci issue | docker run --rm -i -v wwmm-ci:/data wwmm-hub:ci revoke
+          docker run --rm -v wwmm-ci:/data wwmm-hub:ci list
+  desktop:
+    name: Build and test · ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-26
+          - target: windows-x64
+            runner: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: network/go.sum
+      - name: Build, test and stage macOS
+        if: runner.os == 'macOS'
+        run: python3 scripts/release_package.py "${{ matrix.target }}" --ci
+      - name: Build, test and stage Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "vs=%%v"
+          call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          python scripts\release_package.py "${{ matrix.target }}" --ci

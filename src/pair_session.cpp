@@ -11,6 +11,7 @@ struct PairCredentials {
     bssl::UniquePtr<SSL_CTX> tls;
     QByteArray serverIdentity;
     bool server;
+    QByteArray binding;
 };
 
 namespace
@@ -35,9 +36,9 @@ bool validPairCode(const QString &code)
     return true;
 }
 
-PairContext pairingContext(const QString &code, const QByteArray &serverKey, bool server)
+PairContext pairingContext(const QString &code, const QByteArray &serverKey, bool server, const QByteArray &binding)
 {
-    if (serverKey.size() != 32 || !validPairCode(code))
+    if (serverKey.size() != 32 || !validPairCode(code) || (!binding.isEmpty() && binding.size() != 32))
         return {};
     auto pass = code.toLatin1();
     const auto wipePass = qScopeGuard([&] { OPENSSL_cleanse(pass.data(), size_t(pass.size())); });
@@ -51,12 +52,14 @@ PairContext pairingContext(const QString &code, const QByteArray &serverKey, boo
     if (!SSL_spake2plusv1_register(secret.w0, secret.w1, secret.record, bytes(pass), pass.size(), clientId,
                                    sizeof(clientId) - 1, bytes(serverKey), serverKey.size()))
         return {};
+    const auto label = binding.isEmpty() ? QByteArray(reinterpret_cast<const char *>(context), sizeof(context) - 1)
+                                        : QByteArray("WWMM Remote WAN pairing v1") + binding;
     bssl::UniquePtr<SSL_CREDENTIAL> cred(
         server ? SSL_CREDENTIAL_new_spake2plusv1_server(
-                     context, sizeof(context) - 1, clientId, sizeof(clientId) - 1, bytes(serverKey),
+                     bytes(label), label.size(), clientId, sizeof(clientId) - 1, bytes(serverKey),
                      serverKey.size(), 5, secret.w0, sizeof(secret.w0), secret.record, sizeof(secret.record))
                : SSL_CREDENTIAL_new_spake2plusv1_client(
-                     context, sizeof(context) - 1, clientId, sizeof(clientId) - 1, bytes(serverKey),
+                     bytes(label), label.size(), clientId, sizeof(clientId) - 1, bytes(serverKey),
                      serverKey.size(), 1, secret.w0, sizeof(secret.w0), secret.w1, sizeof(secret.w1)));
     bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
     if (!ctx || !cred || !SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) ||
@@ -65,12 +68,12 @@ PairContext pairingContext(const QString &code, const QByteArray &serverKey, boo
         return {};
     SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx.get(), SSL_OP_NO_TICKET);
-    return std::make_shared<PairCredentials>(PairCredentials{std::move(ctx), serverKey, server});
+    return std::make_shared<PairCredentials>(PairCredentials{std::move(ctx), serverKey, server, binding});
 }
 
-PairSession::PairSession(QTcpSocket *socket, const PairContext &ctx, DeviceStore &store, QString name,
+PairSession::PairSession(QIODevice *socket, const PairContext &ctx, DeviceStore &store, QString name,
                          QByteArray expected, Save save, QObject *parent)
-    : QObject(parent), socket_(socket), tls_(SSL_new(ctx->tls.get())), store_(store), localName_(std::move(name)),
+    : QObject(parent), socket_(socket), context_(ctx->binding), tls_(SSL_new(ctx->tls.get())), store_(store), localName_(std::move(name)),
       expected_(std::move(expected)), serverIdentity_(ctx->serverIdentity), save_(std::move(save)), next_(ctx->server ? 'C' : 'S')
 {
     if (tls_) {
@@ -80,15 +83,20 @@ PairSession::PairSession(QTcpSocket *socket, const PairContext &ctx, DeviceStore
             SSL_set_connect_state(tls_.get());
     }
     socket_->setParent(this);
-    socket_->setReadBufferSize(65536);
-    connect(socket_, &QTcpSocket::readyRead, this, &PairSession::pump);
-    connect(socket_, &QTcpSocket::disconnected, this, [this] {
+    connect(socket_, &QIODevice::readyRead, this, &PairSession::pump);
+    auto disconnected = [this] {
         if (!ended_)
             stop(tr("连接已断开，请重新配对。"));
         deleteLater();
-    });
-    connect(socket_, &QTcpSocket::errorOccurred, this,
-            [this] { stop(tr("配对连接中断，请确认对方已开启配对。")); });
+    };
+    if (auto *tcp = qobject_cast<QTcpSocket *>(socket)) {
+        tcp->setReadBufferSize(65536);
+        connect(tcp, &QTcpSocket::disconnected, this, disconnected);
+        connect(tcp, &QTcpSocket::errorOccurred, this,
+                [this] { stop(tr("配对连接中断，请确认对方已开启配对。")); });
+    } else {
+        connect(socket, &QIODevice::readChannelFinished, this, disconnected);
+    }
     QTimer::singleShot(12000, this, [this] { stop(tr("配对连接超时。")); });
 }
 
@@ -101,6 +109,8 @@ void PairSession::start()
 {
     if (ended_ || (tls_ && SSL_get_rbio(tls_.get())))
         return;
+    if (context_.isEmpty() != bool(qobject_cast<QTcpSocket *>(socket_)))
+        return stop(tr(invalid));
     bssl::UniquePtr<BIO> input(BIO_new(BIO_s_mem())), output(BIO_new(BIO_s_mem()));
     if (!tls_ || !input || !output) {
         stop(tr("无法初始化加密连接。"));
@@ -108,7 +118,7 @@ void PairSession::start()
     }
     BIO_set_mem_eof_return(input.get(), -1);
     SSL_set_bio(tls_.get(), input.release(), output.release());
-    if (!SSL_is_server(tls_.get()) && socket_->write("WMP2", 4) != 4) {
+    if (context_.isEmpty() && !SSL_is_server(tls_.get()) && socket_->write("WMP2", 4) != 4) {
         stop(tr("无法连接到对方。"));
         return;
     }
@@ -206,7 +216,7 @@ QByteArray PairSession::signedData(char role, const QByteArray &client, const QB
 {
     QByteArray result;
     result.reserve(19 + binding_.size() + client.size() + server.size() + name.size());
-    result.append("WWMM pair proof v2").append(role).append(binding_).append(client).append(server).append(name);
+    result.append("WWMM pair proof v2").append(context_).append(role).append(binding_).append(client).append(server).append(name);
     return result;
 }
 QByteArray PairSession::proof(char role) const
@@ -252,12 +262,27 @@ bool PairSession::receiveFrame(const QByteArray &frame)
     if (frame.size() != 1)
         return false;
     QString error;
-    if (!save_(peerKey_, peerName_, error)) {
-        stop(error);
-        return false;
+    if (next_ == 'A' || next_ == 'D') {
+        if (!save_(peerKey_, peerName_, error)) {
+            stop(error);
+            return false;
+        }
+        if (!context_.isEmpty()) {
+            // 双方都写入待确认状态后再启用绑定，最后一步丢失时允许重新配对。
+            const bool server = next_ == 'A';
+            next_ = server ? 'F' : 'G';
+            return sendFrame(server ? "D" : "F");
+        }
+        if (next_ == 'A' && !sendFrame("D"))
+            return false;
+    } else {
+        if (!confirm_ || !confirm_(peerKey_, peerName_, error)) {
+            stop(error);
+            return false;
+        }
+        if (next_ == 'F' && !sendFrame("G"))
+            return false;
     }
-    if (next_ == 'A' && !sendFrame("D"))
-        return false;
     end(true, tr("本机已保存 %1 的设备身份。").arg(peerName_));
     return true;
 }
@@ -273,10 +298,16 @@ void PairSession::end(bool success, const QString &reason)
     OPENSSL_cleanse(binding_.data(), size_t(binding_.size()));
     binding_.clear();
     if (success) {
-        socket_->disconnectFromHost();
+        if (auto *tcp = qobject_cast<QTcpSocket *>(socket_))
+            tcp->disconnectFromHost();
+        else
+            socket_->close();
         QTimer::singleShot(2000, this, &QObject::deleteLater);
     } else {
-        socket_->abort();
+        if (auto *tcp = qobject_cast<QTcpSocket *>(socket_))
+            tcp->abort();
+        else
+            socket_->close();
         deleteLater();
     }
     emit finished(success, reason);

@@ -240,7 +240,7 @@ void TransferBar::update()
     const bool ready = data_.ready();
     const bool firstReady = ready && !clipboardReady_;
     clipboardReady_ = ready;
-    if (firstReady && autoClipboardSync() && !data_.localClipboard()) {
+    if (firstReady && !data_.internet() && autoClipboardSync() && !data_.localClipboard()) {
         data_.enableClipboard(true);
         return;
     }

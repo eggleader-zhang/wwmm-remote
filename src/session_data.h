@@ -14,6 +14,7 @@ namespace wwmm {
 std::optional<QString> sanitizeRelativeTransferPath(const QString &raw);
 
 // A separate, session-bound TLS socket carries clipboard and file traffic in both directions.
+class SessionTransport;
 class SessionData final : public QObject {
     Q_OBJECT
   public:
@@ -23,6 +24,8 @@ class SessionData final : public QObject {
                       NetworkScope scope = NetworkScope::DirectLinkOnly, bool enhanced = false);
     void join(const LanAddress &link, QHostAddress peer, QByteArray key, const QByteArray &offer,
               bool rich = false, NetworkScope scope = NetworkScope::DirectLinkOnly, bool enhanced = false);
+    bool bindInternet(SessionTransport &transport, const QByteArray &token);
+    bool internet() const { return internet_; }
     void reset();
 
     bool ready() const { return bound_; }
@@ -101,7 +104,8 @@ class SessionData final : public QObject {
 
     using Operation = std::function<DiskResult(Disk &)>;
     void disk(Operation work, std::function<void(DiskResult)> finish);
-    void attach(QTcpSocket *socket, bool server);
+    void attach(QIODevice *socket, bool server, const QByteArray &binding = {});
+    bool internet_ = false;
     void handle(const QByteArray &frame);
     void handleFile(const QByteArray &frame);
     void tick();

@@ -2,6 +2,8 @@
 #include "cursor_shape.h"
 #include "desktop_session.h"
 #include "input_window.h"
+#include "internet_access.h"
+#include "internet_dialogs.h"
 #include "transfer_bar.h"
 #include <QAbstractButton>
 #include <QAction>
@@ -1700,12 +1702,13 @@ class StatsOverlay final : public QWidget {
         grid->setSizeConstraint(QLayout::SetNoConstraint);
         const QStringList titles{
             tr("连接协议"), tr("对端地址"), tr("加密套件"), tr("实时速度"), tr("视频码率"), tr("帧率"),
-            tr("延迟 / 抖动 / 丢包"), tr("编码协议"), tr("解码协议"), tr("音频协议")};
+            tr("延迟 / 抖动 / 丢包"), tr("编码协议"), tr("解码协议"), tr("音频协议"), tr("连接路径")};
         auto labelFont = font();
         labelFont.setPixelSize(12);
         const auto mono = numericFont();
         for (qsizetype i = 0; i < titles.size(); ++i) {
             auto *name = new QLabel(titles[i], this);
+            titles_.append(name);
             name->setFont(labelFont);
             name->setStyleSheet("color: #C4CDD9;");
             grid->addWidget(name, int(i), 0, Qt::AlignTop);
@@ -1718,6 +1721,8 @@ class StatsOverlay final : public QWidget {
             value->setWordWrap(true);
             grid->addWidget(value, int(i), 1);
         }
+        titles_.last()->hide();
+        values_.last()->hide();
         trend_ = new StatsTrend(this);
         grid->addWidget(trend_, int(titles.size()), 0, 1, 2);
     }
@@ -1727,9 +1732,13 @@ class StatsOverlay final : public QWidget {
     void setStats(const ConnectionStats &stats, bool pictureShown)
     {
         const QString unavailable = QStringLiteral("—");
+        const bool wan = stats.route.internet();
+        titles_.last()->setVisible(wan);
+        values_.last()->setVisible(wan);
+        titles_[1]->setText(wan ? tr("对端设备 ID") : tr("对端地址"));
         auto protocol = stats.tlsVersion;
         if (!protocol.isEmpty()) {
-            protocol += QStringLiteral(" + SRTP/UDP");
+            protocol += wan ? QStringLiteral(" + SRTP") : QStringLiteral(" + SRTP/UDP");
             if (stats.peer.address.protocol() == QAbstractSocket::IPv4Protocol)
                 protocol += tr(" · 局域网 IPv4");
             else if (stats.peer.address.protocol() == QAbstractSocket::IPv6Protocol)
@@ -1762,11 +1771,13 @@ class StatsOverlay final : public QWidget {
             video += tr(" · 自适应降档");
         const QStringList lines{
             protocol.isEmpty() ? unavailable : protocol,
-            stats.peer.port ? formatEndpoint(stats.peer) : unavailable,
+            wan ? InternetAccess::formatId(stats.route.peerId) : stats.peer.port ? formatEndpoint(stats.peer) : unavailable,
             stats.cipherSuite.isEmpty() ? unavailable : stats.cipherSuite,
             formatSpeed(stats.mediaBytesPerSecond),
             video, frameRate, networkMetrics(stats), encoder, decoder,
-            stats.audioEnabled ? tr("Opus 48kHz (SRTP)") : tr("未开启")};
+            stats.audioEnabled ? tr("Opus 48kHz (SRTP)") : tr("未开启"),
+            !wan ? QString() : stats.route.route == ConnectionRoute::Direct ? tr("P2P 直连 · ICE / UDP")
+                : tr("加密中继 · WSS · %1").arg(QUrl(stats.route.service).authority())};
         for (qsizetype i = 0; i < lines.size(); ++i)
             values_[i]->setText(lines[i]);
         const auto delay = networkDelay(stats);
@@ -1809,7 +1820,7 @@ class StatsOverlay final : public QWidget {
     }
 
   private:
-    QList<QLabel *> values_;
+    QList<QLabel *> titles_, values_;
     StatsTrend *trend_;
 };
 
@@ -1872,6 +1883,52 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     actions->addWidget(retry_, 0, Qt::AlignCenter);
     actions->addStretch();
     pages_->addWidget(offline);
+    auto *recovery = new QWidget(pages_);
+    recovery->setObjectName("internetRecovery");
+    auto *center = new QHBoxLayout(recovery);
+    recoveryCard_ = new QWidget(recovery);
+    recoveryCard_->setObjectName("internetRecoveryCard");
+    recovery->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    recoveryCard_->setMaximumWidth(424);
+    recoveryCard_->setFixedHeight(214);
+    center->addStretch(1);
+    center->addWidget(recoveryCard_, 1000, Qt::AlignVCenter);
+    center->addStretch(1);
+    auto *panel = new QVBoxLayout(recoveryCard_);
+    panel->setContentsMargins(24, 18, 24, 18);
+    panel->setSpacing(10);
+    recoveryIcon_ = new QLabel(recoveryCard_);
+    recoveryIcon_->setAlignment(Qt::AlignCenter);
+    recoveryIcon_->setFixedSize(36, 36);
+    panel->addWidget(recoveryIcon_, 0, Qt::AlignCenter);
+    recoveryTitle_ = new QLabel(recoveryCard_);
+    recoveryTitle_->setObjectName("internetRecoveryTitle");
+    recoveryTitle_->setAlignment(Qt::AlignCenter);
+    recoveryTitle_->setTextFormat(Qt::PlainText);
+    panel->addWidget(recoveryTitle_);
+    recoveryDetail_ = new QLabel(recoveryCard_);
+    recoveryDetail_->setTextFormat(Qt::PlainText);
+    recoveryDetail_->setWordWrap(true);
+    recoveryDetail_->setAlignment(Qt::AlignCenter);
+    panel->addWidget(recoveryDetail_);
+    auto *buttons = new QHBoxLayout;
+    buttons->addStretch();
+    recoveryCancel_ = new QPushButton(recoveryCard_);
+    recoveryCancel_->setObjectName("cancelRecovery");
+    recoveryRetry_ = new QPushButton(tr("重试连接"), recoveryCard_);
+    recoveryRetry_->setObjectName("retryInternet");
+    buttons->addWidget(recoveryCancel_);
+    buttons->addWidget(recoveryRetry_);
+    buttons->addStretch();
+    panel->addLayout(buttons);
+    connect(recoveryRetry_, &QPushButton::clicked, this, &DesktopViewer::reconnectRequested);
+    connect(recoveryCancel_, &QPushButton::clicked, this, [this] {
+        if (recoveryRetry_->isHidden())
+            emit cancelRecoveryRequested();
+        else
+            close();
+    });
+    pages_->addWidget(recovery);
     column_->addWidget(pages_, 1);
     connect(retry_, &QPushButton::clicked, this, &DesktopViewer::reconnectRequested);
     auto *header = header_ = new QWidget(this);
@@ -1930,6 +1987,11 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     networkSignal_->setObjectName("networkSignal");
     networkSignal_->setFixedSize(16, 16);
     row->addWidget(networkSignal_, 0, Qt::AlignVCenter);
+    routeBadge_ = new QLabel(header);
+    routeBadge_->setObjectName("internetRoute");
+    routeBadge_->setFixedHeight(22);
+    routeBadge_->hide();
+    row->addWidget(routeBadge_, 0, Qt::AlignVCenter);
     sessionTime_ = new ElidedLabel(header);
     sessionTime_->setObjectName("sessionDuration");
     sessionTime_->setFont(numericFont());
@@ -2697,6 +2759,22 @@ void DesktopViewer::showInterrupted(const QString &message, bool canRetry)
     setConnectionStats({});
 }
 
+void DesktopViewer::showInternetInterrupted(const QString &title, const QString &detail, bool pending, bool cancelled)
+{
+    showInterrupted(detail, false);
+    pages_->setCurrentIndex(2);
+    recoveryTitle_->setToolTip(title);
+    recoveryTitle_->setText(recoveryTitle_->fontMetrics().elidedText(title, Qt::ElideRight, 368));
+    recoveryDetail_->setText(detail);
+    recoveryIcon_->setText(pending || cancelled ? "i" : "!");
+    recoveryCancel_->setText(pending ? tr("取消连接") : tr("关闭"));
+    recoveryRetry_->setVisible(!pending);
+    routeBadge_->setText(pending ? tr("●  正在连接") : cancelled ? tr("●  已取消") : tr("●  连接失败"));
+    routeBadge_->setProperty("tone", int(pending || cancelled ? NetworkTone::Pending : NetworkTone::Failed));
+    routeBadge_->setStyleSheet(networkBadgeStyle(darkTheme_.value_or(false), NetworkTone(routeBadge_->property("tone").toInt())));
+    routeBadge_->show();
+}
+
 void DesktopViewer::showFrameRate(int limit, int active, bool supported)
 {
     frameRate_->menuAction()->setVisible(supported);
@@ -2976,6 +3054,18 @@ void DesktopViewer::updateTheme()
         return;
     darkTheme_ = dark;
     const auto &theme = viewerTheme(dark);
+    routeBadge_->setStyleSheet(networkBadgeStyle(dark, NetworkTone(routeBadge_->property("tone").toInt())));
+    recoveryIcon_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route));
+    recoveryCard_->parentWidget()->setStyleSheet(QStringLiteral(R"(
+        QWidget#internetRecovery { background:%1; }
+        QWidget#internetRecoveryCard { background:%2; border:1px solid %3; border-radius:10px; }
+        QLabel { color:%4; font-size:13px; }
+        QLabel#internetRecoveryTitle { color:%5; font-size:16px; font-weight:600; }
+        QPushButton { color:%5; background:%6; border:1px solid %3; border-radius:6px; padding:7px 14px; }
+        QPushButton#retryInternet { background:#346AC4; color:white; }
+        QPushButton:focus, QPushButton:hover { border-color:%7; }
+    )").arg(theme.header, dark ? "#282D36" : "#FFFFFF", dark ? "#454D5C" : "#D9DFE7",
+            theme.secondary, theme.text, theme.button, theme.accent));
     auto headerPalette = palette();
     headerPalette.setColor(QPalette::Window, QColor(theme.header));
     headerPalette.setColor(QPalette::WindowText, QColor(theme.secondary));
@@ -3060,6 +3150,18 @@ void DesktopViewer::updateSessionTime()
 
 void DesktopViewer::setConnectionStats(const ConnectionStats &stats)
 {
+    if (stats.route.internet()) {
+        const bool direct = stats.route.route == ConnectionRoute::Direct;
+        const auto tone = direct ? NetworkTone::Online : NetworkTone::Route;
+        routeBadge_->setText(direct ? tr("●  P2P 直连") : tr("●  加密中继"));
+        if (routeBadge_->isHidden() || routeBadge_->property("tone").toInt() != int(tone)) {
+            routeBadge_->setProperty("tone", int(tone));
+            routeBadge_->setStyleSheet(networkBadgeStyle(darkTheme_.value_or(false), tone));
+            routeBadge_->show();
+        }
+    } else {
+        routeBadge_->hide();
+    }
     frameSize_ = stats.frameSize.isEmpty() ? surface_->pictureSize() : stats.frameSize;
     updateQualityResolution();
     if (stats.jitterMs)

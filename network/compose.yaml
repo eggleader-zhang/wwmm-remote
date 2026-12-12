@@ -1,0 +1,15 @@
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "443:8443/tcp"
+    volumes:
+      - state:/data
+      - ./tls:/tls:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  state: {}

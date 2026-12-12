@@ -7,6 +7,8 @@
 #endif
 #endif
 #include "session_data.h"
+#include "session_transport.h"
+#include <QCryptographicHash>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
@@ -598,11 +600,32 @@ void SessionData::join(const LanAddress &link, QHostAddress peer, QByteArray key
     socket->connectToHost(socketAddress(remote_, link), field<quint16>(offer, 1));
 }
 
-void SessionData::attach(QTcpSocket *socket, bool server)
+bool SessionData::bindInternet(SessionTransport &transport, const QByteArray &token)
+{
+    const auto info = transport.info();
+    if (!info.control || !info.internet() || token.size() != 16 || info.binding.size() != 32 ||
+        !store_.peers().contains(info.peerKey))
+        return false;
+    reset();
+    auto *stream = transport.openData(token);
+    if (!stream)
+        return false;
+    internet_ = rich_ = enhanced_ = true;
+    peer_ = info.peerKey;
+    host_ = info.host;
+    token_ = token;
+    const auto context = QCryptographicHash::hash("wan/data/" + info.binding + token, QCryptographicHash::Sha256);
+    attach(stream, host_, context);
+    bindTimer_.start();
+    channel_->start();
+    return channel_ != nullptr;
+}
+
+void SessionData::attach(QIODevice *socket, bool server, const QByteArray &binding)
 {
     channel_ =
         new TrustedChannel(socket, store_, peer_, this,
-                           server ? TrustedChannel::Mode::DataServer : TrustedChannel::Mode::DataClient);
+                           server ? TrustedChannel::Mode::DataServer : TrustedChannel::Mode::DataClient, binding, server);
     connect(channel_, &TrustedChannel::closed, this, &SessionData::failed);
     connect(channel_, &TrustedChannel::message, this, &SessionData::handle);
     connect(channel_, &TrustedChannel::authenticated, this, [this] {
@@ -640,7 +663,7 @@ void SessionData::reset()
         old->stop({});
         old->deleteLater();
     }
-    bound_ = host_ = localClip_ = peerClip_ = rich_ = enhanced_ = false;
+    internet_ = bound_ = host_ = localClip_ = peerClip_ = rich_ = enhanced_ = false;
     clearClipboard();
     clearFile();
     if (diskWorker_) {

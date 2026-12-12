@@ -22,6 +22,7 @@ namespace wwmm
 QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMenuBar = nullptr);
 void showAboutDialog(QWidget *parent);
 class DesktopSession;
+class InternetAccess;
 class DeviceList;
 
 class DevicesPanel final : public QWidget
@@ -59,6 +60,7 @@ class DevicesPanel final : public QWidget
     Pairing &pairing_;
     DeviceStore &store_;
     DesktopSession *desktop_;
+    InternetAccess *internet_;
     QMenu *settingsMenu_, *aboutMenu_;
     DeviceList *list_;
     QFrame *pairCodeCard_;

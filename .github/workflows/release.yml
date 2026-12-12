@@ -12,6 +12,7 @@ on:
       - 'CMakeLists.txt'
       - 'cmake/*.cmake'
       - 'src/**'
+      - 'network/**'
       - 'platform/**'
       - 'installer/**'
 
@@ -78,7 +79,9 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.x'
-          cache-dependency-path: installer/update/go.sum
+          cache-dependency-path: |
+            installer/update/go.sum
+            network/go.sum
       - name: Build and package macOS
         if: runner.os == 'macOS'
         run: python3 scripts/release_package.py "${{ matrix.target }}"

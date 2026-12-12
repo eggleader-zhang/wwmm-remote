@@ -38,17 +38,23 @@ bool isCertificateRejection()
 }
 }
 
-TrustedChannel::TrustedChannel(QTcpSocket *socket, DeviceStore &store, QByteArray expected, QObject *parent,
-                               Mode mode)
-    : QObject(parent), socket_(socket), store_(store), expected_(std::move(expected)), mode_(mode)
+TrustedChannel::TrustedChannel(QIODevice *socket, DeviceStore &store, QByteArray expected, QObject *parent,
+                               Mode mode, QByteArray binding, bool server)
+    : QObject(parent), socket_(socket), tcp_(qobject_cast<QTcpSocket *>(socket)), binding_(std::move(binding)),
+      server_(server), store_(store), expected_(std::move(expected)), mode_(mode)
 {
     socket->setParent(this);
-    socket->setReadBufferSize(32768);
-    connect(socket, &QTcpSocket::readyRead, this, &TrustedChannel::pump);
-    connect(socket, &QTcpSocket::disconnected, this, [this] { stop(tr("桌面连接已断开。"), true); });
-    connect(socket, &QTcpSocket::errorOccurred, this, [this] { stop(tr("桌面连接已断开。"), true); });
+    connect(socket, &QIODevice::readyRead, this, &TrustedChannel::pump);
+    auto lost = [this] { stop(tr("桌面连接已断开。"), true); };
+    if (tcp_) {
+        tcp_->setReadBufferSize(32768);
+        connect(tcp_, &QTcpSocket::disconnected, this, lost);
+        connect(tcp_, &QTcpSocket::errorOccurred, this, lost);
+    } else {
+        connect(socket, &QIODevice::readChannelFinished, this, lost);
+    }
     QTimer::singleShot(7000, this, [this] {
-        if (!ready_)
+        if (!bound_)
             stop(tr("设备身份验证超时。"), true);
     });
 }
@@ -99,12 +105,15 @@ void TrustedChannel::start()
     BIO_set_mem_eof_return(in.get(), -1);
     SSL_set_bio(tls_.get(), in.release(), out.release());
     SSL_set_app_data(tls_.get(), this);
-    socket_->setSocketOption(QAbstractSocket::LowDelayOption, 1);
-    if (mode_ == Mode::DataServer || (mode_ == Mode::Control && expected_.isEmpty()))
+    if (!tcp_ && (binding_.size() != 32 || expected_.size() != 32))
+        return stop(tr("公网会话绑定信息无效。"));
+    if (tcp_)
+        tcp_->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+    if (server_ || mode_ == Mode::DataServer || (mode_ == Mode::Control && expected_.isEmpty()))
         SSL_set_accept_state(tls_.get());
     else {
         SSL_set_connect_state(tls_.get());
-        if (mode_ == Mode::Control && socket_->write("WMV3", 4) != 4)
+        if (tcp_ && mode_ == Mode::Control && socket_->write("WMV3", 4) != 4)
             return stop(tr("无法发送桌面请求。"));
     }
     pump();
@@ -148,7 +157,14 @@ void TrustedChannel::pump()
         if (peer_.isEmpty() || !store_.peers().contains(peer_))
             return stop(tr("设备信任已撤销。"));
         ready_ = true;
-        emit authenticated();
+        if (!tcp_) {
+            // 在设备双向 TLS 内核对信令摘要，防止中继串联不同会话、路由或代次。
+            if (!send("wan/1" + binding_))
+                return stop(tr("无法绑定公网会话。"));
+        } else {
+            bound_ = true;
+            emit authenticated();
+        }
     }
     char buf[4096];
     const auto wipe = qScopeGuard([&] { OPENSSL_cleanse(buf, sizeof(buf)); });
@@ -173,7 +189,14 @@ void TrustedChannel::pump()
             const auto frame = clear_.mid(prefix, len);
             OPENSSL_cleanse(clear_.data(), size_t(prefix + len));
             clear_.remove(0, prefix + len);
-            emit message(frame);
+            if (!bound_) {
+                if (frame != "wan/1" + binding_)
+                    return stop(tr("公网会话身份校验失败。"));
+                bound_ = true;
+                emit authenticated();
+            } else {
+                emit message(frame);
+            }
         }
     }
 }
@@ -190,7 +213,7 @@ bool TrustedChannel::send(const QByteArray &message)
     if (SSL_write(tls_.get(), data.constData(), int(data.size())) != data.size() || !flush())
         return false;
     // Hand the record to the TCP stack in this event, including when the GUI is busy painting.
-    socket_->flush();
+    if (tcp_) tcp_->flush();
     return !ended_;
 }
 
@@ -212,7 +235,9 @@ QByteArray TrustedChannel::mediaKeys(bool audio) const
     QByteArray keys(audio ? 30 : 60, '\0');
     if (!ready_ || ended_ ||
         !SSL_export_keying_material(tls_.get(), reinterpret_cast<uint8_t *>(keys.data()), keys.size(),
-                                    label.data(), size_t(label.size()), nullptr, 0, 0)) {
+                                    label.data(), size_t(label.size()),
+                                    reinterpret_cast<const uint8_t *>(binding_.constData()), binding_.size(),
+                                    binding_.isEmpty() ? 0 : 1)) {
         OPENSSL_cleanse(keys.data(), size_t(keys.size()));
         return {};
     }
@@ -229,8 +254,12 @@ void TrustedChannel::finish(const QByteArray &lastMessage)
     socket_->disconnect(this);
     SSL_shutdown(tls_.get());
     flush();
-    connect(socket_, &QTcpSocket::disconnected, this, &QObject::deleteLater);
-    socket_->disconnectFromHost();
+    if (tcp_) {
+        connect(tcp_, &QTcpSocket::disconnected, this, &QObject::deleteLater);
+        tcp_->disconnectFromHost();
+    } else {
+        socket_->close();
+    }
     QTimer::singleShot(1000, this, &QObject::deleteLater);
 }
 
@@ -241,9 +270,10 @@ void TrustedChannel::stop(const QString &reason, bool transportLost)
     ended_ = true;
     socket_->disconnect(this);
     // 本端拒绝时先发送 TLS 告警，避免对端只收到 TCP 断开。
-    if (authRejected_ && flush())
-        socket_->flush();
-    socket_->abort();
+    if (authRejected_ && flush() && tcp_)
+        tcp_->flush();
+    if (tcp_) tcp_->abort();
+    else socket_->close();
     emit closed(reason, transportLost);
 }
 } // namespace wwmm

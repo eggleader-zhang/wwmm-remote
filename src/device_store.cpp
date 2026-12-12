@@ -41,6 +41,7 @@ struct OpenedStore {
     QByteArray publicKey, signingKey;
     QMap<QByteArray, QString> peers;
     QSet<QByteArray> directAccess;
+    QJsonObject internet;
     QString error;
     ~OpenedStore() { OPENSSL_cleanse(signingKey.data(), signingKey.size()); }
 };
@@ -104,7 +105,8 @@ void DeviceStore::openAsync()
                 publicKey_.swap(snapshot->publicKey);
                 signingKey_.swap(snapshot->signingKey);
             }
-            if (peers_ != snapshot->peers || directAccess_ != snapshot->directAccess) {
+            if (peers_ != snapshot->peers || directAccess_ != snapshot->directAccess || internet_ != snapshot->internet) {
+                internet_ = snapshot->internet;
                 peers_.swap(snapshot->peers);
                 directAccess_.swap(snapshot->directAccess);
                 emit changed();
@@ -119,6 +121,7 @@ void DeviceStore::openAsync()
         if (reader.open(snapshot->error)) {
             snapshot->publicKey.swap(reader.publicKey_);
             snapshot->signingKey.swap(reader.signingKey_);
+            snapshot->internet = reader.internet_;
             snapshot->peers.swap(reader.peers_);
             snapshot->directAccess.swap(reader.directAccess_);
         } else if (snapshot->error.isEmpty()) {
@@ -193,7 +196,25 @@ void DeviceStore::saveEndpoint(const QByteArray &peer, const std::optional<Endpo
     }
 }
 
-bool DeviceStore::update(Change change, const QByteArray &key, const QString &name, QString &error)
+bool DeviceStore::saveInternetProfile(const QJsonObject &profile, QString &error)
+{
+    return update(Change::Configure, {}, {}, error, profile);
+}
+
+bool DeviceStore::rememberInternet(const QByteArray &key, const QString &name, const QString &id,
+                                   bool pending, QString &error)
+{
+    if (!validSigningKeyEncoding(key) || key == publicKey_ || !validDeviceName(name) || id.size() != 12 ||
+        id == internet_["id"].toString() || !std::all_of(id.begin(), id.end(), [](QChar c) {
+            return c >= u'0' && c <= u'9';
+        })) {
+        error = tr("公网设备身份无效。");
+        return false;
+    }
+    return update(pending ? Change::PrepareInternet : Change::PairInternet, key, name, error, {{"remote", id}});
+}
+
+bool DeviceStore::update(Change change, const QByteArray &key, const QString &name, QString &error, QJsonObject profile)
 {
     if (!QDir().mkpath(directory_)) {
         error = tr("无法创建本机设备数据目录。");
@@ -251,18 +272,61 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
             direct.insert(raw);
     }
     const auto id = QString::fromLatin1(key.toHex());
-    if (change == Change::Pair || change == Change::PairWithDirectAccess) {
+    auto internet = obj.value("internet").toObject();
+    auto bindings = internet.value("peers").toObject();
+    auto pending = internet.value("pending").toObject();
+    // 公网配对不能改变局域网免确认权限。身份、服务绑定与确认状态在同一次保险库写入中提交。
+    if (change == Change::Configure) {
+        const bool same = internet["url"] == profile["url"] && internet["hub"] == profile["hub"] &&
+                          internet["id"] == profile["id"];
+        if (!same) {
+            bindings = {};
+            pending = {};
+        }
+        internet = profile;
+    }
+    if (change == Change::Pair || change == Change::PairWithDirectAccess ||
+        change == Change::PairInternet || change == Change::PrepareInternet) {
         if (!verified.contains(key) && verified.size() >= 128) {
             error = tr("已保存 128 台设备，请先撤销不用的设备。");
             return false;
         }
-        peers.insert(id, name);
-        verified.insert(key, name);
+        if (change == Change::PrepareInternet || change == Change::PairInternet) {
+            const auto remote = profile.value("remote").toString();
+            if (internet.value("hub").toString().isEmpty() || internet != internet_ ||
+                (bindings.contains(id) && bindings[id] != remote)) {
+                error = tr("公网服务或设备身份已改变，请核对后重新配对。");
+                return false;
+            }
+            for (auto i = bindings.begin(); i != bindings.end(); ++i)
+                if (i.key() != id && i.value().toString() == remote) {
+                    error = tr("设备 ID 已绑定其他公钥。");
+                    return false;
+                }
+            if (change == Change::PrepareInternet) {
+                if (pending.size() >= 128 && !pending.contains(id)) {
+                    error = tr("待确认设备过多。");
+                    return false;
+                }
+                pending.insert(id, remote);
+            } else {
+                if (pending.value(id).toString() != remote)
+                    return false;
+                pending.remove(id);
+                bindings.insert(id, remote);
+            }
+        }
+        if (change != Change::PrepareInternet) {
+            peers.insert(id, name);
+            verified.insert(key, name);
+        }
         if (change == Change::PairWithDirectAccess)
             direct.insert(key);
-        else
+        else if (change == Change::Pair)
             direct.remove(key);
     } else if (change == Change::Forget) {
+        bindings.remove(id);
+        pending.remove(id);
         peers.remove(id);
         verified.remove(key);
         direct.remove(key);
@@ -277,6 +341,11 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
             direct.remove(key);
     }
     if (change != Change::Load || create) {
+        if (!internet.isEmpty()) {
+            internet.insert("peers", bindings);
+            internet.insert("pending", pending);
+            obj.insert("internet", internet);
+        }
         obj.insert("peers", peers);
         QJsonObject grants;
         for (const auto &peer : direct)
@@ -289,7 +358,8 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
         publicKey_ = pub;
         signingKey_ = QByteArray(priv.constData(), priv.size());
     }
-    const bool notify = peers_ != verified || directAccess_ != direct;
+    const bool notify = peers_ != verified || directAccess_ != direct || internet != internet_;
+    internet_ = std::move(internet);
     peers_ = std::move(verified);
     directAccess_ = std::move(direct);
     if (change == Change::Forget)

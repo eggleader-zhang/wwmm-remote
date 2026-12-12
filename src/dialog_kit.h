@@ -52,6 +52,7 @@ signals:
 protected:
     bool event(QEvent *event) override;
     void setHeaderTitle(const QString &title);
+    void replaceHeader(QWidget *widget);
 
 private:
     void refreshTheme();

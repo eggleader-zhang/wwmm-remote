@@ -117,6 +117,7 @@ struct VideoLink::Impl {
     }
     bool sending;
     QUdpSocket udp;
+    bool sessionTransport = false;
     QTimer timer, audioTimer;
     QTimer historyExpiry, refreshTimer, statsTimer;
     std::shared_ptr<AudioStream> audio;
@@ -221,6 +222,10 @@ qint64 VideoLink::nowMs() const
 
 bool VideoLink::writeDatagram(const QByteArray &wire, const Endpoint &peer)
 {
+    if (p_->sessionTransport) {
+        emit mediaToSend(wire);
+        return true;
+    }
     return p_->udp.writeDatagram(wire, peer.address, peer.port) == wire.size();
 }
 
@@ -258,11 +263,24 @@ quint16 VideoLink::openSocket(const LanAddress &link, NetworkScope scope)
     return p_->udp.localPort();
 }
 
+void VideoLink::useSessionTransport()
+{
+    if (!p_->localPort && !p_->inbound)
+        p_->sessionTransport = true;
+}
+
+void VideoLink::receiveMedia(QByteArray wire)
+{
+    if (p_->sessionTransport && wire.size() <= 1350)
+        receiveDatagram(wire.data(), int(wire.size()));
+}
+
 bool VideoLink::connectPeer(const Endpoint &peer, const QByteArray &keys, const QByteArray &audioKey)
 {
     static const auto initialized = srtp_init();
     if (initialized != srtp_err_status_ok || keys.size() != 60 || (!audioKey.isEmpty() && audioKey.size() != 30) ||
-        !peer.port || !p_->localPort || !isAllowedPeer(peer.address, p_->link, p_->scope) || p_->outbound || p_->inbound)
+        (!p_->sessionTransport && (!peer.port || !p_->localPort || !isAllowedPeer(peer.address, p_->link, p_->scope))) ||
+        p_->outbound || p_->inbound)
         return false;
     const auto *senderKey = keys.constData(), *viewerKey = senderKey + 30;
     if (!configure(p_->outbound, p_->sending ? senderKey : viewerKey, p_->sending ? videoSsrc : viewerSsrc) ||
@@ -273,7 +291,8 @@ bool VideoLink::connectPeer(const Endpoint &peer, const QByteArray &keys, const 
                 srtp_dealloc(std::exchange(*ctx, nullptr));
         return false;
     }
-    p_->peer = {socketAddress(peer.address, p_->link), peer.port};
+    if (!p_->sessionTransport)
+        p_->peer = {socketAddress(peer.address, p_->link), peer.port};
     if (!p_->sending) {
         if (p_->scope == NetworkScope::PrivateRouted) {
             // 先发反馈打开 UDP 映射，首包丢失时由接收采样补发。

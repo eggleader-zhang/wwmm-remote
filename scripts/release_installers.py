@@ -27,8 +27,8 @@ def run(*args, cwd=None, capture=False, env=None):
     ).stdout
 
 
-def helper_notices(notices, env):
-    directory = notices / "update-helper"
+def helper_notices(notices, env, module="installer/update", package=".", output="update-helper"):
+    directory = notices / output
     directory.mkdir()
     goroot = Path(run("go", "env", "GOROOT", capture=True).strip())
     go_license = next(p for p in (goroot / "LICENSE", goroot.parent / "LICENSE") if p.is_file())
@@ -39,8 +39,8 @@ def helper_notices(notices, env):
         "-deps",
         "-f",
         "{{if .Module}}{{.Module.Dir}}{{end}}",
-        ".",
-        cwd=ROOT / "installer/update",
+        package,
+        cwd=ROOT / module,
         env=env,
         capture=True,
     )
@@ -48,7 +48,7 @@ def helper_notices(notices, env):
         if not text:
             continue
         path = Path(text)
-        if path == ROOT / "installer/update":
+        if path == ROOT / module:
             continue
         for f in path.iterdir():
             if f.is_file() and f.name.upper().startswith(("LICENSE", "NOTICE", "COPYING")):
@@ -136,7 +136,7 @@ def win_payload(inputs, work, version):
         fingerprint = hashlib.sha256(certificate.read_bytes()).hexdigest().encode("ascii")
         setup.write_bytes(executable.replace(placeholder, marker + fingerprint))
     host = payload / "wwmm-session-host.exe"
-    for exe in (payload / (NAME + ".exe"), payload / "wwmm-update.exe", setup, host):
+    for exe in (payload / (NAME + ".exe"), payload / "wwmm-update.exe", payload / "wwmm-network.exe", setup, host):
         windows_sign(exe)
     iscc = inno_tool()
     host_files = work / "console-host"

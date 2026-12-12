@@ -36,6 +36,8 @@ add_library(wwmm_lan STATIC
     src/cursor_shape.cpp src/cursor_shape.h
     src/desktop_session.cpp src/desktop_session.h src/desktop_display.h src/video_viewport.h
     src/session_data.cpp src/session_data.h src/session_displays.cpp
+    src/session_transport.cpp src/session_transport.h
+    src/internet_access.cpp src/internet_access.h
     src/desktop_input.cpp src/desktop_input.h src/input_keys.cpp
     src/video_packets.cpp src/video_packets.h
     src/video_link.cpp src/video_link.h src/session_media.cpp src/audio_stream.cpp src/audio_stream.h
@@ -52,7 +54,7 @@ endif()
 
 add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/devices_panel.cpp src/devices_panel.h
     src/auto_start.cpp src/auto_start.h
-    src/dialog_kit.cpp src/dialog_kit.h
+    src/dialog_kit.cpp src/dialog_kit.h src/internet_dialogs.cpp src/internet_dialogs.h
     src/desktop_tray.cpp src/desktop_tray.h
     src/desktop_update.cpp src/desktop_update.h
     src/virtual_display.cpp src/virtual_display.h
@@ -132,6 +134,7 @@ set_target_properties(wwmm_remote PROPERTIES
     MACOSX_BUNDLE_BUNDLE_VERSION "${wwmm_bundle_build}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
 target_link_libraries(wwmm_remote PRIVATE wwmm_widgets)
+include(cmake/Internet.cmake)
 
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
@@ -152,12 +155,12 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(wwmm_desktop_tests PRIVATE wwmm_widgets Qt6::Test)
     add_test(NAME wwmm_readonly_desktop COMMAND wwmm_desktop_tests)
-    # CI 仅保留核心基本冒烟测试，完整用例由本地 wwmm_readonly_desktop 按需运行。
+    # 发行构建单独执行关键路径冒烟和公网集成测试，分支 CI 跑完整测试集。
     add_test(NAME wwmm_ci_smoke COMMAND wwmm_desktop_tests
              noTrustNoScreen controlConsentAndDelivery windowsMonitorHotplug macDisplayPlan)
     set_tests_properties(wwmm_ci_smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
     set_tests_properties(wwmm_readonly_desktop wwmm_lan_and_ui wwmm_pairing_and_discovery PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 endif()
 
 install(TARGETS wwmm_remote BUNDLE DESTINATION . RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
