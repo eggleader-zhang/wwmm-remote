@@ -748,6 +748,10 @@ class HeaderFullScreenButton final : public QPushButton {
         const auto keycap = keycapSize(shortcutFont());
         const QSize contents(label.width() + shortcutGap + keycap.width(), label.height());
         auto hint = style()->sizeFromContents(QStyle::CT_PushButton, &option, contents, this);
+        // 在原生样式与样式表混排时，仍为按钮边框、图文间距和快捷键保留完整宽度。
+        const int inlineWidth = iconSize().width() + fontMetrics().horizontalAdvance(text()) +
+                                fontMetrics().horizontalAdvance(shortcut_) + 20;
+        hint.setWidth(qMax(hint.width(), qMax(contents.width() + 18, inlineWidth)));
         hint.setHeight(QPushButton::sizeHint().height());
         return hint;
     }
@@ -772,6 +776,12 @@ class HeaderFullScreenButton final : public QPushButton {
         const auto keyFont = shortcutFont();
         const auto keycap = keycapSize(keyFont);
         const int contentsWidth = label.width() + shortcutGap + keycap.width();
+        if (contentsWidth > area.width()) {
+            // 只读窄窗优先保留按钮和显示器切换，快捷键仍可通过工具提示和辅助功能读取。
+            option.rect = area;
+            style()->drawControl(QStyle::CE_PushButtonLabel, &option, &painter, this);
+            return;
+        }
         const int left = area.x() + (area.width() - contentsWidth) / 2;
         option.rect = {left, area.y(), label.width(), area.height()};
         style()->drawControl(QStyle::CE_PushButtonLabel, &option, &painter, this);
@@ -2051,6 +2061,15 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
         });
     }
     headerFullScreen_ = new HeaderFullScreenButton(header);
+#ifdef Q_OS_WIN
+    if (!interactive) {
+        // Ctrl+Shift+F 的键帽在只读窄窗里可以收起，按钮本身仍能完整操作。
+        headerFullScreen_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        headerFullScreen_->setMinimumWidth(headerFullScreen_->iconSize().width() +
+                                            headerFullScreen_->fontMetrics().horizontalAdvance(tr("全屏")) + 22);
+        header->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+#endif
     row->addWidget(headerFullScreen_);
 
     controlCenter_ = new QPushButton(tr("控制中心"), header);

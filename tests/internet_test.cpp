@@ -118,8 +118,23 @@ private slots:
         preview(panel, "home");
         panel.resize(420, 260);
         preview(panel, "mini");
+        if (panel.width() > 420) {
+            for (auto *w : panel.findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
+                if (w->isVisible() && !w->isWindow())
+                    qWarning() << w->metaObject()->className() << w->objectName() << w->minimumSizeHint() << w->geometry();
+        }
         QCOMPARE(panel.size(), QSize(420,260));
-        QVERIFY(panel.rect().contains(join->mapTo(&panel, join->rect().bottomRight())));
+        const auto *toolbar = join->parentWidget();
+        const auto buttons = toolbar->findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly);
+        for (auto *button : buttons) {
+            if (!button->isVisible())
+                continue;
+            QVERIFY2(panel.rect().contains(QRect(button->mapTo(&panel, QPoint()), button->size())),
+                     qPrintable(button->objectName()));
+            for (auto *other : buttons)
+                if (other != button && other->isVisible())
+                    QVERIFY2(!button->geometry().intersects(other->geometry()), qPrintable(button->objectName()));
+        }
         entry->trigger();
         settings = panel.findChild<QDialog *>("internetSettingsDialog");
         QVERIFY(settings && settings->isVisible());

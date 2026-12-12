@@ -3378,6 +3378,13 @@ class PairTest : public QObject
         dialog.resize(360, 400);
         QTRY_COMPARE(dialog.width(), 360);
         QCOMPARE(tabs->count(), 12);
+        auto *header = dialog.findChild<QWidget *>("viewerHeader");
+        auto *full = dialog.findChild<QPushButton *>("headerFullScreenButton");
+        auto *center = dialog.findChild<QPushButton *>("controlCenterButton");
+        QVERIFY(header && full && center);
+        QTRY_VERIFY(header->rect().contains(center->geometry()));
+        QVERIFY(header->rect().contains(full->geometry()));
+        QVERIFY(!full->geometry().intersects(center->geometry()));
     }
 
     void viewerStatsOverlay()

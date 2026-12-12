@@ -496,16 +496,18 @@ bool SessionData::Disk::commit(const QByteArray &digest, qint64 size)
         !part->flush() || part->size() != size || cancelled)
         return false;
 #ifdef Q_OS_WIN
-    // 持有经过校验的文件句柄直至改名成功，避免关闭再按文件名打开的竞态。
-    // 只传入已经过 safeLeaf 校验的末段，目标相对于已绑定的父目录解析。
-    const auto path = targetName.toStdWString();
+    // 持有源文件和父目录链的句柄，直到原子替换完成。Win32 在部分版本上会拒绝
+    // RootDirectory 与相对名称的组合，所以直接使用已核验的规范父目录和目标末段。
+    const auto absolute = final.absoluteFilePath();
+    const auto path = absolute.size() < MAX_PATH ? QDir::toNativeSeparators(absolute).toStdWString()
+                                                 : nativePath(absolute);
     if (path.size() > 32767)
         return false;
     const auto bytes = path.size() * sizeof(wchar_t);
     std::vector<std::byte> storage(sizeof(FILE_RENAME_INFO) + bytes);
     auto *rename = new (storage.data()) FILE_RENAME_INFO{};
     rename->ReplaceIfExists = TRUE;
-    rename->RootDirectory = parent->handle;
+    rename->RootDirectory = nullptr;
     rename->FileNameLength = static_cast<DWORD>(bytes);
     std::memcpy(storage.data() + offsetof(FILE_RENAME_INFO, FileName), path.data(), bytes);
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(part->handle()));

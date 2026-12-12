@@ -283,6 +283,8 @@ class ToolbarButton final : public QPushButton {
         setFixedHeight(30);
         if (icon_ != Icon::Text)
             setFixedWidth(32);
+        else
+            setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         setAutoDefault(false);
         setAttribute(Qt::WA_Hover);
         setCursor(Qt::PointingHandCursor);
@@ -1027,6 +1029,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto *toolbar = new QWidget(this);
+    toolbar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     auto *header = new QHBoxLayout(toolbar);
     header->setContentsMargins(12, 6, 12, 6);
     header->setSpacing(8);
