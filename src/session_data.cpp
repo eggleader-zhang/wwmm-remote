@@ -9,7 +9,7 @@
 #include "session_data.h"
 #include "session_transport.h"
 #include <QCryptographicHash>
-#include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QNetworkProxy>
@@ -217,8 +217,9 @@ Directory openDirectory(const Directory &parent, const QString &name, bool creat
         return {};
 #ifdef Q_OS_WIN
     dir->parent = parent;
+    // 系统在提交文件时还要以写权限打开目标目录。允许目录写入，仍禁止删除或重命名父链。
     dir->handle = CreateFileW(nativePath(info.absoluteFilePath()).c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     BY_HANDLE_FILE_INFORMATION attributes{};
     if (dir->handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(dir->handle, &attributes) ||
@@ -496,18 +497,23 @@ bool SessionData::Disk::commit(const QByteArray &digest, qint64 size)
         return false;
 #ifdef Q_OS_WIN
     // 持有经过校验的文件句柄直至改名成功，避免关闭再按文件名打开的竞态。
-    const auto path = nativePath(final.absoluteFilePath());
+    // 只传入已经过 safeLeaf 校验的末段，目标相对于已绑定的父目录解析。
+    const auto path = targetName.toStdWString();
     if (path.size() > 32767)
         return false;
     const auto bytes = path.size() * sizeof(wchar_t);
     std::vector<std::byte> storage(sizeof(FILE_RENAME_INFO) + bytes);
     auto *rename = new (storage.data()) FILE_RENAME_INFO{};
     rename->ReplaceIfExists = TRUE;
+    rename->RootDirectory = parent->handle;
     rename->FileNameLength = static_cast<DWORD>(bytes);
     std::memcpy(storage.data() + offsetof(FILE_RENAME_INFO, FileName), path.data(), bytes);
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(part->handle()));
-    if (!SetFileInformationByHandle(handle, FileRenameInfo, rename, static_cast<DWORD>(storage.size())))
+    if (!SetFileInformationByHandle(handle, FileRenameInfo, rename, static_cast<DWORD>(storage.size()))) {
+        const auto error = GetLastError();
+        qWarning() << "FileRenameInfo" << error;
         return false;
+    }
     part.reset();
     return true;
 #else

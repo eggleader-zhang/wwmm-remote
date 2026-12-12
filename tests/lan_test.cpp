@@ -701,7 +701,15 @@ private slots:
         QCOMPARE(address->count(), 0);
         QVERIFY(!copy->isEnabled());
         QTest::mouseClick(button, Qt::LeftButton);
-        QTRY_VERIFY(status->text().contains("拒绝") || status->text().contains("失败"));
+        const auto failed = [&] {
+#ifdef Q_OS_WIN
+            // Windows 可能在检测截止后才报告关闭端口的连接拒绝。
+            if (status->text() == QStringLiteral("检测超时，请检查对方是否在线以及系统是否允许局域网连接。"))
+                return true;
+#endif
+            return status->text().contains("拒绝") || status->text().contains("失败");
+        };
+        QTRY_VERIFY2(failed(), qPrintable(status->text()));
     }
 };
 

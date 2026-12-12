@@ -398,6 +398,31 @@ int serveTestPeer(QApplication &app, const QString &directory)
 }
 
 #ifdef Q_OS_WIN
+void runKeyboardTestChild(const QString &name = {})
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto report = directory.filePath("keyboard.txt");
+    QProcess child;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("QT_QPA_PLATFORM", "windows");
+    auto wideName = name.toStdWString();
+    if (!name.isEmpty()) {
+        env.insert("WWMM_TEST_INPUT_DESKTOP", name);
+        child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *args) {
+            args->startupInfo->lpDesktop = wideName.data();
+        });
+    }
+    child.setProcessEnvironment(env);
+    child.start(QCoreApplication::applicationFilePath(), {"foregroundMacShortcuts", "-o", report + ",txt"});
+    QVERIFY2(child.waitForFinished(60000), qPrintable(child.errorString()));
+    QFile results(report);
+    QVERIFY(results.open(QIODevice::ReadOnly));
+    const auto output = results.readAll();
+    QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0 &&
+             output.contains("PASS   : PairTest::foregroundMacShortcuts()"), output.constData());
+}
+
 void runKeyboardTestOnOwnDesktop()
 {
     // Hosted Windows 11 can cover every window with its first-run setup.
@@ -416,23 +441,7 @@ void runKeyboardTestOnOwnDesktop()
     QVERIFY(SwitchDesktop(own));
     auto restore = qScopeGuard([&] { SwitchDesktop(original); });
 
-    QTemporaryDir directory;
-    QVERIFY(directory.isValid());
-    const auto report = directory.filePath("keyboard.txt");
-    QProcess child;
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert("WWMM_TEST_INPUT_DESKTOP", name);
-    child.setProcessEnvironment(env);
-    child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *args) {
-        args->startupInfo->lpDesktop = wideName.data();
-    });
-    child.start(QCoreApplication::applicationFilePath(), {"foregroundMacShortcuts", "-o", report + ",txt"});
-    QVERIFY2(child.waitForFinished(45000), qPrintable(child.errorString()));
-    QFile results(report);
-    QVERIFY(results.open(QIODevice::ReadOnly));
-    const auto output = results.readAll();
-    QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0 &&
-             output.contains("PASS   : PairTest::foregroundMacShortcuts()"), output.constData());
+    runKeyboardTestChild(name);
 }
 #endif
 } // namespace
@@ -994,7 +1003,17 @@ class PairTest : public QObject
         listener.close();
         client.pairing.pairEndpoint({local, closedPort}, code);
         QTRY_COMPARE(notices.size(), 1);
-        QCOMPARE(notices.takeFirst().first().toString(), QStringLiteral("对方拒绝连接，请核对地址和端口，并确认对方已开启接收。"));
+        const auto message = notices.takeFirst().first().toString();
+        const auto refused = QStringLiteral("对方拒绝连接，请核对地址和端口，并确认对方已开启接收。");
+        QCOMPARE(EndpointQueryFailure{EndpointQueryError::Refused}.message(), refused);
+#ifdef Q_OS_WIN
+        // Windows 关闭端口重试有时长于探测时限，两种错误必须各自保留对应的操作提示。
+        const auto timeout = QStringLiteral("连接或等待对方响应超时，请确认对方在线并检查网络。");
+        QCOMPARE(EndpointQueryFailure{EndpointQueryError::Timeout}.message(), timeout);
+        QVERIFY2(message == refused || message == timeout, qPrintable(message));
+#else
+        QCOMPARE(message, refused);
+#endif
         QVERIFY(!client.pairing.busy());
 
         QVERIFY(host.open());
@@ -3084,6 +3103,12 @@ class PairTest : public QObject
     {
         if (qgetenv("GITHUB_ACTIONS") != "true" || qgetenv("RUNNER_ENVIRONMENT") != "github-hosted")
             QSKIP("Native keyboard input is exercised only on a disposable hosted Windows runner");
+        // 离屏平台没有真实 HWND，只有这一项使用宿主的原生窗口和输入队列。
+        if (QGuiApplication::platformName() == "offscreen") {
+            QVERIFY(qgetenv("QT_QPA_PLATFORM") != "windows");
+            return runKeyboardTestChild();
+        }
+        QCOMPARE(QGuiApplication::platformName(), QStringLiteral("windows"));
         DesktopViewer view(nullptr, true, false);
         auto *surface = view.inputSurface();
         QList<InputEvent> sent;

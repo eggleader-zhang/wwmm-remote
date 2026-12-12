@@ -184,6 +184,15 @@ private slots:
         helper += ".exe";
 #endif
         QProcess hub;
+        const auto stopHub = qScopeGuard([&] {
+            if (hub.state() != QProcess::NotRunning) {
+                hub.closeWriteChannel();
+                if (!hub.waitForFinished(5000)) {
+                    hub.kill();
+                    hub.waitForFinished(3000);
+                }
+            }
+        });
         hub.start(helper, {"--hub"});
         QVERIFY(hub.waitForReadyRead(15000));
         const auto env = QJsonDocument::fromJson(hub.readLine()).object();
@@ -343,7 +352,7 @@ private slots:
         down.acceptFile(dst);
         QTRY_COMPARE(down.fileState(), SessionData::NoFile);
         QFile result(dst);
-        QVERIFY(result.open(QIODevice::ReadOnly));
+        QVERIFY2(result.open(QIODevice::ReadOnly), qPrintable(result.errorString()));
         QCOMPARE(result.readAll(), content);
         if (!relay) {
             // 注入一次链路丢失，验证恢复重新协商、仍然等待人确认及无旧输入重放。

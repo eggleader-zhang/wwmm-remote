@@ -331,6 +331,20 @@ QString toggleFullScreenShortcutText(DesktopOS os)
     return os == DesktopOS::macOS ? QStringLiteral("⌘⇧F") : QStringLiteral("Ctrl+Shift+F");
 }
 
+class DisplayTabs final : public QTabBar {
+  public:
+    using QTabBar::QTabBar;
+
+  protected:
+    QSize tabSizeHint(int index) const override
+    {
+        // 仅限制绘制宽度，交由标签栏按实际字体省略，保留完整名称供切屏和辅助功能使用。
+        auto hint = QTabBar::tabSizeHint(index);
+        hint.setWidth(qMin(hint.width(), 175 + iconSize().width() + 24));
+        return hint;
+    }
+};
+
 class ElidedLabel final : public QLabel {
   public:
     explicit ElidedLabel(QWidget *parent) : QLabel(parent) { setTextFormat(Qt::PlainText); }
@@ -1938,8 +1952,17 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     header->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     header->setAttribute(Qt::WA_StyledBackground);
     auto *row = new QHBoxLayout(header);
+#ifdef Q_OS_WIN
+    // Windows 全屏快捷键占宽较大，按设计稿的逻辑像素排版，保留窄窗口的切屏空间。
+    auto headerFont = header->font();
+    headerFont.setPixelSize(12);
+    header->setFont(headerFont);
+    row->setContentsMargins(4, 0, 4, 0);
+    row->setSpacing(3);
+#else
     row->setContentsMargins(10, 0, 8, 0);
     row->setSpacing(6);
+#endif
     auto *identity = new QHBoxLayout;
     identity->setSpacing(5);
     auto *appIcon = new QLabel(header);
@@ -1962,14 +1985,14 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     row->addLayout(identity);
     connect(this, &QWidget::windowTitleChanged, this, [this] { setPeerName(peerName_); });
 
-    displayTabs_ = new QTabBar(header);
+    displayTabs_ = new DisplayTabs(header);
     displayTabs_->setObjectName("displayTabs");
     displayTabs_->setAccessibleName(tr("远端显示器"));
     displayTabs_->setDrawBase(false);
     displayTabs_->setExpanding(false);
     displayTabs_->setUsesScrollButtons(true);
     displayTabs_->setElideMode(Qt::ElideRight);
-    displayTabs_->setMinimumWidth(48);
+    displayTabs_->setMinimumWidth(40);
     displayTabs_->setIconSize({16, 16});
     displayTabs_->setFocusPolicy(Qt::TabFocus);
     row->addWidget(displayTabs_, 1, Qt::AlignBottom);
@@ -2662,8 +2685,7 @@ void DesktopViewer::setDisplays(const QList<DesktopDisplay> &list, quint64 selec
                 title = name;
             else if (!name.isEmpty())
                 title = tr("%1 (%2)").arg(prefix, name);
-            const auto tabText = displayTabs_->fontMetrics().elidedText(title, Qt::ElideRight, 175);
-            const int tab = displayTabs_->addTab(tabText);
+            const int tab = displayTabs_->addTab(title);
             displayTabs_->setTabData(tab, QVariant::fromValue(d.id));
             displayTabs_->setTabToolTip(tab, list.size() > 1 ? tr("%1\n切换显示器：%2 / %3").arg(title, previous, next)
                                                              : title);

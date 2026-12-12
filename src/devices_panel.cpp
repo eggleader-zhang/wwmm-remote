@@ -293,6 +293,12 @@ class ToolbarButton final : public QPushButton {
         return {icon_ == Icon::Text ? fontMetrics().horizontalAdvance(text()) + 20 : 32, 30};
     }
 
+    QSize minimumSizeHint() const override
+    {
+        // 窄窗中优先收紧文字按钮的留白，Windows 工具栏还需同时容纳设置和关于。
+        return icon_ == Icon::Text ? QSize(fontMetrics().horizontalAdvance(text()) + 8, 30) : sizeHint();
+    }
+
   protected:
     void paintEvent(QPaintEvent *) override
     {
