@@ -26,7 +26,7 @@ public:
     enum class Tone { Info, Success, Warning, Error };
     enum class ButtonRole { Primary, Secondary, Subtle, Danger };
     enum class Side { Left, Right };
-    enum class TextRole { Primary, Secondary, Accent };
+    enum class TextRole { Primary, Secondary, Accent, Muted };
 
     UnifiedDialog(QWidget *parent, Width width, const QString &windowTitle);
     void setHeader(Icon icon, const QString &title, const QString &subtitle = {},
@@ -35,6 +35,9 @@ public:
     // 卡片返回其内容布局，底栏按钮按两侧分组插入。
     QVBoxLayout *addCard(const QMargins &padding = QMargins(16, 14, 16, 14), int spacing = 8);
     QPushButton *addFooterButton(const QString &text, ButtonRole role, Side side = Side::Right);
+    // 在卡片下方、底部留白之前插入说明文字，沿用弹窗的间距与底边距。
+    QLabel *addBodyNote(const QString &text, TextRole role = TextRole::Muted,
+                        Qt::Alignment alignment = Qt::AlignCenter);
 
     static QLabel *makeLabel(QWidget *parent, const QString &text = {}, TextRole role = TextRole::Primary);
     static QLabel *makeBadge(QWidget *parent, const QString &text = {}, Tone tone = Tone::Info);

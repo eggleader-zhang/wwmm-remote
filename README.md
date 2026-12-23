@@ -10,9 +10,9 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/eggleader-zhang/wwmm-remote?style=flat-square&label=Release)](https://github.com/eggleader-zhang/wwmm-remote/releases/latest)
 [![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-2f80ed?style=flat-square)](https://github.com/eggleader-zhang/wwmm-remote/releases/latest)
-[![License](https://img.shields.io/github/license/eggleader-zhang/wwmm-remote?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square)](LICENSE)
 
-[核心特性](#核心特性) · [安装与升级](#安装与升级) · [快速上手](#快速上手) · [快捷键与技巧](#快捷键与技巧) · [技术架构与安全](#技术架构与安全) · [从源码构建](#从源码构建) · [Code signing policy](#code-signing-policy)
+[核心特性](#核心特性) · [安装与升级](#安装与升级) · [快速上手](#快速上手) · [快捷键与技巧](#快捷键与技巧) · [技术架构与安全](#技术架构与安全) · [从源码构建](#从源码构建) · [许可协议](#许可协议)
 
 </div>
 
@@ -27,7 +27,7 @@
 - **公网访问默认关闭**。局域网发现和连接不依赖外部服务器。启用后可选择优先直连或仅用加密中继。
 - **为文字与代码清晰度优化**：原生 GPU 硬件编解码，支持最高 **4K 120 fps** 与 **H.265 4:4:4 全色度**，小字代码与表格边缘锐利清晰。
 - **原生虚拟显示器与合盖远控**：Apple Silicon MacBook 合盖自动镜像至虚拟屏并保持唤醒；Windows x64 内置自研 IddCx 虚拟显示驱动，无显示器也能畅享多档高刷分辨率。
-- **开源轻量**：C++20 + Qt 6 Widgets 原生构建，无 Electron 内存负担，MIT 协议开源，自动化 CI 构建与代码签名。
+- **轻量透明**：C++20 + Qt 6 Widgets 原生构建，无 Electron 内存负担，基于 MITNC-1.0 协议开放源码，自动化 CI 构建与代码签名。
 
 ---
 
@@ -211,10 +211,6 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 ---
 
-## Code signing policy
+## 许可协议
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Team roles**: Committers, reviewers, and approvers are maintained by the repository owner [@eggleader-zhang](https://github.com/eggleader-zhang) (Bill Zhang). All release artifacts are built automatically from source via [GitHub Actions](https://github.com/eggleader-zhang/wwmm-remote/actions/workflows/release.yml) and require manual approval before signing.
-- **Privacy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-- **License**: Released under the [MIT License](LICENSE).
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 协议发布（SPDX：`LicenseRef-MITNC-1.0`）。

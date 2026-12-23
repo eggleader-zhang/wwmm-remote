@@ -110,11 +110,12 @@ QString dialogStyle(const DialogColors &colors)
         QFrame[dialogPart="divider"] { background: %5; border: none; }
         QLabel[dialogText="primary"], QLabel[dialogText="title"], QCheckBox[dialogCheck="true"] { color: %6; }
         QLabel[dialogText="secondary"] { color: %7; }
+        QLabel[dialogText="muted"] { color: %10; }
         QTextEdit[dialogPart="message"] { background: transparent; border: none; color: %6; selection-background-color: %8; }
         QLabel[dialogText] { background: transparent; }
         QLabel[dialogText="accent"] { color: %9; }
     )").arg(colors.window, colors.surface, colors.cardBorder, colors.footer, colors.divider,
-             colors.text, colors.secondaryText, colors.primary, colors.accent);
+             colors.text, colors.secondaryText, colors.primary, colors.accent, colors.disabledText);
     style += QStringLiteral(R"(
         QLineEdit[dialogInput="true"] {
             background: %1; color: %2; placeholder-text-color: %3;
@@ -160,7 +161,7 @@ void setDialogFont(QWidget &widget, int pixels, QFont::Weight weight = QFont::No
 
 void styleLabel(QLabel &label, TextRole role)
 {
-    constexpr std::array roleNames{"primary", "secondary", "accent"};
+    constexpr std::array roleNames{"primary", "secondary", "accent", "muted"};
     label.setTextFormat(Qt::PlainText);
     label.setProperty("dialogText", roleNames[size_t(role)]);
     setDialogFont(label, 12);
@@ -182,7 +183,7 @@ protected:
         QPainter painter(this);
         // 自绘文本直接读取窗口主题的角色色，确保与 Penpot 令牌一致。
         const auto &colors = dialogColors(usesDarkColors(window()->palette()));
-        const std::array roleColors{colors.text, colors.secondaryText, colors.accent};
+        const std::array roleColors{colors.text, colors.secondaryText, colors.accent, colors.disabledText};
         painter.setPen(QColor(roleColors[size_t(role_)]));
         painter.drawText(area, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
                          fontMetrics().elidedText(text(), Qt::ElideRight, area.width()));
@@ -483,6 +484,15 @@ QPushButton *UnifiedDialog::addFooterButton(const QString &text, ButtonRole role
     if (role == ButtonRole::Primary && side == Side::Right)
         button->setDefault(true);
     return button;
+}
+
+QLabel *UnifiedDialog::addBodyNote(const QString &text, TextRole role, Qt::Alignment alignment)
+{
+    auto *label = makeLabel(body_->parentWidget(), text, role);
+    label->setAlignment(alignment);
+    label->setWordWrap(true);
+    body_->insertWidget(body_->count() - 1, label);
+    return label;
 }
 
 QLabel *UnifiedDialog::makeLabel(QWidget *parent, const QString &text, TextRole role)

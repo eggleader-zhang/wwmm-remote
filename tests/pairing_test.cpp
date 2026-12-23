@@ -2246,11 +2246,17 @@ class PairTest : public QObject
         QCOMPARE(versionLabel->text(), versionInfo);
         QCOMPARE(cpuLabel->text(), architecture);
         QCOMPARE(osLabel->text(), QSysInfo::prettyProductName());
-        QCOMPARE(licenseLabel->text(), QStringLiteral("MIT License"));
+        QCOMPARE(licenseLabel->text(), QStringLiteral("MITNC-1.0"));
         for (auto *value : {versionLabel, cpuLabel, osLabel, licenseLabel})
             QCOMPARE(value->alignment(), Qt::AlignRight | Qt::AlignVCenter);
         for (auto *value : {versionLabel, cpuLabel})
             QCOMPARE(value->fontMetrics().horizontalAdvance(u'i'), value->fontMetrics().horizontalAdvance(u'W'));
+
+        auto *aboutMotto = dialog->findChild<QLabel *>("aboutMotto");
+        QVERIFY(aboutMotto && aboutMotto->isVisible());
+        QCOMPARE(aboutMotto->text(), QStringLiteral("知识属于全人类"));
+        QVERIFY(aboutMotto->alignment() & Qt::AlignHCenter);
+        QCOMPARE(aboutMotto->property("dialogText").toString(), QStringLiteral("muted"));
 
         auto *aboutCheck = dialog->findChild<QPushButton *>("aboutCheckUpdates");
         QVERIFY(aboutCheck && aboutCheck->isVisible());
@@ -2282,7 +2288,7 @@ class PairTest : public QObject
         verifySecondaryDialogButton(*copy);
         const auto copyText = copy->text();
         QTest::mouseClick(copy, Qt::LeftButton);
-        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("WWMM Remote\n版本：%1\nCPU 架构：%2\n操作系统：%3\n开源协议：MIT License")
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("WWMM Remote\n版本：%1\nCPU 架构：%2\n操作系统：%3\n许可协议：MITNC-1.0")
                      .arg(versionInfo, architecture, QSysInfo::prettyProductName()));
         QCOMPARE(copy->text(), QStringLiteral("已复制"));
         QCoreApplication::processEvents();

@@ -878,12 +878,12 @@ void showAboutDialog(QWidget *parent)
             version = QObject::tr("%1（构建 %2）").arg(version).arg(WWMM_BUILD_NUMBER);
         const auto architecture = QSysInfo::buildCpuArchitecture();
         const auto os = QSysInfo::prettyProductName();
-        const auto license = QStringLiteral("MIT License");
+        const auto license = QStringLiteral("MITNC-1.0");
         const auto details = QStringList{
             QObject::tr("版本：%1").arg(version),
             QObject::tr("CPU 架构：%1").arg(architecture),
             QObject::tr("操作系统：%1").arg(os),
-            QObject::tr("开源协议：%1").arg(license),
+            QObject::tr("许可协议：%1").arg(license),
         }.join(u'\n');
 
         dialog->setHeader(UnifiedDialog::Icon::App, name, QObject::tr("局域网低延迟远程桌面控制工具"), versionTag, 44);
@@ -917,7 +917,9 @@ void showAboutDialog(QWidget *parent)
         UnifiedDialog::setMonospaceFont(*addRow(QObject::tr("版本"), version, "aboutVersion"));
         UnifiedDialog::setMonospaceFont(*addRow(QObject::tr("CPU 架构"), architecture, "aboutArchitecture"));
         addRow(QObject::tr("操作系统"), os, "aboutOperatingSystem");
-        addRow(QObject::tr("开源协议"), license, "aboutLicense");
+        addRow(QObject::tr("许可协议"), license, "aboutLicense");
+        auto *motto = dialog->addBodyNote(QObject::tr("知识属于全人类"));
+        motto->setObjectName("aboutMotto");
 
         auto *check = dialog->addFooterButton(QObject::tr("检查更新"), ButtonRole::Secondary, UnifiedDialog::Side::Left);
         check->setObjectName("aboutCheckUpdates");
