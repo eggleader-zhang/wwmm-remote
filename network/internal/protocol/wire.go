@@ -18,6 +18,13 @@ const (
 	Media
 )
 
+// 设备访问模式常量：直连、固定密码与一次性密码。
+const (
+	AccessDirect          = "direct"
+	AccessFixedPassword   = "fixed_password"
+	AccessOneTimePassword = "one_time_password"
+)
+
 // 只签名确定顺序的结构。服务器附加的短期票据不参与两台设备之间的身份协商。
 type Message struct {
 	Op        string
@@ -84,4 +91,47 @@ type Identity struct{ Hub, ID string }
 type Bind struct {
 	SID, Ticket string
 	Channel     byte
+}
+
+// UserSummary 是面向账号接口与运维命令展示的用户摘要，不包含密码哈希等敏感字段。
+type UserSummary struct {
+	ID        string `json:"id"`
+	Email     string `json:"email"`
+	Nickname  string `json:"nickname"`
+	Disabled  bool   `json:"disabled"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// DeviceSummary 是账号设备目录与 WSS devices 广播共用的设备摘要。
+// Pub 使用 Go 默认的 JSON 编码（base64），与 Message.Key 的线格式保持一致。
+type DeviceSummary struct {
+	ID              string `json:"id"`
+	Pub             []byte `json:"pub"`
+	Name            string `json:"name"`
+	OS              int    `json:"os"`
+	Online          bool   `json:"online"`
+	Receiving       bool   `json:"receiving"`
+	RequirePassword bool   `json:"require_password"`
+	AccessMode      string `json:"access_mode"` // 访问模式，取值见 Access 常量。
+	LastSeen        int64  `json:"last_seen"`
+	Self            bool   `json:"self"`
+}
+
+// AuthResponse 是注册、登录与刷新令牌接口共用的响应结构。
+// 访问令牌与刷新令牌只在响应中出现，服务端数据库仅保存其 SHA-256 摘要。
+type AuthResponse struct {
+	Hub            string        `json:"hub"`
+	User           UserSummary   `json:"user"`
+	Device         DeviceSummary `json:"device"`
+	AccessToken    string        `json:"access_token"`
+	AccessExpires  int64         `json:"access_expires"`
+	RefreshToken   string        `json:"refresh_token"`
+	RefreshExpires int64         `json:"refresh_expires"`
+}
+
+// AccountInfo 是 GET /v1/auth/me 的响应结构。
+type AccountInfo struct {
+	Hub    string        `json:"hub"`
+	User   UserSummary   `json:"user"`
+	Device DeviceSummary `json:"device"`
 }

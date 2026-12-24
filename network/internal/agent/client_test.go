@@ -10,12 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/eggleader-zhang/wwmm-remote/network/internal/hub"
 	p "github.com/eggleader-zhang/wwmm-remote/network/internal/protocol"
 )
 
@@ -53,14 +51,9 @@ func (d *testPeer) wait(t *testing.T, want string) Event {
 		}
 	}
 }
-func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server, *hub.Store) {
+func setup(t *testing.T, local bool) (*testPeer, *testPeer, *mockHub) {
 	t.Helper()
-	db, e := hub.Open(filepath.Join(t.TempDir(), "hub.db"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { db.Close() })
-	h := hub.New(db, hub.Config{})
+	h := newMockHub()
 	ts := httptest.NewTLSServer(h)
 	t.Cleanup(ts.Close)
 	ctx, end := context.WithCancel(t.Context())
@@ -75,7 +68,7 @@ func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server, *hub.St
 		pool := x509.NewCertPool()
 		pool.AddCert(ts.Certificate())
 		d.http.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
-		code, e := db.Issue(time.Minute)
+		code, e := h.Issue(time.Minute)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -88,7 +81,7 @@ func setup(t *testing.T, local bool) (*testPeer, *testPeer, *hub.Server, *hub.St
 		return d
 	}
 	a, b := peer(), peer()
-	return a, b, h, db
+	return a, b, h
 }
 func (d *testPeer) trust(o *testPeer, receive, relay bool) {
 	d.Submit(Command{Op: "settings", Peers: map[string][]byte{o.id: o.key.Public().(ed25519.PublicKey)}, Receive: receive, Relay: relay})
@@ -96,7 +89,7 @@ func (d *testPeer) trust(o *testPeer, receive, relay bool) {
 func TestNetwork(t *testing.T) {
 	for _, mode := range []string{"relay", "direct", "fallback"} {
 		t.Run(mode, func(t *testing.T) {
-			a, b, h, _ := setup(t, mode != "fallback")
+			a, b, h := setup(t, mode != "fallback")
 			b.trust(a, true, mode == "relay")
 			a.trust(b, true, false)
 			for !a.wait(t, "presence").Online {
@@ -145,7 +138,7 @@ func TestNetwork(t *testing.T) {
 	}
 }
 func TestPairingWindow(t *testing.T) {
-	a, b, _, _ := setup(t, true)
+	a, b, _ := setup(t, true)
 	sid := p.Random(16)
 	a.Submit(Command{Op: "dial", SID: sid, Kind: "pair", ID: b.id})
 	if a.wait(t, "ended").Message != "unavailable" {
@@ -182,7 +175,7 @@ func TestUntrustedCertificate(t *testing.T) {
 }
 
 func TestPeerIdentityAndRevocation(t *testing.T) {
-	a, b, h, db := setup(t, true)
+	a, b, h := setup(t, true)
 	b.trust(a, true, false)
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
 	a.Submit(Command{Op: "settings", Peers: map[string][]byte{b.id: other}})
@@ -204,7 +197,7 @@ func TestPeerIdentityAndRevocation(t *testing.T) {
 	if a.wait(t, "connected").Route != "direct" || b.wait(t, "connected").Route != "direct" {
 		t.Fatal("未建立直连")
 	}
-	if err := db.Disable(b.id); err != nil {
+	if err := h.Disable(b.id); err != nil {
 		t.Fatal(err)
 	}
 	if a.wait(t, "ended").Message != "withdrawn" || b.wait(t, "ended").Message != "revoked" || h.Forwarded() != 0 {

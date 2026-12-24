@@ -35,16 +35,7 @@ jobs:
           go mod verify
           go vet ./...
           go test -race -timeout 3m ./...
-          CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/wwmm-hub" ./cmd/wwmm-hub
-          "$RUNNER_TEMP/wwmm-hub" -db "$RUNNER_TEMP/ci.db" list
-      - name: Verify self-hosted container and persistent registration store
-        run: |
-          docker compose config -q
-          docker compose -f compose.yaml -f compose.direct.yaml config -q
-          docker build -t wwmm-hub:ci .
-          docker volume create wwmm-ci
-          docker run --rm -v wwmm-ci:/data wwmm-hub:ci issue | docker run --rm -i -v wwmm-ci:/data wwmm-hub:ci revoke
-          docker run --rm -v wwmm-ci:/data wwmm-hub:ci list
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/wwmm-network" ./cmd/wwmm-network
   desktop:
     name: Build and test · ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
