@@ -84,10 +84,16 @@ jobs:
             network/go.sum
       - name: Build and package macOS
         if: runner.os == 'macOS'
+        env:
+          WWMM_CLOUD_ENDPOINT: ${{ secrets.WWMM_CLOUD_ENDPOINT }}
+          WWMM_CLOUD_CA_B64: ${{ secrets.WWMM_CLOUD_CA_B64 }}
         run: python3 scripts/release_package.py "${{ matrix.target }}"
       - name: Build and package Windows
         if: runner.os == 'Windows'
         shell: cmd
+        env:
+          WWMM_CLOUD_ENDPOINT: ${{ secrets.WWMM_CLOUD_ENDPOINT }}
+          WWMM_CLOUD_CA_B64: ${{ secrets.WWMM_CLOUD_CA_B64 }}
         run: |
           for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "vs=%%v"
           call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64

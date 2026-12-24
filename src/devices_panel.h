@@ -24,6 +24,7 @@ void showAboutDialog(QWidget *parent);
 class DesktopSession;
 class InternetAccess;
 class DeviceList;
+class AccountButton;
 
 class DevicesPanel final : public QWidget
 {
@@ -69,8 +70,10 @@ class DevicesPanel final : public QWidget
     QComboBox *localEndpoints_;
     QCheckBox *pairAccess_;
     QProgressBar *pairCountdownBar_;
-    QPushButton *offer_, *manualPair_, *copyCode_, *copyEndpoint_, *pair_;
+    QPushButton *offer_, *copyCode_, *copyEndpoint_, *pair_;
+    AccountButton *accountButton_ = nullptr;
     QAction *view_, *control_, *directAccess_, *editEndpoint_, *repair_, *forget_, *autoConnect_;
+    QAction *manualPairAction_ = nullptr;
     QPointer<QDialog> manualPairDialog_;
     QTimer refresh_, countdown_, copyFeedback_, endpointCopyFeedback_, autoDial_;
     QString localEndpointSelection_;

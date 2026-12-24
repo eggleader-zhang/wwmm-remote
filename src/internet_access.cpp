@@ -1,15 +1,41 @@
 #include "internet_access.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QUrl>
 #include <QUuid>
 #include <QtConcurrentRun>
 #include <QtEndian>
+#include <algorithm>
 
 namespace wwmm {
+QString accessModeToString(AccessMode mode)
+{
+    switch (mode) {
+    case AccessMode::FixedPassword:
+        return QStringLiteral("fixed_password");
+    case AccessMode::OneTimePassword:
+        return QStringLiteral("one_time_password");
+    case AccessMode::Direct:
+    default:
+        return QStringLiteral("direct");
+    }
+}
+
+AccessMode accessModeFromString(const QString &value)
+{
+    if (value == QStringLiteral("fixed_password"))
+        return AccessMode::FixedPassword;
+    if (value == QStringLiteral("one_time_password"))
+        return AccessMode::OneTimePassword;
+    return AccessMode::Direct;
+}
+
 namespace {
 QString encoded(const QByteArray &key) { return QString::fromLatin1(key.toBase64()); }
 QByteArray decoded(const QJsonValue &v) { return QByteArray::fromBase64(v.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors); }
@@ -19,7 +45,40 @@ bool validId(const QString &s)
     static const QRegularExpression re(QStringLiteral("^[0-9]{12}\\z"));
     return re.match(s).hasMatch();
 }
+QString sixDigitCode()
+{
+    return QStringLiteral("%1").arg(QRandomGenerator::system()->bounded(1000000u), 6, 10, QChar('0'));
 }
+DesktopOS deviceOs(int os)
+{
+    return os == int(DesktopOS::windows) ? DesktopOS::windows : DesktopOS::macOS;
+}
+QJsonArray deviceArray(const QJsonValue &value)
+{
+    if (value.isArray())
+        return value.toArray();
+    if (value.isString()) {
+        const auto parsed = QJsonDocument::fromJson(value.toString().toUtf8());
+        if (parsed.isArray())
+            return parsed.array();
+        if (parsed.isObject())
+            return parsed.object().value("devices").toArray();
+    }
+    if (value.isObject()) {
+        const auto object = value.toObject();
+        if (object.value("devices").isArray())
+            return object.value("devices").toArray();
+        if (object.value("data").isArray())
+            return object.value("data").toArray();
+    }
+    return {};
+}
+qint64 jsonInt64(const QJsonValue &value)
+{
+    return value.toVariant().toLongLong();
+}
+} // namespace
+
 QString InternetAccess::digits(QString v)
 {
     return v.remove(u' ');
@@ -43,7 +102,7 @@ QString InternetAccess::origin(const QString &server)
     return u.toString(QUrl::FullyEncoded);
 }
 InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObject *parent)
-    : QObject(parent), store_(store), desktop_(desktop)
+    : QObject(parent), store_(store), desktop_(desktop), desktopGuard_(&desktop)
 {
     const QDir bin(QCoreApplication::applicationDirPath());
 #ifdef Q_OS_MACOS
@@ -51,14 +110,28 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
 #else
     helper_ = bin.filePath("wwmm-network.exe");
 #endif
+    oneTimeTimer_.setInterval(1000);
+    connect(&oneTimeTimer_, &QTimer::timeout, this, [this] {
+        if (accessMode() != AccessMode::OneTimePassword) {
+            syncOneTimePasswordMode();
+            return;
+        }
+        if (oneTimeDeadline_.remainingTime() <= 0) {
+            refreshOneTimePassword();
+            return;
+        }
+        emit changed();
+    });
     expireTimer_.setSingleShot(true);
     expireTimer_.setTimerType(Qt::PreciseTimer);
     connect(&expireTimer_, &QTimer::timeout, this, &InternetAccess::cancelPair);
     connect(&store_, &DeviceStore::changed, this, [this] {
-        if (!request_.peerKey.isEmpty() && !pairing() && !store_.peers().contains(request_.peerKey))
+        if (!request_.peerKey.isEmpty() && !pairing() && !store_.peers().contains(request_.peerKey) &&
+            !(request_.account && isAccountPeer(request_.peerKey)))
             stopCall(true);
-        if (online_)
+        if (online_ || (accountOnline_ && !syncingProfile_ && !updatingDevices_))
             settings();
+        syncOneTimePasswordMode();
         emit changed();
     });
     connect(&desktop_, &DesktopSession::retryInternet, this, [this] {
@@ -82,10 +155,32 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
         if (err.isEmpty())
             startIfEnabled();
     });
+    QPointer<InternetAccess> self(this);
+    desktop_.setAccountPeerResolver([self](const QByteArray &key) -> std::optional<QString> {
+        if (!self || !self->loggedIn())
+            return std::nullopt;
+        if (const auto device = self->accountDevice(key))
+            return device->name;
+        return std::nullopt;
+    });
+    desktop_.setAccountAccessPolicy(
+        [self]() -> QString {
+            if (!self)
+                return QStringLiteral("direct");
+            return accessModeToString(self->accessMode());
+        },
+        [self](const QString &mode, const QString &secret) -> bool {
+            return self && self->verifyAccountSecret(mode, secret);
+        });
     QTimer::singleShot(0, this, &InternetAccess::startIfEnabled);
 }
 InternetAccess::~InternetAccess()
 {
+    if (desktopGuard_) {
+        desktopGuard_->setAccountPeerResolver({});
+        desktopGuard_->setAccountAccessPolicy({}, {});
+    }
+    oneTimeTimer_.stop();
     for (auto *p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
         p->disconnect(this);
         if (p->state() != QProcess::NotRunning) {
@@ -95,24 +190,507 @@ InternetAccess::~InternetAccess()
     }
 }
 bool InternetAccess::enabled() const { return store_.internetProfile()["enabled"].toBool(); }
-bool InternetAccess::receiving() const { return enabled() && store_.internetProfile()["receive"].toBool(); }
-bool InternetAccess::relayOnly() const { return store_.internetProfile()["relay"].toBool(); }
-QString InternetAccess::id() const { return store_.internetProfile()["id"].toString(); }
+bool InternetAccess::receiving() const
+{
+    if (enabled())
+        return store_.internetProfile()["receive"].toBool();
+    if (loggedIn())
+        return accountReceiving();
+    return false;
+}
+bool InternetAccess::relayOnly() const
+{
+    if (enabled() || !loggedIn())
+        return store_.internetProfile()["relay"].toBool();
+    return accountRelay();
+}
+QString InternetAccess::id() const
+{
+    const auto legacy = store_.internetProfile()["id"].toString();
+    if (!legacy.isEmpty())
+        return legacy;
+    return loggedIn() ? accountDeviceId() : QString{};
+}
 QString InternetAccess::server() const { return store_.internetProfile()["url"].toString(); }
 QString InternetAccess::peerId(const QByteArray &key) const
 {
-    return store_.internetProfile()["peers"].toObject().value(hex(key)).toString();
+    const auto legacy = store_.internetProfile()["peers"].toObject().value(hex(key)).toString();
+    if (!legacy.isEmpty())
+        return legacy;
+    if (const auto device = accountDevice(key))
+        return device->id;
+    return {};
 }
 bool InternetAccess::available(const QByteArray &key) const
 {
-    return online_ && store_.peers().contains(key) && reachable_.contains(peerId(key));
+    const auto legacy = store_.internetProfile()["peers"].toObject().value(hex(key)).toString();
+    return online_ && store_.peers().contains(key) && !legacy.isEmpty() && reachable_.contains(legacy);
+}
+
+// ---- 账号状态与策略 ----
+bool InternetAccess::loggedIn() const
+{
+    const auto profile = store_.accountProfile();
+    return profile["loggedIn"].toBool() && !profile["accessToken"].toString().isEmpty() &&
+           validId(profile["deviceId"].toString());
+}
+QString InternetAccess::accountEmail() const { return store_.accountProfile()["email"].toString(); }
+QString InternetAccess::accountNickname() const { return store_.accountProfile()["nickname"].toString(); }
+QString InternetAccess::accountDeviceId() const { return store_.accountProfile()["deviceId"].toString(); }
+AccessMode InternetAccess::accessMode() const
+{
+    return accessModeFromString(store_.accountProfile()["accessMode"].toString());
+}
+bool InternetAccess::hasFixedPassword() const
+{
+    const auto stored = store_.accountProfile()["fixedPassword"].toObject();
+    return !stored["salt"].toString().isEmpty() && !stored["hash"].toString().isEmpty();
+}
+bool InternetAccess::accountReceiving() const
+{
+    const auto profile = store_.accountProfile();
+    return profile.contains("receiving") ? profile["receiving"].toBool() : false;
+}
+bool InternetAccess::accountRelay() const { return store_.accountProfile()["relay"].toBool(); }
+QString InternetAccess::accountAccessToken() const { return store_.accountProfile()["accessToken"].toString(); }
+QString InternetAccess::accountRefreshToken() const { return store_.accountProfile()["refreshToken"].toString(); }
+qint64 InternetAccess::accountAccessExpires() const
+{
+    return jsonInt64(store_.accountProfile()["accessExpires"]);
+}
+QList<AccountDevice> InternetAccess::accountDevices() const
+{
+    QList<AccountDevice> result;
+    const auto local = store_.publicKey();
+    for (const auto &device : accountDevices_) {
+        if (!local.isEmpty() && device.key == local)
+            continue;
+        result.append(device);
+    }
+    return result;
+}
+std::optional<AccountDevice> InternetAccess::accountDevice(const QByteArray &key) const
+{
+    if (key.size() != 32)
+        return std::nullopt;
+    for (const auto &device : accountDevices_)
+        if (device.key == key)
+            return device;
+    return std::nullopt;
+}
+bool InternetAccess::isAccountPeer(const QByteArray &key) const
+{
+    return loggedIn() && accountDevice(key).has_value();
+}
+bool InternetAccess::canDialInternet(const QByteArray &key) const
+{
+    if (available(key))
+        return true;
+    if (!loggedIn() || !accountOnline_)
+        return false;
+    const auto device = accountDevice(key);
+    return device && device->online && device->receiving && !device->self;
+}
+int InternetAccess::oneTimePasswordSecondsLeft() const
+{
+    if (oneTimePassword_.isEmpty())
+        return 0;
+    const auto remaining = oneTimeDeadline_.remainingTime();
+    if (remaining <= 0)
+        return 0;
+    return qBound(0, int((remaining + 999) / 1000), 300);
+}
+void InternetAccess::refreshOneTimePassword()
+{
+    // 立即换码必须保证新旧动态码不同，避免极小概率生成相同 6 位数字导致旧码仍可用。
+    const auto previous = oneTimePassword_;
+    QString next;
+    do {
+        next = sixDigitCode();
+    } while (next == previous);
+    oneTimePassword_ = next;
+    oneTimeDeadline_ = QDeadlineTimer(300000, Qt::PreciseTimer);
+    if (accessMode() == AccessMode::OneTimePassword) {
+        if (!oneTimeTimer_.isActive())
+            oneTimeTimer_.start();
+    } else {
+        oneTimeTimer_.stop();
+    }
+    emit changed();
+}
+void InternetAccess::syncOneTimePasswordMode()
+{
+    if (accessMode() == AccessMode::OneTimePassword) {
+        if (oneTimePassword_.isEmpty() || oneTimeDeadline_.remainingTime() <= 0) {
+            oneTimePassword_ = sixDigitCode();
+            oneTimeDeadline_ = QDeadlineTimer(300000, Qt::PreciseTimer);
+        }
+        if (!oneTimeTimer_.isActive())
+            oneTimeTimer_.start();
+    } else {
+        oneTimeTimer_.stop();
+        oneTimePassword_.clear();
+        oneTimeDeadline_ = QDeadlineTimer();
+    }
+}
+bool InternetAccess::verifyAccountSecret(const QString &mode, const QString &secret)
+{
+    if (mode == QStringLiteral("fixed_password")) {
+        const auto stored = store_.accountProfile()["fixedPassword"].toObject();
+        return DeviceStore::verifyLocalSecret(stored, secret);
+    }
+    if (mode == QStringLiteral("one_time_password")) {
+        if (oneTimePassword_.isEmpty() || oneTimePasswordSecondsLeft() <= 0)
+            return false;
+        const auto supplied = secret.toUtf8();
+        const auto expected = oneTimePassword_.toUtf8();
+        bool matched = supplied.size() == expected.size();
+        quint8 diff = 0;
+        const auto n = qMin(supplied.size(), expected.size());
+        for (qsizetype i = 0; i < n; ++i)
+            diff |= quint8(supplied[i] ^ expected[i]);
+        matched = matched && diff == 0;
+        if (matched)
+            refreshOneTimePassword();
+        return matched;
+    }
+    return false;
+}
+
+// ---- 账号异步操作 ----
+QString InternetAccess::requestId()
+{
+    return QStringLiteral("req-%1-%2")
+        .arg(++requestCounter_)
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+}
+void InternetAccess::sendEmailCode(const QString &email, const QString &purpose)
+{
+    loggingOut_ = false;
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.sendCode"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.sendCode"), QStringLiteral("sendCode"), {}, false});
+    if (!send({{"Op", "account.sendCode"}, {"Email", email}, {"Purpose", purpose}, {"ReqID", id}})) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.sendCode"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::registerAccount(const QString &email, const QString &password, const QString &code,
+                                     const QString &nickname)
+{
+    loggingOut_ = false;
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.register"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.register"), QStringLiteral("register"), {}, false});
+    const QJsonObject cmd{{"Op", "account.register"}, {"Email", email}, {"Password", password}, {"Code", code},
+                          {"Nickname", nickname}, {"Name", localDeviceName()},
+                          {"Platform", int(localOS())}, {"Key", encoded(store_.publicKey())}, {"ReqID", id}};
+    if (!send(cmd)) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.register"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::loginAccount(const QString &email, const QString &password)
+{
+    loggingOut_ = false;
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.login"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.login"), QStringLiteral("login"), {}, false});
+    const QJsonObject cmd{{"Op", "account.login"}, {"Email", email}, {"Password", password},
+                          {"Name", localDeviceName()}, {"Platform", int(localOS())},
+                          {"Key", encoded(store_.publicKey())}, {"ReqID", id}};
+    if (!send(cmd)) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.login"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::resetPassword(const QString &email, const QString &code, const QString &newPassword)
+{
+    loggingOut_ = false;
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.resetPassword"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.resetPassword"), QStringLiteral("reset"), {}, false});
+    const QJsonObject cmd{{"Op", "account.resetPassword"}, {"Email", email}, {"Code", code},
+                          {"NewPassword", newPassword}, {"ReqID", id}};
+    if (!send(cmd)) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.resetPassword"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::logoutAccount()
+{
+    const auto token = accountAccessToken();
+    const bool canRequest = process_ && process_->state() != QProcess::NotRunning && !token.isEmpty();
+    loggingOut_ = canRequest;
+    clearAccountSession(false, tr("账号已退出登录。"));
+    if (!canRequest) {
+        loggingOut_ = false;
+        if (process_ && process_->state() != QProcess::NotRunning)
+            send({{"Op", "disconnect"}});
+        emit accountActionFinished(QStringLiteral("account.logout"), true, {}, {});
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.logout"), QStringLiteral("logout"), {}, false});
+    if (!send({{"Op", "account.logout"}, {"AccessToken", token}, {"ReqID", id}})) {
+        pending_.remove(id);
+        loggingOut_ = false;
+        send({{"Op", "disconnect"}});
+        emit accountActionFinished(QStringLiteral("account.logout"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::refreshAccountDevices()
+{
+    if (!loggedIn()) {
+        emit accountActionFinished(QStringLiteral("account.devices"), false, QStringLiteral("invalid_token"),
+                                   tr("请先登录账号"));
+        return;
+    }
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.devices"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.devices"), QStringLiteral("devices"), {}, false});
+    if (!send({{"Op", "account.devices"}, {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.devices"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::renameAccountDevice(const QString &deviceId, const QString &newName)
+{
+    if (!loggedIn() || !validId(deviceId)) {
+        emit accountActionFinished(QStringLiteral("account.patchDevice"), false, QStringLiteral("invalid_request"),
+                                   tr("设备身份无效。"));
+        return;
+    }
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.patchDevice"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("rename"), deviceId, false});
+    if (!send({{"Op", "account.patchDevice"}, {"DeviceID", deviceId}, {"Name", newName},
+               {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.patchDevice"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::unbindAccountDevice(const QString &deviceId)
+{
+    if (!loggedIn() || !validId(deviceId)) {
+        emit accountActionFinished(QStringLiteral("account.deleteDevice"), false, QStringLiteral("invalid_request"),
+                                   tr("设备身份无效。"));
+        return;
+    }
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.deleteDevice"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.deleteDevice"), QStringLiteral("unbind"), deviceId, false});
+    if (!send({{"Op", "account.deleteDevice"}, {"DeviceID", deviceId},
+               {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.deleteDevice"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::setAccountAccessPolicy(bool receive, AccessMode mode,
+                                            const std::optional<QString> &newFixedPassword)
+{
+    auto profile = store_.accountProfile();
+    profile["receiving"] = receive;
+    profile["accessMode"] = accessModeToString(mode);
+    if (mode == AccessMode::FixedPassword && newFixedPassword && !newFixedPassword->isEmpty()) {
+        const auto hashed = DeviceStore::hashLocalSecret(*newFixedPassword);
+        if (hashed.isEmpty()) {
+            emit notice(tr("访问密码无效。"));
+            return;
+        }
+        profile["fixedPassword"] = hashed;
+    }
+    if (!saveAccount(profile))
+        return;
+    syncOneTimePasswordMode();
+    for (auto &device : accountDevices_) {
+        if (device.key == store_.publicKey() || device.id == accountDeviceId()) {
+            device.receiving = receive;
+            device.accessMode = mode;
+            device.self = true;
+        }
+    }
+    const auto modeText = accessModeToString(mode);
+    if (accountActive_ && process_ && process_->state() != QProcess::NotRunning)
+        settings();
+    if (loggedIn() && validId(accountDeviceId()) && ensureProcess()) {
+        const auto id = requestId();
+        pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("policy"), accountDeviceId(), false});
+        if (!send({{"Op", "account.patchDevice"}, {"DeviceID", accountDeviceId()}, {"Receiving", receive},
+                   {"AccessMode", modeText}, {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
+            pending_.remove(id);
+            emit notice(tr("无法同步访问策略。"));
+        }
+    }
+    emit changed();
+}
+void InternetAccess::setAccountRelayOnly(bool relay)
+{
+    auto profile = store_.accountProfile();
+    profile["relay"] = relay;
+    if (!saveAccount(profile))
+        return;
+    if (accountActive_ && process_ && process_->state() != QProcess::NotRunning)
+        settings();
+    emit changed();
+}
+
+// ---- 辅助进程与启动 ----
+bool InternetAccess::ensureProcess()
+{
+    if (process_ && process_->state() != QProcess::NotRunning)
+        return true;
+    if (process_) {
+        process_->disconnect(this);
+        process_->deleteLater();
+        process_ = nullptr;
+    }
+    return startProcess() != nullptr;
+}
+QProcess *InternetAccess::startProcess()
+{
+    auto *p = process_ = new QProcess(this);
+    p->setProgram(helper_);
+    p->setStandardErrorFile(QProcess::nullDevice());
+    buffer_.clear();
+    connect(p, &QProcess::readyReadStandardOutput, this, &InternetAccess::receive);
+    const auto failed = [this, p] {
+        if (p != process_)
+            return;
+        const bool account = loggedIn() && accountActive_;
+        shutdown();
+        emit notice(account ? tr("账号网络组件无法运行，请检查安装文件。")
+                            : tr("公网连接组件无法运行，请检查安装文件。"));
+    };
+    connect(p, &QProcess::errorOccurred, this, [failed](QProcess::ProcessError) { failed(); });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [failed] { failed(); });
+    p->start();
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("cloud.status"), QStringLiteral("cloud"), {}, false});
+    if (!send({{"Op", "cloud.status"}, {"ReqID", id}}))
+        pending_.remove(id);
+    return p;
 }
 void InternetAccess::startIfEnabled()
 {
-    if (process_ || !enabled() || store_.publicKey().size() != 32 || !validId(id()) ||
-        origin(server()).isEmpty() || store_.internetProfile()["hub"].toString().size() != 32)
+    if (process_)
+        return;
+    if (store_.publicKey().size() != 32)
+        return;
+    if (loggedIn()) {
+        const auto profile = store_.accountProfile();
+        if (validId(accountDeviceId()) && profile["hub"].toString().size() == 32 &&
+            !accountAccessToken().isEmpty()) {
+            ensureProcess();
+            startAccountConnection();
+            return;
+        }
+    }
+    if (!enabled() || !validId(id()) || origin(server()).isEmpty() ||
+        store_.internetProfile()["hub"].toString().size() != 32)
         return;
     launch(server());
+}
+void InternetAccess::startAccountConnection()
+{
+    if (!loggedIn() || accountAccessToken().isEmpty())
+        return;
+    if (!ensureProcess())
+        return;
+    if (refreshInFlight_)
+        return;
+    const auto expires = accountAccessExpires();
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    if (!accountRefreshToken().isEmpty() && (expires <= 0 || expires - now < 600)) {
+        refreshAccountForStart();
+        return;
+    }
+    sendStartAccount(store_.accountProfile());
+}
+void InternetAccess::refreshAccountForStart()
+{
+    requestRefresh(QStringLiteral("start"));
+}
+void InternetAccess::requestRefresh(const QString &kind)
+{
+    if (refreshInFlight_)
+        return;
+    const auto token = accountRefreshToken();
+    if (token.isEmpty() || !ensureProcess()) {
+        refreshInFlight_ = false;
+        clearAccountSession(true);
+        emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+        return;
+    }
+    refreshInFlight_ = true;
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.refresh"), kind, {}, false});
+    if (!send({{"Op", "account.refresh"}, {"RefreshToken", token}, {"ReqID", id}})) {
+        pending_.remove(id);
+        refreshInFlight_ = false;
+        clearAccountSession(true);
+        emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+    }
+}
+void InternetAccess::sendStartAccount(const QJsonObject &profile)
+{
+    if (!ensureProcess())
+        return;
+    const QJsonObject cmd{{"Op", "start"},
+                          {"ID", accountDeviceId()},
+                          {"Hub", profile["hub"]},
+                          {"Key", encoded(store_.publicKey())},
+                          {"Platform", int(localOS())},
+                          {"AccessToken", profile["accessToken"]},
+                          {"Receive", profile["receiving"].toBool()},
+                          {"Relay", profile["relay"].toBool()},
+                          {"AccessMode", accessModeToString(accessMode())}};
+    loggingOut_ = false;
+    accountActive_ = true;
+    starting_ = true;
+    accountOnline_ = false;
+    if (!send(cmd)) {
+        accountActive_ = false;
+        starting_ = false;
+        emit notice(tr("无法连接账号服务，请检查网络"));
+    }
+    emit changed();
 }
 bool InternetAccess::save(const QJsonObject &profile)
 {
@@ -122,12 +700,22 @@ bool InternetAccess::save(const QJsonObject &profile)
     emit notice(error);
     return false;
 }
+bool InternetAccess::saveAccount(const QJsonObject &profile)
+{
+    QString error;
+    syncingProfile_ = true;
+    const bool ok = store_.saveAccountProfile(profile, error);
+    syncingProfile_ = false;
+    if (!ok)
+        emit notice(error);
+    return ok;
+}
 void InternetAccess::enroll(QString address, QString code)
 {
     const auto url = origin(address);
     if (url.isEmpty() || store_.publicKey().size() != 32 || !kind_.isEmpty() || starting_)
         return emit notice(tr("请检查服务器地址和设备状态。"));
-    if (code.isEmpty() && server() == url && validId(id())) {
+    if (code.isEmpty() && server() == url && validId(store_.internetProfile()["id"].toString())) {
         auto profile = store_.internetProfile();
         profile["enabled"] = true;
         if (save(profile))
@@ -144,22 +732,9 @@ void InternetAccess::enroll(QString address, QString code)
 void InternetAccess::launch(const QString &url, const QString &code)
 {
     url_ = url;
-    auto *p = process_ = new QProcess(this);
-    p->setProgram(helper_);
-    p->setStandardErrorFile(QProcess::nullDevice());
     starting_ = true;
     online_ = false;
-    buffer_.clear();
-    connect(p, &QProcess::readyReadStandardOutput, this, &InternetAccess::receive);
-    const auto failed = [this, p] {
-        if (p != process_)
-            return;
-        shutdown();
-        emit notice(tr("公网连接组件无法运行，请检查安装文件。"));
-    };
-    connect(p, &QProcess::errorOccurred, this, [failed](QProcess::ProcessError) { failed(); });
-    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [failed] { failed(); });
-    p->start();
+    auto *p = startProcess();
     QJsonObject cmd{{"Op", "start"}, {"URL", url}, {"Platform", int(localOS())},
                     {"Key", encoded(store_.publicKey())}, {"Relay", relayOnly()}};
     if (code.isEmpty()) {
@@ -169,8 +744,11 @@ void InternetAccess::launch(const QString &url, const QString &code)
     } else {
         cmd["Code"] = code;
     }
-    if (!send(cmd)) {
-        failed();
+    if (!p || !send(cmd)) {
+        if (p && p == process_) {
+            shutdown();
+            emit notice(tr("公网连接组件无法运行，请检查安装文件。"));
+        }
         return;
     }
     emit changed();
@@ -194,16 +772,27 @@ void InternetAccess::setPolicy(bool receive, bool relay)
 void InternetAccess::disable()
 {
     auto profile = store_.internetProfile();
+    const auto legacyId = profile["id"].toString();
     profile["enabled"] = false;
     profile["receive"] = false;
+    if (loggedIn()) {
+        save(profile);
+        emit changed();
+        return;
+    }
     shutdown();
-    if (!id().isEmpty())
+    if (!legacyId.isEmpty())
         save(profile);
     emit changed();
 }
 void InternetAccess::shutdown()
 {
     online_ = starting_ = false;
+    accountOnline_ = false;
+    accountActive_ = false;
+    loggingOut_ = false;
+    refreshInFlight_ = false;
+    pending_.clear();
     reachable_.clear();
     clearOffer();
     stopCall(false);
@@ -224,12 +813,19 @@ void InternetAccess::shutdown()
 void InternetAccess::settings()
 {
     QJsonObject peers;
-    for (auto i = store_.peers().cbegin(); i != store_.peers().cend(); ++i) {
+    const auto &trusted = store_.peers();
+    for (auto i = trusted.cbegin(); i != trusted.cend(); ++i) {
         const auto value = peerId(i.key());
         if (validId(value))
             peers[value] = encoded(i.key());
     }
-    send({{"Op","settings"}, {"Peers", peers}, {"Receive", receiving()}, {"Relay", relayOnly()}});
+    const bool account = loggedIn() && (accountActive_ || accountOnline_);
+    if (account) {
+        send({{"Op", "settings"}, {"Peers", peers}, {"Receive", accountReceiving()},
+              {"Relay", accountRelay()}, {"AccessMode", accessModeToString(accessMode())}});
+    } else {
+        send({{"Op", "settings"}, {"Peers", peers}, {"Receive", receiving()}, {"Relay", relayOnly()}});
+    }
 }
 bool InternetAccess::send(const QJsonObject &cmd)
 {
@@ -266,6 +862,303 @@ void InternetAccess::receive()
             transport_->deliver(type, payload.sliced(16));
     }
 }
+void InternetAccess::finishAccountAction(const Pending &pending, bool ok, const QString &code,
+                                         const QString &message)
+{
+    emit accountActionFinished(pending.op, ok, code, message);
+    emit changed();
+}
+void InternetAccess::handleResponse(const QJsonObject &message)
+{
+    const auto reqId = message["ReqID"].toString();
+    if (!pending_.contains(reqId))
+        return;
+    const auto pending = pending_.take(reqId);
+    const bool ok = message["OK"].toBool();
+    const auto code = message["Code"].toString();
+    const auto text = message["Message"].toString();
+    const auto data = message["Data"];
+    if (pending.op == QStringLiteral("cloud.status")) {
+        cloudConfigured_ = ok && data.toObject().value("configured").toBool();
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.refresh")) {
+        refreshInFlight_ = false;
+        if (!ok) {
+            accountActionFinished(QStringLiteral("account.refresh"), false, code, text);
+            if (!pending.retried) {
+                clearAccountSession(true);
+                emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+            }
+            return;
+        }
+        cloudConfigured_ = true;
+        const auto refreshed = data.toObject();
+        if (!applyAuthResponse(refreshed)) {
+            accountActionFinished(QStringLiteral("account.refresh"), false, QStringLiteral("server_error"),
+                                  tr("账号服务响应异常"));
+            clearAccountSession(true);
+            emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+            return;
+        }
+        accountActionFinished(QStringLiteral("account.refresh"), true, {}, {});
+        if (pending.kind == QStringLiteral("revoked")) {
+            send({{"Op", "token.update"}, {"AccessToken", accountAccessToken()}});
+            if (accountActive_)
+                settings();
+        } else if (pending.kind == QStringLiteral("start")) {
+            sendStartAccount(store_.accountProfile());
+        }
+        return;
+    }
+    if (!ok) {
+        if (pending.op == QStringLiteral("account.logout")) {
+            accountActionFinished(pending.op, false, code, text);
+            if (process_ && process_->state() != QProcess::NotRunning)
+                send({{"Op", "disconnect"}});
+            return;
+        }
+        if (code == QStringLiteral("session_revoked")) {
+            accountActionFinished(pending.op, false, code, text);
+            clearAccountSession(true);
+            emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+            return;
+        }
+        accountActionFinished(pending.op, false, code, text);
+        return;
+    }
+    cloudConfigured_ = true;
+    if (pending.op == QStringLiteral("account.register") || pending.op == QStringLiteral("account.login")) {
+        const auto auth = data.toObject();
+        if (!applyAuthResponse(auth)) {
+            accountActionFinished(pending.op, false, QStringLiteral("server_error"),
+                                  tr("账号服务响应异常"));
+            return;
+        }
+        revokedRetryUsed_ = false;
+        refreshInFlight_ = false;
+        loggingOut_ = false;
+        if (process_ && process_->state() != QProcess::NotRunning)
+            send({{"Op", "disconnect"}});
+        accountActionFinished(pending.op, true, {}, {});
+        startAccountConnection();
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.logout")) {
+        accountActionFinished(pending.op, true, {}, {});
+        if (process_ && process_->state() != QProcess::NotRunning)
+            send({{"Op", "disconnect"}});
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.devices")) {
+        handleDevices(data);
+        accountActionFinished(pending.op, true, {}, {});
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.patchDevice")) {
+        const auto summary = data.toObject();
+        if (!summary.isEmpty()) {
+            const auto id = summary["id"].toString();
+            for (auto &device : accountDevices_) {
+                if (device.id != id)
+                    continue;
+                if (summary.contains("name"))
+                    device.name = summary["name"].toString();
+                if (summary.contains("receiving"))
+                    device.receiving = summary["receiving"].toBool();
+                if (summary.contains("access_mode"))
+                    device.accessMode = accessModeFromString(summary["access_mode"].toString());
+                if (summary.contains("online"))
+                    device.online = summary["online"].toBool();
+            }
+            if (id == accountDeviceId()) {
+                auto profile = store_.accountProfile();
+                if (summary.contains("name"))
+                    profile["deviceName"] = summary["name"].toString();
+                if (summary.contains("receiving"))
+                    profile["receiving"] = summary["receiving"].toBool();
+                if (summary.contains("access_mode"))
+                    profile["accessMode"] = summary["access_mode"].toString();
+                saveAccount(profile);
+            }
+        }
+        accountActionFinished(pending.op, true, {}, {});
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.deleteDevice")) {
+        const auto id = pending.deviceId;
+        accountDevices_.erase(std::remove_if(accountDevices_.begin(), accountDevices_.end(),
+                                             [&id](const AccountDevice &device) { return device.id == id; }),
+                              accountDevices_.end());
+        auto profile = store_.accountProfile();
+        auto known = profile["knownDeviceKeys"].toObject();
+        if (known.contains(id)) {
+            known.remove(id);
+            profile["knownDeviceKeys"] = known;
+            saveAccount(profile);
+        }
+        accountActionFinished(pending.op, true, {}, {});
+        emit changed();
+        return;
+    }
+    if (pending.op == QStringLiteral("account.sendCode") || pending.op == QStringLiteral("account.resetPassword")) {
+        accountActionFinished(pending.op, true, {}, {});
+        return;
+    }
+    accountActionFinished(pending.op, true, {}, {});
+    emit changed();
+}
+bool InternetAccess::applyAuthResponse(const QJsonObject &data)
+{
+    const auto user = data["user"].toObject();
+    const auto device = data["device"].toObject();
+    const auto accessToken = data["access_token"].toString();
+    const auto refreshToken = data["refresh_token"].toString();
+    if (accessToken.isEmpty() || refreshToken.isEmpty())
+        return false;
+    auto profile = store_.accountProfile();
+    profile["loggedIn"] = true;
+    profile["hub"] = data["hub"].toString();
+    profile["accessToken"] = accessToken;
+    profile["accessExpires"] = double(jsonInt64(data["access_expires"]));
+    profile["refreshToken"] = refreshToken;
+    profile["refreshExpires"] = double(jsonInt64(data["refresh_expires"]));
+    if (!user.isEmpty()) {
+        profile["userId"] = user["id"].toString();
+        profile["email"] = user["email"].toString();
+        profile["nickname"] = user["nickname"].toString();
+    }
+    if (!device.isEmpty()) {
+        profile["deviceId"] = device["id"].toString();
+        profile["deviceName"] = device["name"].toString();
+        if (device.contains("receiving"))
+            profile["receiving"] = device["receiving"].toBool();
+        if (device.contains("access_mode"))
+            profile["accessMode"] = device["access_mode"].toString();
+        profile["selfOs"] = device["os"].toInt();
+    }
+    if (!saveAccount(profile))
+        return false;
+    syncOneTimePasswordMode();
+    return true;
+}
+void InternetAccess::handleDevices(const QJsonValue &data)
+{
+    if (!loggedIn())
+        return;
+    updatingDevices_ = true;
+    struct Guard {
+        bool &flag;
+        ~Guard() { flag = false; }
+    } guard{updatingDevices_};
+    const auto array = deviceArray(data);
+    auto profile = store_.accountProfile();
+    auto known = profile["knownDeviceKeys"].toObject();
+    bool knownChanged = false;
+    QStringList warnings;
+    QList<AccountDevice> next;
+    for (const auto &value : array) {
+        const auto object = value.toObject();
+        AccountDevice device;
+        device.id = object["id"].toString();
+        device.key = decoded(object["pub"]);
+        device.name = object["name"].toString().trimmed();
+        device.os = deviceOs(object["os"].toInt());
+        device.online = object["online"].toBool();
+        device.receiving = object.contains("receiving") ? object["receiving"].toBool() : true;
+        device.accessMode = accessModeFromString(object["access_mode"].toString());
+        device.lastSeen = jsonInt64(object["last_seen"]);
+        if (!validId(device.id) || device.key.size() != 32)
+            continue;
+        if (device.name.isEmpty())
+            device.name = device.id;
+        const bool localKey = device.key == store_.publicKey();
+        const bool localId = device.id == accountDeviceId();
+        if (localId && !localKey) {
+            warnings.append(tr("本机设备公钥与账号记录不一致，已忽略该设备。"));
+            continue;
+        }
+        device.self = localKey || localId;
+        const auto keyHex = QString::fromLatin1(device.key.toHex());
+        const auto recorded = known.value(device.id).toString();
+        if (!recorded.isEmpty() && recorded != keyHex) {
+            warnings.append(tr("设备 %1 的公钥与已记录不一致，已拒绝静默连接。")
+                                .arg(device.name.isEmpty() ? device.id : device.name));
+            continue;
+        }
+        if (recorded.isEmpty()) {
+            known.insert(device.id, keyHex);
+            knownChanged = true;
+        }
+        next.append(device);
+    }
+    accountDevices_ = next;
+    bool selfChanged = false;
+    for (const auto &device : next) {
+        if (!device.self)
+            continue;
+        if (profile.value("receiving").toBool() != device.receiving) {
+            profile["receiving"] = device.receiving;
+            selfChanged = true;
+        }
+        if (profile.value("accessMode").toString() != accessModeToString(device.accessMode)) {
+            profile["accessMode"] = accessModeToString(device.accessMode);
+            selfChanged = true;
+        }
+    }
+    if (knownChanged) {
+        profile["knownDeviceKeys"] = known;
+        saveAccount(profile);
+    } else if (selfChanged) {
+        saveAccount(profile);
+    }
+    syncOneTimePasswordMode();
+    for (const auto &warning : warnings)
+        emit accountSecurityWarning(warning);
+    emit changed();
+}
+void InternetAccess::clearAccountSession(bool disconnectProcess, const QString &reason)
+{
+    accountOnline_ = false;
+    starting_ = false;
+    accountActive_ = false;
+    refreshInFlight_ = false;
+    revokedRetryUsed_ = false;
+    accountDevices_.clear();
+    if (!kind_.isEmpty() && request_.account)
+        stopCall(false);
+    if (desktopGuard_ && desktopGuard_->internet() && desktopGuard_->state() != DesktopSession::Idle)
+        desktopGuard_->stop(reason.isEmpty() ? tr("账号登录已失效，请重新登录") : reason);
+    auto profile = store_.accountProfile();
+    profile["loggedIn"] = false;
+    for (const auto *key : {"accessToken", "refreshToken", "accessExpires", "refreshExpires",
+                            "hub", "deviceId", "userId", "email", "nickname", "deviceName", "selfOs"})
+        profile.remove(QString::fromLatin1(key));
+    saveAccount(profile);
+    syncOneTimePasswordMode();
+    if (disconnectProcess && process_ && process_->state() != QProcess::NotRunning)
+        send({{"Op", "disconnect"}});
+    emit changed();
+}
+void InternetAccess::handleRevoked()
+{
+    if (!loggedIn())
+        return;
+    if (refreshInFlight_)
+        return;
+    if (revokedRetryUsed_) {
+        clearAccountSession(true);
+        emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+        return;
+    }
+    revokedRetryUsed_ = true;
+    requestRefresh(QStringLiteral("revoked"));
+}
 void InternetAccess::eventMessage(const QJsonObject &m)
 {
     const auto op = m["Op"].toString(), remote = m["ID"].toString(), reason = m["Message"].toString();
@@ -277,18 +1170,60 @@ void InternetAccess::eventMessage(const QJsonObject &m)
                   {"Signature", encoded(store_.sign("WWMM/wan/1/" + digest))}});
         return;
     }
+    if (op == "response") {
+        handleResponse(m);
+        return;
+    }
+    if (op == "devices") {
+        if (loggedIn())
+            handleDevices(m["Data"]);
+        return;
+    }
     if (op == "registered") {
         if (!validId(remote) || m["Hub"].toString().size() != 32 ||
             !save({{"id", remote}, {"hub", m["Hub"]}, {"url", url_}, {"receive", false},
                    {"relay", relayOnly()}, {"enabled", true}}))
             return shutdown();
     } else if (op == "online") {
+        if (loggedIn() && accountActive_ && remote == accountDeviceId()) {
+            if (m["Hub"].toString() != store_.accountProfile()["hub"].toString())
+                return shutdown();
+            accountOnline_ = true;
+            starting_ = false;
+            revokedRetryUsed_ = false;
+            settings();
+            emit changed();
+            return;
+        }
         if (id() != remote || !enabled() || store_.internetProfile()["hub"] != m["Hub"])
             return shutdown();
         online_ = true;
         starting_ = false;
         settings();
     } else if (op == "offline" || op == "error") {
+        if (loggingOut_) {
+            emit changed();
+            return;
+        }
+        const bool account = loggedIn() && accountActive_;
+        if (op == "error" && reason == "revoked" && account) {
+            handleRevoked();
+            emit changed();
+            return;
+        }
+        if (account) {
+            accountOnline_ = false;
+            starting_ = false;
+            if (op == "error") {
+                shutdown();
+                emit notice(tr("账号服务请求失败，请检查网络。"));
+                return;
+            }
+            emit notice(reason == "certificate" ? tr("无法验证服务器证书。请检查网络或联系管理员更新证书。")
+                        : tr("账号服务连接失败，请检查网络。"));
+            emit changed();
+            return;
+        }
         starting_ = online_ = false;
         reachable_.clear();
         clearOffer();
@@ -299,10 +1234,22 @@ void InternetAccess::eventMessage(const QJsonObject &m)
                     : reason == "revoked" ? tr("服务器已撤销本机的接入权限。")
                                           : tr("公网服务连接失败，请检查服务器地址和网络。"));
     } else if (op == "presence" && validId(remote)) {
-        if (m["Online"].toBool())
+        const bool isOnline = m["Online"].toBool();
+        if (isOnline)
             reachable_.insert(remote);
         else
             reachable_.remove(remote);
+        if (loggedIn()) {
+            bool altered = false;
+            for (auto &device : accountDevices_) {
+                if (device.id == remote && device.online != isOnline) {
+                    device.online = isOnline;
+                    altered = true;
+                }
+            }
+            if (altered)
+                emit changed();
+        }
     } else if (op == "invite" && sid.size() == 16) {
         return invite(m, sid);
     } else if (!kind_.isEmpty() && sid == request_.sessionId) {
@@ -325,15 +1272,39 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
     const auto remote = m["ID"].toString(), kind = m["Kind"].toString();
     const auto key = decoded(m["Key"]);
     auto deny = [this, sid] { send({{"Op", "stop"}, {"SID", hex(sid)}}); };
-    if (!receiving() || !online_ || !kind_.isEmpty() || !validId(remote) || remote == id() ||
-        key.size() != 32 || desktop_.state() != DesktopSession::Idle)
+    const auto selfId = loggedIn() ? accountDeviceId() : id();
+    if (!receiving() || !(online_ || accountOnline_) || !kind_.isEmpty() || !validId(remote) || remote == selfId ||
+        remote == id() || key.size() != 32 || desktop_.state() != DesktopSession::Idle)
         return deny();
-    ConnectionInfo info{ConnectionRoute::Negotiating, server(), remote, key, sid, {}, true, kind == "control"};
+    ConnectionInfo info;
+    info.route = ConnectionRoute::Negotiating;
+    info.service = server();
+    info.peerId = remote;
+    info.peerKey = key;
+    info.sessionId = sid;
+    info.host = true;
+    info.control = kind == "control";
+    info.platform = m["Platform"].toInt();
     if (kind == "pair") {
         if (secondsLeft() <= 0 || attempts_ < 1 || (!peerId(key).isEmpty() && peerId(key) != remote))
             return deny();
         --attempts_;
-    } else if ((kind != "control" && kind != "view") || peerId(key) != remote || !desktop_.beginInternet(info)) {
+    } else if (kind == "control" || kind == "view") {
+        const auto device = accountDevice(key);
+        if (loggedIn() && accountOnline_ && device && device->id == remote && !device->self) {
+            info.account = true;
+            info.peerName = device->name;
+            info.service = QStringLiteral("account");
+            if (info.platform != int(DesktopOS::macOS) && info.platform != int(DesktopOS::windows))
+                info.platform = int(device->os);
+        } else if (store_.peers().contains(key) && peerId(key) == remote) {
+            info.peerName = store_.peers().value(key);
+        } else {
+            return deny();
+        }
+        if (!desktop_.beginInternet(info))
+            return deny();
+    } else {
         return deny();
     }
     request_ = info;
@@ -352,31 +1323,76 @@ void InternetAccess::connected(const QJsonObject &m)
         (path != "relay" && (path != "direct" || pairing())) ||
         (request_.host && !receiving()))
         return stopCall(true);
+    const auto accountDeviceMatch = accountDevice(key);
+    if (!pairing()) {
+        const bool peerOk = request_.account
+            ? (accountDeviceMatch && accountDeviceMatch->id == request_.peerId && !accountDeviceMatch->self)
+            : (store_.peers().contains(key) && peerId(key) == request_.peerId);
+        if (!peerOk)
+            return stopCall(true);
+    }
     request_.route = path == "direct" ? ConnectionRoute::Direct : ConnectionRoute::Relay;
     request_.peerKey = key;
     request_.binding = binding;
     request_.platform = m["Platform"].toInt();
+    if (request_.peerName.isEmpty()) {
+        if (request_.account && accountDeviceMatch)
+            request_.peerName = accountDeviceMatch->name;
+        else
+            request_.peerName = store_.peers().value(key);
+    }
     auto *t = new SessionTransport(request_, [this, sid = request_.sessionId](quint8 type, const QByteArray &wire) {
         return request_.sessionId == sid && write(type, sid + wire);
     }, this);
     transport_ = t;
     if (pairing())
         startPair(t);
-    else if (peerId(key) != request_.peerId || !desktop_.attachInternet(t))
+    else if (!desktop_.attachInternet(t))
         stopCall(true);
 }
 bool InternetAccess::dial(const QByteArray &key, bool control, bool relay)
 {
+    if (kind_.isEmpty()) {
+        const auto device = accountDevice(key);
+        if (loggedIn() && accountOnline_ && device && device->online && device->receiving && !device->self) {
+            ConnectionInfo info;
+            info.route = ConnectionRoute::Negotiating;
+            info.service = QStringLiteral("account");
+            info.peerId = device->id;
+            info.peerKey = device->key;
+            info.sessionId = QUuid::createUuid().toRfc4122();
+            info.control = control;
+            info.platform = int(device->os);
+            info.account = true;
+            info.peerName = device->name;
+            if (!desktop_.beginInternet(info))
+                return false;
+            request_ = info;
+            kind_ = control ? QStringLiteral("control") : QStringLiteral("view");
+            if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", device->id}, {"Relay", relay},
+                       {"SID", hex(info.sessionId)}})) {
+                stopCall(true);
+                return false;
+            }
+            return true;
+        }
+    }
     const auto remote = peerId(key);
     if (!online_ || !kind_.isEmpty() || !validId(remote) || !store_.peers().contains(key))
         return false;
-    ConnectionInfo info{ConnectionRoute::Negotiating, server(), remote, key, QUuid::createUuid().toRfc4122(),
-                        {}, false, control};
+    ConnectionInfo info;
+    info.route = ConnectionRoute::Negotiating;
+    info.service = server();
+    info.peerId = remote;
+    info.peerKey = key;
+    info.sessionId = QUuid::createUuid().toRfc4122();
+    info.control = control;
+    info.peerName = store_.peers().value(key);
     if (!desktop_.beginInternet(info))
         return false;
     request_ = info;
     kind_ = control ? "control" : "view";
-    if (!send({{"Op","dial"}, {"Kind",kind_}, {"ID",remote}, {"Relay",relay}, {"SID",hex(info.sessionId)}})) {
+    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", remote}, {"Relay", relay}, {"SID", hex(info.sessionId)}})) {
         stopCall(true);
         return false;
     }
@@ -391,7 +1407,7 @@ void InternetAccess::stopCall(bool notify, bool lost)
     request_ = {};
     dialCode_.clear();
     if (notify)
-        send({{"Op","stop"}, {"SID",hex(sid)}, {"TransportLost",lost}});
+        send({{"Op", "stop"}, {"SID", hex(sid)}, {"TransportLost", lost}});
     if (auto *t = transport_.data()) {
         transport_.clear();
         t->finish(lost);
@@ -413,7 +1429,7 @@ void InternetAccess::clearOffer()
 {
     expireTimer_.stop();
     if (online_ && !code_.isEmpty())
-        send({{"Op","window"}, {"Open",false}});
+        send({{"Op", "window"}, {"Open", false}});
     code_.clear();
     attempts_ = 0;
 }
@@ -426,28 +1442,32 @@ void InternetAccess::cancelPair()
 }
 void InternetAccess::offer()
 {
-    if (!receiving() || !online_ || desktop_.state() != DesktopSession::Idle)
+    if (!receiving() || !(online_ || accountOnline_) || desktop_.state() != DesktopSession::Idle)
         return emit notice(tr("请先打开公网接收并结束当前桌面会话。"));
     cancelPair();
     code_ = QStringLiteral("%1").arg(QRandomGenerator::system()->bounded(100000000u), 8, 10, QChar('0'));
     expiry_ = QDeadlineTimer(120000, Qt::PreciseTimer);
     expireTimer_.start(120000);
     attempts_ = 5;
-    if (!send({{"Op","window"}, {"Open",true}}))
+    if (!send({{"Op", "window"}, {"Open", true}}))
         clearOffer();
     emit changed();
 }
 void InternetAccess::pair(const QString &peer, const QString &code)
 {
     const auto target = digits(peer), pass = digits(code);
-    if (!online_ || !kind_.isEmpty() || !validId(target) || target == id() || !validPairCode(pass) ||
-        desktop_.state() != DesktopSession::Idle)
+    if (!(online_ || accountOnline_) || !kind_.isEmpty() || !validId(target) || target == id() ||
+        !validPairCode(pass) || desktop_.state() != DesktopSession::Idle)
         return emit pairFinished(false, tr("请核对对方设备 ID 和 8 位配对码。"));
     clearOffer();
     dialCode_ = pass;
     kind_ = "pair";
-    request_ = {ConnectionRoute::Negotiating, server(), target, {}, QUuid::createUuid().toRfc4122()};
-    if (!send({{"Op","dial"}, {"Kind",kind_}, {"ID",target}, {"SID",hex(request_.sessionId)}}))
+    request_ = {};
+    request_.route = ConnectionRoute::Negotiating;
+    request_.service = server();
+    request_.peerId = target;
+    request_.sessionId = QUuid::createUuid().toRfc4122();
+    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", target}, {"SID", hex(request_.sessionId)}}))
         completePair(false, tr("公网连接失败。"));
     emit changed();
 }

@@ -2175,7 +2175,7 @@ class PairTest : public QObject
 #endif
         QStringList expectedSettings{
             localDeviceName(), "允许局域网发现本机", "允许跨网段和虚拟组网连接", {},
-            "公网访问…", "开机自动启动", "自动连接上次的设备",
+            "登录账号…", "按地址配对…", "开机自动启动", "自动连接上次的设备",
             "连接时自动开启剪贴板同步", "虚拟显示器",
         };
 #ifdef Q_OS_WIN
@@ -2554,16 +2554,16 @@ class PairTest : public QObject
         Discovery discovery(node.probe, node.store.publicKey(), node.name, [](QObject *p) { return new FakeDns(p); });
         DevicesPanel panel(node.probe, discovery, node.pairing, node.store);
         panel.show();
-        auto *manual = panel.findChild<QPushButton *>("manualPairButton");
+        auto *manual = panel.settingsMenu()->findChild<QAction *>("manualPairAction");
         auto *scope = panel.settingsMenu()->findChild<QAction *>("privateRoutedSetting");
         QVERIFY(manual && scope);
-        manual->click();
+        manual->trigger();
         QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("manualPairDialog"));
         QVERIFY(dialog && dialog->isVisible() && !dialog->isModal());
         verifyFixedDialogSize(*dialog, 440);
         QCOMPARE(dialog->headerIcon(), UnifiedDialog::Icon::None);
         const auto size = dialog->size();
-        manual->click();
+        manual->trigger();
         QCOMPARE(panel.findChildren<UnifiedDialog *>("manualPairDialog"), QList<UnifiedDialog *>{dialog.data()});
         auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");
         auto *code = dialog->findChild<QLineEdit *>("manualCodeInput");
@@ -2616,11 +2616,11 @@ class PairTest : public QObject
         Discovery discovery(client.probe, client.store.publicKey(), client.name, [](QObject *p) { return new FakeDns(p); });
         DevicesPanel panel(client.probe, discovery, client.pairing, client.store);
         panel.show();
-        auto *manual = panel.findChild<QPushButton *>("manualPairButton");
+        auto *manual = panel.settingsMenu()->findChild<QAction *>("manualPairAction");
         auto *devices = panel.findChild<QListWidget *>("deviceList");
         QVERIFY(manual && devices && devices->currentItem());
         QCOMPARE(devices->currentItem()->data(Qt::UserRole).toByteArray(), previous.store.publicKey());
-        manual->click();
+        manual->trigger();
         QPointer<UnifiedDialog> dialog(panel.findChild<UnifiedDialog *>("manualPairDialog"));
         QVERIFY(dialog && dialog->isVisible());
         auto *address = dialog->findChild<QLineEdit *>("manualAddressInput");

@@ -3,33 +3,298 @@
 #include "desktop_viewer.h"
 #include "desktop_controls.h"
 #include "internet_dialogs.h"
+#include <QAbstractButton>
+#include <QAction>
+#include <QCheckBox>
+#include <QDialog>
+#include <QFrame>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
+#include <QNetworkInterface>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
+#include <QScopeGuard>
+#include <QStackedWidget>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QUrl>
 #include <QVBoxLayout>
+#include <QtTest>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include "devices_panel.h"
-#include <QCheckBox>
-#include <QDialog>
-#include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
-#include <QPushButton>
-#include <QScopeGuard>
-#include <QJsonDocument>
-#include <QTemporaryDir>
-#include <QtTest>
 
 namespace wwmm {
+namespace {
+
+// 测试辅助进程同时提供旧版 --hub 与新版 --account-hub 两种内存服务端模式。
+QString networkTestHelper()
+{
+    auto helper = QCoreApplication::applicationDirPath() + "/wwmm-network-test";
+#ifdef Q_OS_WIN
+    helper += ".exe";
+#endif
+    return helper;
+}
+
+LanAddress loopbackLink()
+{
+    for (const auto &iface : QNetworkInterface::allInterfaces()) {
+        if (!iface.flags().testFlag(QNetworkInterface::IsLoopBack))
+            continue;
+        for (const auto &entry : iface.addressEntries()) {
+            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
+                continue;
+            QHostAddress address = entry.ip();
+            address.setScopeId({});
+            return {address, entry.prefixLength(), static_cast<unsigned>(iface.index()), iface.name()};
+        }
+    }
+    return {QHostAddress(QHostAddress::LocalHost), 8, 1, QStringLiteral("lo")};
+}
+
+QList<LanAddress> loopbackLinks()
+{
+    return {loopbackLink()};
+}
+
+// 内存 mDNS 后端，仅用于把局域网发现结果注入控制中心列表。
+class InternetFakeDns final : public DnsSdBackend
+{
+  public:
+    using DnsSdBackend::DnsSdBackend;
+    QList<Advertisement> advertisements;
+    void start(const QList<unsigned> &, const QList<Advertisement> &ads) override { advertisements = ads; }
+};
+
+void resolveLanPeer(Discovery &discovery, InternetFakeDns *bus, const LanAddress &link, const QByteArray &key,
+                    const QString &name, DesktopOS os = DesktopOS::macOS, quint16 port = defaultProbePort)
+{
+    if (!bus)
+        return;
+    const auto encodedName = QString::fromLatin1(name.toUtf8().toBase64(
+        QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    const ServiceFields fields{
+        {"v", "2"}, {"desk", "3"}, {"input", "1"}, {"office", "1"}, {"media", "13"}, {"adapt", "1"},
+        {"mackeys", "1"}, {"cursor", "1"}, {"cshape", "1"}, {"capslock", "1"}, {"qinit", "1"},
+        {"stopr", "1"}, {"rtt", "1"}, {"fps", "1"}, {"hevc", "0"},
+        {"pk", QString::fromLatin1(key.toHex())}, {"addr", link.address.toString()},
+        {"name", encodedName}, {"os", os == DesktopOS::windows ? QStringLiteral("Windows") : QStringLiteral("macOS")}};
+    emit bus->resolved(link.interfaceIndex, QStringLiteral("peer-one"), port, fields);
+}
+
+// 新版账号界面禁止出现服务器地址、IP 或 URL 文本及输入控件。
+bool containsAddressLike(const QWidget &root)
+{
+    static const QRegularExpression forbidden(QStringLiteral(
+        "(https?://|wss?://|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b|服务器地址|IP ?地址|端口)"));
+    QStringList texts;
+    for (auto *label : root.findChildren<QLabel *>()) {
+        texts << label->text() << label->accessibleName() << label->toolTip();
+    }
+    for (auto *button : root.findChildren<QAbstractButton *>()) {
+        texts << button->text() << button->accessibleName() << button->toolTip();
+    }
+    for (auto *input : root.findChildren<QLineEdit *>()) {
+        texts << input->text() << input->placeholderText() << input->accessibleName() << input->toolTip();
+    }
+    return std::any_of(texts.cbegin(), texts.cend(), [&](const QString &text) {
+        return !text.isEmpty() && forbidden.match(text).hasMatch();
+    });
+}
+
+
+// 使用项目自带的 BoringSSL 完成最小 HTTPS GET，按测试根 CA 与 IP 校验真实 TLS 1.3。
+bool httpsGet(const QUrl &url, const QByteArray &caDer, QByteArray &body, int &status, QString &error)
+{
+    const auto host = url.host();
+    const quint16 port = url.port(443);
+    const auto path = url.path(QUrl::FullyEncoded) +
+                      (url.hasQuery() ? QStringLiteral("?") + url.query(QUrl::FullyEncoded) : QString{});
+    QTcpSocket socket;
+    socket.connectToHost(host, port);
+    if (!socket.waitForConnected(5000)) {
+        error = QStringLiteral("TCP 连接失败：%1").arg(socket.errorString());
+        return false;
+    }
+    SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+    if (!ctx) {
+        error = QStringLiteral("创建 TLS 上下文失败");
+        return false;
+    }
+    const auto freeCtx = qScopeGuard([&] { SSL_CTX_free(ctx); });
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1) {
+        error = QStringLiteral("设置 TLS 1.3 失败");
+        return false;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    const unsigned char *der = reinterpret_cast<const unsigned char *>(caDer.constData());
+    X509 *ca = d2i_X509(nullptr, &der, caDer.size());
+    if (!ca) {
+        error = QStringLiteral("解析测试根证书失败");
+        return false;
+    }
+    const auto freeCa = qScopeGuard([&] { X509_free(ca); });
+    if (X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), ca) != 1) {
+        error = QStringLiteral("加载测试根证书失败");
+        return false;
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        error = QStringLiteral("创建 TLS 会话失败");
+        return false;
+    }
+    const auto freeSsl = qScopeGuard([&] { SSL_free(ssl); });
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, host.toLatin1().constData()) != 1) {
+        error = QStringLiteral("设置证书校验地址失败");
+        return false;
+    }
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *wbio = BIO_new(BIO_s_mem());
+    if (!rbio || !wbio) {
+        if (rbio)
+            BIO_free(rbio);
+        if (wbio)
+            BIO_free(wbio);
+        error = QStringLiteral("创建 TLS 缓冲失败");
+        return false;
+    }
+    SSL_set_bio(ssl, rbio, wbio);
+    SSL_set_connect_state(ssl);
+    auto formatError = [&](int result) {
+        const int code = SSL_get_error(ssl, result);
+        char text[256]{};
+        const unsigned long errorCode = ERR_get_error();
+        if (errorCode)
+            ERR_error_string_n(errorCode, text, sizeof(text));
+        error = QStringLiteral("TLS 错误 %1 %2").arg(code).arg(QString::fromLatin1(text));
+        return code;
+    };
+    auto flush = [&] {
+        int pending = BIO_pending(wbio);
+        while (pending > 0) {
+            char buffer[4096];
+            const int n = BIO_read(wbio, buffer, int(qMin<qsizetype>(pending, sizeof(buffer))));
+            if (n <= 0)
+                return false;
+            if (socket.write(buffer, n) != n)
+                return false;
+            pending -= n;
+        }
+        if (socket.bytesToWrite() > 0 && !socket.waitForBytesWritten(5000))
+            return false;
+        return true;
+    };
+    bool handshake = false, sent = false, closed = false;
+    QByteArray plain;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 10000) {
+        const auto wire = socket.readAll();
+        if (!wire.isEmpty() && BIO_write(rbio, wire.constData(), wire.size()) != wire.size()) {
+            error = QStringLiteral("写入 TLS 读缓冲失败");
+            return false;
+        }
+        if (!handshake) {
+            const int result = SSL_do_handshake(ssl);
+            if (result == 1) {
+                handshake = true;
+            } else {
+                const int code = formatError(result);
+                if (code != SSL_ERROR_WANT_READ && code != SSL_ERROR_WANT_WRITE)
+                    return false;
+            }
+        }
+        if (handshake && !sent) {
+            const auto hostHeader = port == 443 ? host : host + u':' + QString::number(port);
+            const QByteArray request = "GET " + path.toUtf8() + " HTTP/1.1\r\nHost: " + hostHeader.toLatin1() +
+                                       "\r\nConnection: close\r\n\r\n";
+            const int result = SSL_write(ssl, request.constData(), request.size());
+            if (result != request.size()) {
+                formatError(result);
+                return false;
+            }
+            sent = true;
+        }
+        if (!flush()) {
+            error = QStringLiteral("发送 TLS 数据失败");
+            return false;
+        }
+        if (handshake && sent) {
+            for (;;) {
+                char buffer[4096];
+                const int result = SSL_read(ssl, buffer, sizeof(buffer));
+                if (result > 0) {
+                    plain.append(buffer, result);
+                    continue;
+                }
+                const int code = SSL_get_error(ssl, result);
+                if (code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE)
+                    break;
+                if (code == SSL_ERROR_ZERO_RETURN || result == 0 ||
+                    (code == SSL_ERROR_SYSCALL && !plain.isEmpty())) {
+                    closed = true;
+                    break;
+                }
+                formatError(result);
+                return false;
+            }
+        }
+        if (closed)
+            break;
+        if (socket.state() != QAbstractSocket::ConnectedState) {
+            if (!plain.isEmpty())
+                break;
+            error = QStringLiteral("连接提前关闭：%1").arg(socket.errorString());
+            return false;
+        }
+        if (socket.bytesAvailable() == 0)
+            socket.waitForReadyRead(20);
+    }
+    if (!closed && plain.isEmpty()) {
+        error = QStringLiteral("读取 HTTPS 响应超时");
+        return false;
+    }
+    const int headerEnd = plain.indexOf("\r\n\r\n");
+    if (headerEnd < 0) {
+        error = QStringLiteral("HTTPS 响应头无效");
+        return false;
+    }
+    const auto lines = plain.left(headerEnd).split('\n');
+    bool ok = false;
+    status = lines.isEmpty() ? 0 : lines.first().trimmed().split(' ').value(1).toInt(&ok);
+    if (!ok) {
+        error = QStringLiteral("HTTPS 状态行无效");
+        return false;
+    }
+    body = plain.mid(headerEnd + 4);
+    return true;
+}
+
+} // 匿名命名空间
+
 class InternetTest : public QObject {
     Q_OBJECT
     struct Device {
         QTemporaryDir dir;
         QByteArray vault;
+        QList<LanAddress> links;
         DeviceStore store{dir.path(), {
             [this](QByteArray &value, QString &) { value = vault; return true; },
             [this](const QByteArray &value, QString &) { vault = value; return true; }}};
-        LanProbe probe{[] { return QList<LanAddress>{}; }, 0};
+        LanProbe probe{[this] { return links; }, 0};
         DesktopSession desktop{probe, store, [](QString &) { return true; }, nullptr,
                                [] { return VideoCodecCapabilities{}; }};
         InternetAccess internet{store, desktop};
@@ -80,85 +345,284 @@ private slots:
                 QVERIFY(w.grab().save(path + (dark ? "/dark-" : "/light-") + name + ".png"));
         };
         Device a;
-        Discovery discovery(a.probe, a.store.publicKey(), "Office");
+        a.links = loopbackLinks();
+        InternetFakeDns *bus = nullptr;
+        Discovery discovery(a.probe, a.store.publicKey(), "Office",
+                            [&](QObject *parent) { return bus = new InternetFakeDns(parent); });
         Pairing pairing(a.probe, a.store, "Office");
         DevicesPanel panel(a.probe, discovery, pairing, a.store);
         panel.resize(560, 380);
         panel.show();
         auto *net = panel.findChild<InternetAccess *>();
-        auto *entry = panel.findChild<QAction *>("internetSettings");
-        auto *join = panel.findChild<QPushButton *>("internetPairButton");
-        QVERIFY(net && entry && join && !join->isVisible());
-        entry->trigger();
-        auto *settings = panel.findChild<QDialog *>("internetSettingsDialog");
-        QVERIFY(settings && settings->isVisible());
-        preview(*settings, "disabled");
-        settings->findChild<QCheckBox *>("internetEnable")->click();
-        preview(*settings, "setup");
-        auto *token = settings->findChild<QLineEdit *>("internetEnrollment");
-        QVERIFY(token && token->isVisibleTo(settings));
-        QVERIFY(token->visibleRegion().boundingRect().height() == token->height());
-        QVERIFY(settings->findChild<QLineEdit *>("internetServer")->isVisible());
-        settings->reject();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        // 在启动检查完成后模拟已登记的显示状态，界面用例不依赖公网、DNS 或外部证书。
-        const QByteArray key(32, 'k');
-        QString error;
-        QVERIFY(a.store.saveInternetProfile({{"enabled",true},{"receive",false},{"url","https://example.invalid"},
-                  {"id","742001938125"},{"hub",QString(32, 'a')}}, error));
-        QVERIFY(a.store.rememberInternet(key, "Studio-Mac", "483100222333", true, error));
-        QVERIFY(a.store.rememberInternet(key, "Studio-Mac", "483100222333", false, error));
-        net->online_ = true;
-        net->reachable_.insert("483100222333");
-        emit net->changed();
-        QTRY_VERIFY(join->isVisible());
+        auto *accountButton = panel.findChild<QPushButton *>("accountButton");
+        QVERIFY(net && accountButton);
+        QVERIFY(accountButton->isVisible());
+        QCOMPARE(accountButton->text(), QStringLiteral("登录账号"));
+        QVERIFY(!panel.findChild<QPushButton *>("internetPairButton"));
+        auto *settingsMenu = panel.settingsMenu();
+        auto *manualPair = panel.findChild<QAction *>("manualPairAction");
+        auto *accountSettings = panel.findChild<QAction *>("internetSettings");
+        QVERIFY(settingsMenu && manualPair && accountSettings);
+        QVERIFY(settingsMenu->actions().contains(manualPair));
+        QVERIFY(settingsMenu->actions().contains(accountSettings));
+        QCOMPARE(manualPair->text(), QStringLiteral("按地址配对…"));
+        QCOMPARE(accountSettings->text(), QStringLiteral("登录账号…"));
+        QVERIFY(!net->loggedIn());
+
+        // 未登录时局域网发现的设备仍然正常展示在可控设备列表中。
+        const QByteArray lanPeerKey(32, 'p');
+        resolveLanPeer(discovery, bus, a.links.first(), lanPeerKey, QStringLiteral("办公室-同事"));
         auto *list = panel.findChild<QListWidget *>();
         QTRY_VERIFY(list && list->count() == 1);
-        QVERIFY(list->item(0)->data(Qt::AccessibleTextRole).toString().contains("公网可用"));
-        preview(panel, "home");
+        auto *lanItem = list->item(0);
+        QCOMPARE(lanItem->data(Qt::UserRole).toByteArray(), lanPeerKey);
+        QCOMPARE(lanItem->text(), QStringLiteral("办公室-同事"));
+        QVERIFY(lanItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("待配对")));
+        QVERIFY(list->isVisible());
+        preview(panel, "logged-out");
+
+        // 点击顶栏账号按钮打开认证弹窗，验证登录、注册、重置密码三个标签页。
+        accountButton->click();
+        auto *auth = panel.findChild<QDialog *>("accountAuthDialog");
+        QVERIFY(auth);
+        QTRY_VERIFY(auth->isVisible());
+        preview(*auth, "auth-login");
+        auto *stack = auth->findChild<QStackedWidget *>("accountAuthStack");
+        QVERIFY(stack);
+        QCOMPARE(stack->currentIndex(), 0);
+        QVERIFY(auth->findChild<QWidget *>("accountLoginTab")->isVisible());
+        QVERIFY(auth->findChild<QLineEdit *>("accountEmailInput"));
+        QVERIFY(auth->findChild<QLineEdit *>("accountPasswordInput"));
+        auto *toRegister = auth->findChild<QPushButton *>("accountToRegisterButton");
+        QVERIFY(toRegister && toRegister->isVisible());
+        toRegister->click();
+        QTRY_COMPARE(stack->currentIndex(), 1);
+        QVERIFY(auth->findChild<QWidget *>("accountRegisterTab")->isVisible());
+        QVERIFY(auth->findChild<QLineEdit *>("registerEmailInput"));
+        QVERIFY(auth->findChild<QLineEdit *>("registerCodeInput"));
+        QVERIFY(auth->findChild<QPushButton *>("registerSendCodeButton"));
+        preview(*auth, "auth-register");
+        auto *toLogin = auth->findChild<QPushButton *>("accountToLoginButton");
+        QVERIFY(toLogin && toLogin->isVisible());
+        toLogin->click();
+        QTRY_COMPARE(stack->currentIndex(), 0);
+        auto *forgot = auth->findChild<QPushButton *>("accountForgotButton");
+        QVERIFY(forgot && forgot->isVisible());
+        forgot->click();
+        QTRY_COMPARE(stack->currentIndex(), 2);
+        QVERIFY(auth->findChild<QWidget *>("accountResetTab")->isVisible());
+        QVERIFY(auth->findChild<QLineEdit *>("resetEmailInput"));
+        QVERIFY(auth->findChild<QLineEdit *>("resetCodeInput"));
+        QVERIFY(auth->findChild<QLineEdit *>("resetPasswordInput"));
+        QVERIFY(auth->findChild<QLabel *>("accountResetWarningLabel")->isVisible());
+        preview(*auth, "auth-reset");
+        // 认证弹窗只能包含邮箱、密码、验证码与昵称输入，不得出现服务器地址或 IP 字段。
+        QVERIFY2(!containsAddressLike(*auth), "认证弹窗不应展示服务器地址或 IP 文案");
+        const QStringList allowedInputs{
+            "accountEmailInput", "accountPasswordInput", "registerEmailInput", "registerCodeInput",
+            "registerPasswordInput", "registerNicknameInput", "resetEmailInput", "resetCodeInput",
+            "resetPasswordInput"};
+        const auto authInputs = auth->findChildren<QLineEdit *>();
+        QVERIFY(!authInputs.isEmpty());
+        for (auto *input : authInputs)
+            QVERIFY2(allowedInputs.contains(input->objectName()), qPrintable(input->objectName()));
+        QVERIFY(!auth->findChild<QLineEdit *>("internetServer"));
+        auth->findChild<QPushButton *>("accountAuthCancel")->click();
+        QTRY_VERIFY(!auth->isVisible());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        // 构造并注入同账号设备列表：本机公钥自动过滤、与局域网同公钥严格去重合并。
+        const auto localKey = a.store.publicKey();
+        const QString localId = QStringLiteral("100000000001");
+        const QString mergedId = QStringLiteral("200000000002");
+        const QString remoteId = QStringLiteral("200000000003");
+        const QString controlId = QStringLiteral("200000000004");
+        const QString offlineId = QStringLiteral("200000000005");
+        const QByteArray remoteKey(32, 'r');
+        const QByteArray controlKey(32, 'c');
+        const QByteArray offlineKey(32, 'f');
+        QString error;
+        QJsonObject profile{
+            {"loggedIn", true}, {"accessToken", QStringLiteral("ui-test-token")}, {"deviceId", localId},
+            {"userId", QStringLiteral("user-1")}, {"email", QStringLiteral("tester@example.com")},
+            {"nickname", QStringLiteral("测试账号")}, {"receiving", true},
+            {"accessMode", QStringLiteral("direct")}, {"relay", false}};
+        QVERIFY(a.store.saveAccountProfile(profile, error));
+        QVERIFY(net->loggedIn());
+        const auto encodeKey = [](const QByteArray &key) { return QString::fromLatin1(key.toBase64()); };
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        const QJsonArray devices{
+            QJsonObject{{"id", localId}, {"pub", encodeKey(localKey)}, {"name", QStringLiteral("本机")},
+                        {"os", int(localOS())}, {"online", true}, {"receiving", true},
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", true}},
+            QJsonObject{{"id", mergedId}, {"pub", encodeKey(lanPeerKey)}, {"name", QStringLiteral("工作室-Mac")},
+                        {"os", int(localOS())}, {"online", true}, {"receiving", true},
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", false}},
+            QJsonObject{{"id", remoteId}, {"pub", encodeKey(remoteKey)}, {"name", QStringLiteral("家里-PC")},
+                        {"os", int(DesktopOS::windows)}, {"online", true}, {"receiving", true},
+                        {"access_mode", QStringLiteral("one_time_password")}, {"last_seen", now}, {"self", false}},
+            QJsonObject{{"id", controlId}, {"pub", encodeKey(controlKey)}, {"name", QStringLiteral("仅主控设备")},
+                        {"os", int(localOS())}, {"online", true}, {"receiving", false},
+                        {"access_mode", QStringLiteral("fixed_password")}, {"last_seen", now}, {"self", false}},
+            QJsonObject{{"id", offlineId}, {"pub", encodeKey(offlineKey)}, {"name", QStringLiteral("离线-Mac")},
+                        {"os", int(localOS())}, {"online", false}, {"receiving", true},
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now - 3600}, {"self", false}}};
+        net->handleDevices(devices);
+        net->accountOnline_ = true;
+        emit net->changed();
+        QTRY_VERIFY(list->count() == 4);
+        QSet<QByteArray> keys;
+        for (int i = 0; i < list->count(); ++i)
+            keys.insert(list->item(i)->data(Qt::UserRole).toByteArray());
+        QCOMPARE(keys.size(), 4);
+        QVERIFY(keys.contains(lanPeerKey) && keys.contains(remoteKey) && keys.contains(controlKey) &&
+                keys.contains(offlineKey));
+        QVERIFY(!keys.contains(localKey));
+        auto itemFor = [&](const QByteArray &key) -> QListWidgetItem * {
+            for (int i = 0; i < list->count(); ++i)
+                if (list->item(i)->data(Qt::UserRole).toByteArray() == key)
+                    return list->item(i);
+            return nullptr;
+        };
+        auto *mergedItem = itemFor(lanPeerKey);
+        auto *remoteItem = itemFor(remoteKey);
+        auto *controlItem = itemFor(controlKey);
+        auto *offlineItem = itemFor(offlineKey);
+        QVERIFY(mergedItem && remoteItem && controlItem && offlineItem);
+        const auto mergedText = mergedItem->data(Qt::AccessibleTextRole).toString();
+        QVERIFY2(mergedText.contains(QStringLiteral("局域网")), qPrintable(mergedText));
+        QVERIFY2(mergedText.contains(QStringLiteral("账号同机")), qPrintable(mergedText));
+        QVERIFY2(mergedText.contains(QStringLiteral("免密码")), qPrintable(mergedText));
+        QVERIFY(remoteItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("远程在线")));
+        QVERIFY(remoteItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("动态密码")));
+        QVERIFY(controlItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("仅主控")));
+        QVERIFY(controlItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("安全密码")));
+        QVERIFY(offlineItem->data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("离线")));
+        preview(panel, "logged-in");
+
+        // 同账号局域网设备未经过手工配对，选中后也应可直接查看和控制。
+        QVERIFY(!a.store.peers().persisted().contains(lanPeerKey));
+        list->setCurrentItem(mergedItem);
+        auto *viewAction = panel.findChild<QAction *>("viewDesktop");
+        auto *controlAction = panel.findChild<QAction *>("controlDesktop");
+        QVERIFY(viewAction && controlAction);
+        QTRY_VERIFY(viewAction->isEnabled() && controlAction->isEnabled());
+        QVERIFY(!panel.findChild<QPushButton *>("pairButton")->isVisible());
+
+        // 最小窗口 420 × 260：顶栏按钮全部在窗口内且互不重叠，底栏可见且不撑破尺寸。
         panel.resize(420, 260);
-        preview(panel, "mini");
-        if (panel.width() > 420) {
-            for (auto *w : panel.findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
-                if (w->isVisible() && !w->isWindow())
-                    qWarning() << w->metaObject()->className() << w->objectName() << w->minimumSizeHint() << w->geometry();
-        }
-        QCOMPARE(panel.size(), QSize(420,260));
-        const auto *toolbar = join->parentWidget();
-        const auto buttons = toolbar->findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly);
-        for (auto *button : buttons) {
+        preview(panel, "logged-in-mini");
+        QTRY_COMPARE(panel.size(), QSize(420, 260));
+        auto *toolbar = accountButton->parentWidget();
+        QVERIFY(toolbar && accountButton->isVisible());
+        bool sawAccountButton = false;
+        const auto toolbarButtons = toolbar->findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly);
+        for (auto *button : toolbarButtons) {
             if (!button->isVisible())
                 continue;
-            QVERIFY2(panel.rect().contains(QRect(button->mapTo(&panel, QPoint()), button->size())),
-                     qPrintable(button->objectName()));
-            for (auto *other : buttons)
-                if (other != button && other->isVisible())
-                    QVERIFY2(!button->geometry().intersects(other->geometry()), qPrintable(button->objectName()));
+            if (button == accountButton)
+                sawAccountButton = true;
+            const QRect rect(button->mapTo(&panel, QPoint()), button->size());
+            QVERIFY2(panel.rect().contains(rect), qPrintable(button->objectName()));
+            for (auto *other : toolbarButtons) {
+                if (other == button || !other->isVisible())
+                    continue;
+                QVERIFY2(!button->geometry().intersects(other->geometry()),
+                         qPrintable(button->objectName() + QStringLiteral(" 与 ") + other->objectName()));
+            }
         }
-        entry->trigger();
-        settings = panel.findChild<QDialog *>("internetSettingsDialog");
-        QVERIFY(settings && settings->isVisible());
-        preview(*settings, "online");
-        settings->findChild<QPushButton *>("internetRoute1")->click();
-        QVERIFY(net->relayOnly() && !net->receiving());
-        settings->findChild<QPushButton *>("internetApply")->click();
-        join->click();
-        auto *p = panel.findChild<QDialog *>("internetPairDialog");
-        QVERIFY(p && p->isVisible());
-        preview(*p, "join");
-        auto *apply = p->findChild<QPushButton *>("internetPairApply");
-        QVERIFY(apply && !apply->isEnabled());
-        p->findChild<QLineEdit *>("internetTarget")->setText("483 100 222 333");
-        p->findChild<QLineEdit *>("internetPairCode")->setText("2222 3333");
-        QVERIFY(apply->isEnabled());
-        p->findChild<QPushButton *>("internetPairTab1")->click();
-        QCOMPARE(apply->text(), QStringLiteral("前往设置"));
-        preview(*p, "receive-off");
-        QSignalSpy closed(p, &QDialog::finished);
-        net->online_ = false;
-        emit net->changed();
-        QCOMPARE(closed.count(), 1);
-        QVERIFY(!net->process_);
+        QVERIFY(sawAccountButton);
+        auto *footerBar = panel.findChild<QWidget *>("accountFooterBar");
+        QVERIFY(footerBar && footerBar->isVisible());
+        const QRect footerRect(footerBar->mapTo(&panel, QPoint()), footerBar->size());
+        QVERIFY(panel.rect().contains(footerRect));
+        QCOMPARE(panel.size(), QSize(420, 260));
+        auto *footerRight = panel.findChild<QLabel *>("accountFooterRight");
+        QVERIFY(footerRight && footerRight->text().contains(QStringLiteral("同机已自动去重")));
+
+        // 切换到一次性动态密码模式，验证账号菜单中的快捷卡与连接策略切换。
+        profile = a.store.accountProfile();
+        profile["receiving"] = true;
+        profile["accessMode"] = QStringLiteral("one_time_password");
+        QVERIFY(a.store.saveAccountProfile(profile, error));
+        QTRY_VERIFY(QRegularExpression(QStringLiteral("^[0-9]{6}$")).match(net->oneTimePassword()).hasMatch());
+        accountButton->click();
+        auto *popup = panel.findChild<QWidget *>("accountMenuPopup");
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->isVisible());
+        QVERIFY2(!containsAddressLike(*popup), "账号菜单不应展示服务器地址、IP 或 URL");
+        preview(*popup, "account-menu");
+        auto *quickCard = popup->findChild<QWidget *>("accountMenuOneTimeCard");
+        auto *quickCode = popup->findChild<QLabel *>("accountMenuOneTimeCode");
+        QVERIFY(quickCard && quickCard->isVisible());
+        QVERIFY(quickCode && quickCode->isVisible());
+        QCOMPARE(quickCode->text(), net->oneTimePassword());
+        auto *directRoute = popup->findChild<QPushButton *>("accountRouteDirectButton");
+        auto *relayRoute = popup->findChild<QPushButton *>("accountRouteRelayButton");
+        QVERIFY(directRoute && relayRoute);
+        QVERIFY(directRoute->isChecked() && !relayRoute->isChecked());
+        relayRoute->click();
+        QTRY_VERIFY(net->relayOnly());
+        QVERIFY(relayRoute->isChecked() && !directRoute->isChecked());
+        directRoute->click();
+        QTRY_VERIFY(!net->relayOnly());
+        QVERIFY(directRoute->isChecked() && !relayRoute->isChecked());
+        popup->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        // 访问验证设置弹窗：三模式切换与立即换码。
+        accountSettings->trigger();
+        auto *modeDialog = panel.findChild<QDialog *>("accountAccessModeDialog");
+        QVERIFY(modeDialog);
+        QTRY_VERIFY(modeDialog->isVisible());
+        QVERIFY2(!containsAddressLike(*modeDialog), "访问验证弹窗不应展示服务器地址或 IP");
+        auto *allowSwitch = modeDialog->findChild<QCheckBox *>("accountAllowControlSwitch");
+        QVERIFY(allowSwitch && allowSwitch->isChecked());
+        auto *directRadio = modeDialog->findChild<QRadioButton *>("modeDirectRadio");
+        auto *fixedRadio = modeDialog->findChild<QRadioButton *>("modeFixedRadio");
+        auto *oneTimeRadio = modeDialog->findChild<QRadioButton *>("modeOneTimeRadio");
+        QVERIFY(directRadio && fixedRadio && oneTimeRadio);
+        QVERIFY(oneTimeRadio->isChecked());
+        auto *oneTimeFields = modeDialog->findChild<QWidget *>("oneTimePasswordFields");
+        auto *fixedFields = modeDialog->findChild<QWidget *>("fixedPasswordFields");
+        auto *codeLabel = modeDialog->findChild<QLabel *>("oneTimeCodeLabel");
+        QVERIFY(oneTimeFields && fixedFields && codeLabel);
+        QVERIFY(oneTimeFields->isVisible());
+        QCOMPARE(codeLabel->text(), net->oneTimePassword());
+        const auto beforeRefresh = net->oneTimePassword();
+        auto *refreshOneTime = modeDialog->findChild<QPushButton *>("refreshOneTimeCodeButton");
+        QVERIFY(refreshOneTime && refreshOneTime->isVisible());
+        refreshOneTime->click();
+        QTRY_VERIFY(net->oneTimePassword() != beforeRefresh);
+        QTRY_COMPARE(codeLabel->text(), net->oneTimePassword());
+        fixedRadio->click();
+        QTRY_VERIFY(fixedFields->isVisible());
+        QVERIFY(!oneTimeFields->isVisible());
+        directRadio->click();
+        QTRY_VERIFY(!fixedFields->isVisible());
+        QVERIFY(!oneTimeFields->isVisible());
+        oneTimeRadio->click();
+        QTRY_VERIFY(oneTimeFields->isVisible());
+        QVERIFY(!fixedFields->isVisible());
+        preview(*modeDialog, "access-mode");
+        modeDialog->findChild<QPushButton *>("cancelAccessModeButton")->click();
+        QTRY_VERIFY(!modeDialog->isVisible());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        // 账号设备管理弹窗列表渲染（本机与四台同账号设备）。
+        net->helper_ = networkTestHelper();
+        openAccountDevicesDialog(&panel, *net);
+        auto *devicesDialog = panel.findChild<QDialog *>("accountDevicesDialog");
+        QVERIFY(devicesDialog);
+        QTRY_VERIFY(devicesDialog->isVisible());
+        QTRY_VERIFY(devicesDialog->findChildren<QFrame *>("accountDeviceCard").size() == 5);
+        QVERIFY2(!containsAddressLike(*devicesDialog), "账号设备管理弹窗不应展示服务器地址或 IP");
+        preview(*devicesDialog, "account-devices");
+        devicesDialog->findChild<QPushButton *>("closeAccountDevicesDialog")->click();
+        QTRY_VERIFY(!devicesDialog->isVisible());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        // 保留查看器路径徽标与断线恢复界面的既有回归覆盖。
         DesktopViewer viewer(nullptr, true, true);
         viewer.resize(960, 600);
         viewer.show();
@@ -167,21 +631,22 @@ private slots:
         stats.route.peerId = "483100222333";
         viewer.setConnectionStats(stats);
         auto *badge = viewer.findChild<QLabel *>("internetRoute");
-        QVERIFY(badge && badge->isVisible() && badge->text().contains("P2P"));
+        QVERIFY(badge && badge->isVisible());
+        QVERIFY(badge->text().contains(QStringLiteral("互联网 · P2P 直连")));
         stats.route.route = ConnectionRoute::Relay;
         viewer.setConnectionStats(stats);
-        QVERIFY(badge->text().contains("中继"));
+        QVERIFY(badge->text().contains(QStringLiteral("互联网 · 加密中继")));
+        QVERIFY(!badge->text().contains(QStringLiteral("127.0.0.1")));
         viewer.showInternetInterrupted("直连已中断，正在切换到中继", "已暂停键鼠输入。中继接通后，需要对方重新确认。", true);
         preview(viewer, "recovery");
         auto *card = viewer.findChild<QWidget *>("internetRecoveryCard");
         QVERIFY(card && qAbs(card->mapTo(&viewer, card->rect().center()).x() - viewer.rect().center().x()) <= 1);
-        QCOMPARE(viewer.size(), QSize(960,600));
+        QCOMPARE(viewer.size(), QSize(960, 600));
         QSignalSpy cancel(&viewer, &DesktopViewer::cancelRecoveryRequested);
         viewer.findChild<QPushButton *>("cancelRecovery")->click();
         QCOMPARE(cancel.size(), 1);
         viewer.showInternetInterrupted("已取消重连", "再次连接需要对方重新确认。", false, true);
         QVERIFY(viewer.findChild<QPushButton *>("retryInternet")->isVisible());
-        net->disable();
     }
 
     void endToEnd_data()
@@ -194,10 +659,7 @@ private slots:
     void endToEnd()
     {
         QFETCH(bool, relay);
-        auto helper = QCoreApplication::applicationDirPath() + "/wwmm-network-test";
-#ifdef Q_OS_WIN
-        helper += ".exe";
-#endif
+        auto helper = networkTestHelper();
         QProcess hub;
         const auto stopHub = qScopeGuard([&] {
             if (hub.state() != QProcess::NotRunning) {
@@ -288,6 +750,7 @@ private slots:
         showInternetWaiting(&window, a.desktop);
         auto *waiting = window.findChild<QDialog *>("internetWaiting");
         QVERIFY(waiting && waiting->isVisible());
+        QVERIFY2(!containsAddressLike(*waiting), "等待确认弹窗不应展示服务器地址或 IP");
         deny->click();
         QTRY_COMPARE(a.desktop.state(), DesktopSession::Idle);
         QCOMPARE(frames.count(), 0);
@@ -410,6 +873,332 @@ private slots:
         client.disable();
         QVERIFY(!client.online());
         QVERIFY(a.store.peers().contains(second));
+        hub.closeWriteChannel();
+        QVERIFY(hub.waitForFinished(5000));
+    }
+
+    void accountEndToEnd()
+    {
+        const auto helper = networkTestHelper();
+        QProcess hub;
+        const auto stopHub = qScopeGuard([&] {
+            if (hub.state() != QProcess::NotRunning) {
+                hub.closeWriteChannel();
+                if (!hub.waitForFinished(5000)) {
+                    hub.kill();
+                    hub.waitForFinished(3000);
+                }
+            }
+        });
+        hub.start(helper, {"--account-hub"});
+        QVERIFY2(hub.waitForReadyRead(15000), qPrintable(hub.errorString()));
+        const auto env = QJsonDocument::fromJson(hub.readLine()).object();
+        const auto baseUrl = env["url"].toString();
+        const auto root = env["root"].toString();
+        QVERIFY(!baseUrl.isEmpty() && !root.isEmpty());
+        const QUrl hubUrl(baseUrl);
+        QVERIFY(hubUrl.isValid());
+        const quint16 hubPort = hubUrl.port();
+        QVERIFY(hubPort != 0);
+
+        // 测试夹具通过环境变量注入测试端点与根 CA；用例结束时恢复原值避免污染其他用例。
+        const bool hadEndpoint = qEnvironmentVariableIsSet("WWMM_TEST_ENDPOINT");
+        const bool hadCa = qEnvironmentVariableIsSet("WWMM_TEST_CA");
+        const bool hadCaB64 = qEnvironmentVariableIsSet("WWMM_TEST_CA_B64");
+        const auto oldEndpoint = qgetenv("WWMM_TEST_ENDPOINT");
+        const auto oldCa = qgetenv("WWMM_TEST_CA");
+        const auto oldCaB64 = qgetenv("WWMM_TEST_CA_B64");
+        const auto restoreEnv = qScopeGuard([&] {
+            auto restore = [](const char *name, const QByteArray &value, bool existed) {
+                if (existed)
+                    qputenv(name, value);
+                else
+                    qunsetenv(name);
+            };
+            restore("WWMM_TEST_ENDPOINT", oldEndpoint, hadEndpoint);
+            restore("WWMM_TEST_CA", oldCa, hadCa);
+            restore("WWMM_TEST_CA_B64", oldCaB64, hadCaB64);
+        });
+        qputenv("WWMM_TEST_ENDPOINT", baseUrl.toLatin1());
+        qputenv("WWMM_TEST_CA", root.toLatin1());
+        qunsetenv("WWMM_TEST_CA_B64");
+
+        Device a, b;
+        auto &client = a.internet;
+        auto &host = b.internet;
+        client.helper_ = host.helper_ = helper;
+        QSignalSpy actions(&client, &InternetAccess::accountActionFinished);
+        int cursor = 0;
+        QList<QVariant> picked;
+        // QTRY 会多次求值条件表达式，匹配函数必须保持幂等，命中后由调用方推进游标。
+        const auto pick = [&](const QString &name) {
+            for (int i = cursor; i < actions.count(); ++i) {
+                if (actions.at(i).at(0).toString() == name) {
+                    picked = actions.at(i);
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto advance = [&] {
+            for (int i = cursor; i < actions.count(); ++i) {
+                if (actions.at(i) == picked) {
+                    cursor = i + 1;
+                    return;
+                }
+            }
+        };
+        QSignalSpy hostActions(&host, &InternetAccess::accountActionFinished);
+        int hostCursor = 0;
+        QList<QVariant> hostPicked;
+        const auto pickHost = [&](const QString &name) {
+            for (int i = hostCursor; i < hostActions.count(); ++i) {
+                if (hostActions.at(i).at(0).toString() == name) {
+                    hostPicked = hostActions.at(i);
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto advanceHost = [&] {
+            for (int i = hostCursor; i < hostActions.count(); ++i) {
+                if (hostActions.at(i) == hostPicked) {
+                    hostCursor = i + 1;
+                    return;
+                }
+            }
+        };
+        const QString email = QStringLiteral("Stage34@Example.com");
+        const QString password = QStringLiteral("Stage34-pass-123");
+
+        // 1. 邮箱验证码注册并登录设备 A。
+        client.sendEmailCode(email, QStringLiteral("register"));
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.sendCode")), 15000);
+        advance();
+        QVERIFY2(picked.at(1).toBool(), qPrintable(picked.at(3).toString()));
+        QString registerCode;
+        {
+            const auto caDer = QByteArray::fromBase64(root.toLatin1());
+            QVERIFY(!caDer.isEmpty());
+            const QUrl codeUrl(baseUrl + QStringLiteral("/test/code?email=") +
+                               QString::fromLatin1(QUrl::toPercentEncoding(email)) +
+                               QStringLiteral("&purpose=register"));
+            QByteArray body;
+            int status = 0;
+            QString fetchError;
+            QVERIFY2(httpsGet(codeUrl, caDer, body, status, fetchError), qPrintable(fetchError));
+            QVERIFY2(status == 200, qPrintable(QStringLiteral("读取验证码失败：HTTP %1 %2").arg(status).arg(QString::fromUtf8(body))));
+            registerCode = QJsonDocument::fromJson(body).object().value("code").toString();
+            QVERIFY(QRegularExpression(QStringLiteral("^[0-9]{6}$")).match(registerCode).hasMatch());
+        }
+        client.registerAccount(email, password, registerCode, QStringLiteral("阶段三角色"));
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.register")), 15000);
+        advance();
+        QVERIFY2(picked.at(1).toBool(), qPrintable(picked.at(3).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(client.loggedIn() && client.accountOnline(), 15000);
+        QCOMPARE(client.accountEmail(), email.toLower());
+        QCOMPARE(client.accountNickname(), QStringLiteral("阶段三角色"));
+        QVERIFY(!client.accountDeviceId().isEmpty());
+        QVERIFY(client.accountDevices().isEmpty());
+
+        // 2. 设备 B 登录同一账号并上线，双方通过 WSS devices 自动发现彼此且隐藏本机。
+        host.loginAccount(email, password);
+        QTRY_VERIFY_WITH_TIMEOUT(pickHost(QStringLiteral("account.login")), 15000);
+        advanceHost();
+        QVERIFY2(hostPicked.at(1).toBool(), qPrintable(hostPicked.at(3).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(host.loggedIn() && host.accountOnline(), 15000);
+        const auto first = a.store.publicKey();
+        const auto second = b.store.publicKey();
+        const auto clientId = client.accountDeviceId();
+        const auto hostId = host.accountDeviceId();
+        QVERIFY(clientId != hostId);
+        auto discovered = [&] {
+            const auto al = client.accountDevices();
+            const auto bl = host.accountDevices();
+            return al.size() == 1 && bl.size() == 1 && al.first().key == second && al.first().id == hostId &&
+                   al.first().online && al.first().receiving && !al.first().self &&
+                   bl.first().key == first && bl.first().id == clientId && bl.first().online &&
+                   bl.first().receiving && !bl.first().self;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(discovered(), 15000);
+        QVERIFY(client.accountDevices().first().key != first);
+        QVERIFY(host.accountDevices().first().key != second);
+
+        DesktopViewer viewer(nullptr, true, true);
+        viewer.resize(960, 600);
+        viewer.show();
+        auto *badge = viewer.findChild<QLabel *>("internetRoute");
+        auto *statsAction = viewer.findChild<QAction *>("toggleStatsOverlay");
+        auto *overlay = viewer.findChild<QWidget *>("statsOverlay");
+        QVERIFY(badge && statsAction && overlay);
+        statsAction->setChecked(true);
+        auto overlayTexts = [&] {
+            QStringList texts;
+            for (auto *label : overlay->findChildren<QLabel *>())
+                texts << label->text();
+            return texts;
+        };
+        auto overlayHasPath = [&](const QString &path) {
+            const auto texts = overlayTexts();
+            return std::any_of(texts.cbegin(), texts.cend(),
+                               [&](const QString &text) { return text.contains(path); });
+        };
+        auto exposesAddress = [&](const QStringList &texts) {
+            for (const auto &text : texts) {
+                if (text.contains(QStringLiteral("127.0.0.1")) || text.contains(QStringLiteral("localhost")) ||
+                    text.contains(QStringLiteral("https://")) || text.contains(QString::number(hubPort)))
+                    return true;
+            }
+            return false;
+        };
+
+        // 3. 模式一：默认免密码直连（P2P），被控端无需人工 accept 自动共享。
+        QVERIFY(client.receiving() && host.receiving());
+        QCOMPARE(client.accessMode(), AccessMode::Direct);
+        QCOMPARE(host.accessMode(), AccessMode::Direct);
+        QVERIFY(!client.relayOnly() && !host.relayOnly());
+        QVERIFY(client.dial(second, true, false));
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Sharing, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 15000);
+        QVERIFY(b.desktop.interactive());
+        QCOMPARE(a.desktop.route().route, ConnectionRoute::Direct);
+        QCOMPARE(b.desktop.route().route, ConnectionRoute::Direct);
+        QVERIFY(a.desktop.route().account && b.desktop.route().account);
+        viewer.setConnectionStats(a.desktop.connectionStats());
+        QTRY_VERIFY_WITH_TIMEOUT(badge->isVisible() && badge->text().contains(QStringLiteral("互联网 · P2P 直连")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(overlayHasPath(QStringLiteral("互联网 · P2P 直连")), 5000);
+        QVERIFY(!exposesAddress(overlayTexts()));
+        QVERIFY(!exposesAddress({badge->text()}));
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+
+        // 模式一（续）：relayOnly=true 强制走加密中继，界面与监控文本同样不得暴露 IP/端口。
+        client.setAccountRelayOnly(true);
+        host.setAccountRelayOnly(true);
+        QVERIFY(client.relayOnly() && host.relayOnly());
+        QVERIFY(client.dial(second, true, client.relayOnly()));
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Sharing, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 15000);
+        QCOMPARE(a.desktop.route().route, ConnectionRoute::Relay);
+        QCOMPARE(b.desktop.route().route, ConnectionRoute::Relay);
+        viewer.setConnectionStats(a.desktop.connectionStats());
+        QTRY_VERIFY_WITH_TIMEOUT(badge->isVisible() && badge->text().contains(QStringLiteral("互联网 · 加密中继")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(overlayHasPath(QStringLiteral("互联网 · 加密中继")), 5000);
+        QVERIFY(!exposesAddress(overlayTexts()));
+        QVERIFY(!exposesAddress({badge->text()}));
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+
+        // 4. 模式二：固定安全密码，先错后对，错误重试标志必须为真。
+        host.setAccountAccessPolicy(true, AccessMode::FixedPassword, QStringLiteral("246810"));
+        QCOMPARE(host.accessMode(), AccessMode::FixedPassword);
+        QVERIFY(host.hasFixedPassword());
+        QTRY_VERIFY_WITH_TIMEOUT(pickHost(QStringLiteral("account.patchDevice")), 10000);
+        advanceHost();
+        QVERIFY2(hostPicked.at(1).toBool(), qPrintable(hostPicked.at(3).toString()));
+        QSignalSpy passwordSignals(&a.desktop, &DesktopSession::accessPasswordRequired);
+        QVERIFY(client.dial(second, true, client.relayOnly()));
+        QTRY_VERIFY_WITH_TIMEOUT(passwordSignals.size() == 1, 12000);
+        QCOMPARE(passwordSignals.at(0).at(0).toByteArray(), second);
+        QCOMPARE(passwordSignals.at(0).at(2).toString(), QStringLiteral("fixed_password"));
+        QVERIFY(!passwordSignals.at(0).at(3).toBool());
+        QCOMPARE(a.desktop.state(), DesktopSession::Waiting);
+        QVERIFY(b.desktop.state() != DesktopSession::Sharing);
+        a.desktop.submitAccessPassword(QStringLiteral("000000"));
+        QTRY_VERIFY_WITH_TIMEOUT(passwordSignals.size() == 2, 10000);
+        QCOMPARE(passwordSignals.at(1).at(2).toString(), QStringLiteral("fixed_password"));
+        QVERIFY(passwordSignals.at(1).at(3).toBool());
+        QCOMPARE(a.desktop.state(), DesktopSession::Waiting);
+        QVERIFY(b.desktop.state() != DesktopSession::Sharing);
+        a.desktop.submitAccessPassword(QStringLiteral("246810"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Sharing, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 10000);
+        QCOMPARE(passwordSignals.size(), 2);
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+
+        // 5. 模式三：一次性动态密码自动生成，使用后立即刷新；重连时旧码失效、新码生效。
+        host.setAccountAccessPolicy(true, AccessMode::OneTimePassword);
+        QCOMPARE(host.accessMode(), AccessMode::OneTimePassword);
+        QTRY_VERIFY_WITH_TIMEOUT(pickHost(QStringLiteral("account.patchDevice")), 10000);
+        advanceHost();
+        QVERIFY2(hostPicked.at(1).toBool(), qPrintable(hostPicked.at(3).toString()));
+        const auto code1 = host.oneTimePassword();
+        QVERIFY(QRegularExpression(QStringLiteral("^[0-9]{6}$")).match(code1).hasMatch());
+        passwordSignals.clear();
+        QVERIFY(client.dial(second, true, client.relayOnly()));
+        QTRY_VERIFY_WITH_TIMEOUT(passwordSignals.size() == 1, 12000);
+        QCOMPARE(passwordSignals.at(0).at(2).toString(), QStringLiteral("one_time_password"));
+        QVERIFY(!passwordSignals.at(0).at(3).toBool());
+        a.desktop.submitAccessPassword(code1);
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Sharing, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 10000);
+        const auto code2 = host.oneTimePassword();
+        QVERIFY2(code2.size() == 6 && code2 != code1, "一次性动态密码应在成功使用后立即刷新");
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+        passwordSignals.clear();
+        QVERIFY(client.dial(second, true, client.relayOnly()));
+        QTRY_VERIFY_WITH_TIMEOUT(passwordSignals.size() == 1, 12000);
+        QCOMPARE(passwordSignals.at(0).at(2).toString(), QStringLiteral("one_time_password"));
+        QVERIFY(!passwordSignals.at(0).at(3).toBool());
+        a.desktop.submitAccessPassword(code1);
+        QTRY_VERIFY_WITH_TIMEOUT(passwordSignals.size() == 2, 10000);
+        QVERIFY(passwordSignals.at(1).at(3).toBool());
+        QCOMPARE(a.desktop.state(), DesktopSession::Waiting);
+        QVERIFY(b.desktop.state() != DesktopSession::Sharing);
+        a.desktop.submitAccessPassword(code2);
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Sharing, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 10000);
+        const auto code3 = host.oneTimePassword();
+        QVERIFY2(code3.size() == 6 && code3 != code2, "新动态码使用后同样应立即刷新");
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+
+        // 6. 账号设备改名实时同步到另一端；退出登录清空账号态但保留原有局域网配对。
+        const QString renamed = QStringLiteral("改名后的-B");
+        client.renameAccountDevice(hostId, renamed);
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.patchDevice")), 10000);
+        advance();
+        QVERIFY2(picked.at(1).toBool(), qPrintable(picked.at(3).toString()));
+        auto renamedOnA = [&] {
+            const auto list = client.accountDevices();
+            return list.size() == 1 && list.first().id == hostId && list.first().name == renamed;
+        };
+        auto renamedOnB = [&] {
+            const auto list = host.allAccountDevices();
+            return std::any_of(list.cbegin(), list.cend(), [&](const AccountDevice &device) {
+                return device.id == hostId && device.self && device.name == renamed;
+            });
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(renamedOnA(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(renamedOnB(), 10000);
+
+        QString error;
+        QVERIFY(a.store.remember(second, QStringLiteral("局域网-B"), error, true));
+        QVERIFY(b.store.remember(first, QStringLiteral("局域网-A"), error, true));
+        QVERIFY(a.store.peers().persisted().contains(second));
+        QVERIFY(a.store.allowsDirectAccess(second));
+        client.logoutAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.logout")), 10000);
+        advance();
+        QVERIFY2(picked.at(1).toBool(), qPrintable(picked.at(3).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!client.loggedIn() && !client.accountOnline(), 10000);
+        QVERIFY(!client.online());
+        QVERIFY(client.accountDevices().isEmpty());
+        QVERIFY(client.accountEmail().isEmpty());
+        QVERIFY(client.accountDeviceId().isEmpty());
+        QVERIFY(a.store.peers().persisted().contains(second));
+        QVERIFY(a.store.allowsDirectAccess(second));
+        QVERIFY(b.store.peers().persisted().contains(first));
+        QVERIFY(b.store.allowsDirectAccess(first));
+
         hub.closeWriteChannel();
         QVERIFY(hub.waitForFinished(5000));
     }

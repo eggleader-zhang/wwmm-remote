@@ -201,7 +201,8 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
 {
     capabilityProbe_.setFuture(QtConcurrent::run(std::move(probeCodecs)));
     connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
-        if (installing_ || state_ != Idle || store_.peers().isEmpty() || !probe_.receiving() || !probe_.links().contains(link) ||
+        if (installing_ || state_ != Idle || (store_.peers().isEmpty() && !accountPeerResolver_) ||
+            !probe_.receiving() || !probe_.links().contains(link) ||
             !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
             socket->abort();
             socket->deleteLater();
@@ -315,7 +316,56 @@ DesktopSession::~DesktopSession()
 
 QString DesktopSession::peerName() const
 {
-    return peerName_.isEmpty() ? store_.peers().value(selected_) : peerName_;
+    if (!peerName_.isEmpty())
+        return peerName_;
+    return trustedPeerName(selected_);
+}
+void DesktopSession::setAccountPeerResolver(std::function<std::optional<QString>(const QByteArray &key)> fn)
+{
+    accountPeerResolver_ = std::move(fn);
+    store_.setPeerTrustResolver(accountPeerResolver_);
+}
+void DesktopSession::setAccountAccessPolicy(std::function<QString()> modeFn,
+                                            std::function<bool(const QString &mode, const QString &secret)> verifyFn)
+{
+    accountMode_ = std::move(modeFn);
+    accountVerify_ = std::move(verifyFn);
+}
+bool DesktopSession::isTrustedPeer(const QByteArray &key) const
+{
+    if (key.size() != 32)
+        return false;
+    if (store_.peers().contains(key))
+        return true;
+    return accountPeerResolver_ && accountPeerResolver_(key).has_value();
+}
+bool DesktopSession::isAccountPeer(const QByteArray &key) const
+{
+    if (route_.account)
+        return true;
+    return key.size() == 32 && accountPeerResolver_ && accountPeerResolver_(key).has_value();
+}
+QString DesktopSession::trustedPeerName(const QByteArray &key) const
+{
+    if (key.isEmpty())
+        return {};
+    const auto stored = store_.peers().value(key);
+    if (!stored.isEmpty())
+        return stored;
+    if (accountPeerResolver_) {
+        if (const auto name = accountPeerResolver_(key); name && !name->isEmpty())
+            return *name;
+    }
+    return {};
+}
+void DesktopSession::submitAccessPassword(const QString &secret)
+{
+    if (!control_ || host_ || state_ != Waiting)
+        return;
+    if (secret.toUtf8().size() > 200 || secret.contains(u'\r') || secret.contains(u'\n'))
+        return;
+    if (!control_->send("auth/resp:" + secret.toUtf8()))
+        interrupt(tr("桌面连接已断开。"));
 }
 
 ConnectionStats DesktopSession::connectionStats() const
@@ -367,7 +417,7 @@ void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &end
 
 std::optional<Endpoint> DesktopSession::reconnectEndpoint() const
 {
-    if (selected_.isEmpty() || !store_.peers().contains(selected_))
+    if (selected_.isEmpty() || !isTrustedPeer(selected_))
         return {};
     const auto endpoint = store_.savedEndpoint(selected_);
     if (endpoint && selectOutboundLink(endpoint->address, probe_.links(), probe_.scope()))
@@ -401,7 +451,7 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
         emit notice(tr("对方不支持所选的桌面模式。"));
         return;
     }
-    if (!store_.peers().contains(peer.key)) {
+    if (!isTrustedPeer(peer.key)) {
         emit notice(tr("设备的配对记录已改变。请重新选中设备。"));
         return;
     }
@@ -415,7 +465,7 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
         emit notice(tr("无法在选定的局域网接口请求桌面。"));
         return;
     }
-    peerName_ = peer.name;
+    peerName_ = peer.name.isEmpty() ? trustedPeerName(peer.key) : peer.name;
     setPeerProtocol(peer.os, desktopVersion(peer), withInput);
     retrying_ = state_ == Interrupted;
     attach(socket, peer.link, peer.key, withInput);
@@ -484,14 +534,14 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
 bool DesktopSession::beginInternet(const ConnectionInfo &info)
 {
     if (installing_ || control_ || info.route != ConnectionRoute::Negotiating ||
-        info.sessionId.size() != 16 || !store_.peers().contains(info.peerKey) ||
+        info.sessionId.size() != 16 || !(info.account || isTrustedPeer(info.peerKey)) ||
         (state_ != Idle && !(state_ == Interrupted && !info.host && internet() &&
                              info.peerKey == selected_ && info.control == interactive_)))
         return false;
     retrying_ = state_ == Interrupted;
     recoverPending_ = recoverCancelled_ = false;
     selected_ = info.peerKey;
-    peerName_ = store_.peers().value(selected_);
+    peerName_ = info.peerName.isEmpty() ? trustedPeerName(selected_) : info.peerName;
     interactive_ = info.control;
     host_ = info.host;
     route_ = info;
@@ -543,6 +593,9 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
         captureCursor_ = true;
     }
     cursorUnavailable_ = false;
+    awaitingAccessAuth_ = false;
+    hostAuthMode_.clear();
+    authFailures_ = 0;
     stats_ = {};
     pointerSequence_ = pointerFence_ = lastPosition_ = 0;
     latestPosition_.reset();
@@ -559,7 +612,7 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
     connect(control_, &TrustedChannel::closed, this, &DesktopSession::finishSession);
     connect(control_, &TrustedChannel::authenticated, this, [this, socket] {
         selected_ = control_->peerKey();
-        if (!store_.peers().contains(selected_))
+        if (!isTrustedPeer(selected_))
             return stop(tr("设备信任已撤销。"));
         if (!internet()) {
             auto *tcp = qobject_cast<QTcpSocket *>(socket);
@@ -752,6 +805,40 @@ void DesktopSession::handle(const QByteArray &data)
     lastSeen_.restart();
     if (data.isEmpty() || data == "K")
         return;
+    if (data.startsWith("auth/req:") || data.startsWith("auth/err:")) {
+        if (host_ || state_ != Waiting)
+            return;
+        const bool retry = data.startsWith("auth/err:");
+        const auto mode = QString::fromUtf8(data.mid(9));
+        if (mode != QStringLiteral("fixed_password") && mode != QStringLiteral("one_time_password"))
+            return;
+        emit accessPasswordRequired(selected_, peerName(), mode, retry);
+        return;
+    }
+    if (data.startsWith("auth/resp:")) {
+        if (!host_ || state_ != Connecting || !awaitingAccessAuth_)
+            return;
+        const auto raw = data.mid(10);
+        const bool valid = raw.size() <= 200 && !raw.contains('\r') && !raw.contains('\n');
+        const auto secret = valid ? QString::fromUtf8(raw) : QString{};
+        if (valid && accountVerify_ && accountVerify_(hostAuthMode_, secret)) {
+            awaitingAccessAuth_ = false;
+            hostAuthMode_.clear();
+            authFailures_ = 0;
+            usingDirectAccess_ = true;
+            startSharing(false);
+        } else {
+            ++authFailures_;
+            if (authFailures_ >= 5) {
+                awaitingAccessAuth_ = false;
+                hostAuthMode_.clear();
+                return stop(tr("访问密码错误次数过多，连接已断开。"));
+            }
+            if (!control_ || !control_->send("auth/err:" + hostAuthMode_.toUtf8()))
+                return stop(tr("访问密码验证失败。"));
+        }
+        return;
+    }
     const char op = data[0];
     if (op == 'O') {
         if (capsLockProtocol_ && state_ == Viewing && interactive_ && data.size() == 2 && quint8(data[1]) <= 1) {
@@ -843,7 +930,7 @@ void DesktopSession::handle(const QByteArray &data)
         (controlOffer && quint8(data[osOffset]) != quint8(DesktopOS::macOS) &&
          quint8(data[osOffset]) != quint8(DesktopOS::windows)))
         return stop(tr("对方发送了无效的桌面消息。"));
-    if (!store_.peers().contains(selected_))
+    if (!isTrustedPeer(selected_))
         return stop(tr("设备信任已撤销。"));
     if (internet()) {
         if (!stopReasonOffer || controlOffer != route_.control ||
@@ -881,7 +968,21 @@ void DesktopSession::handle(const QByteArray &data)
         interactive_ = controlOffer;
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[osOffset]));
-        if (!internet() && store_.allowsDirectAccess(selected_)) {
+        if (isAccountPeer(selected_)) {
+            const auto mode = accountMode_ ? accountMode_() : QStringLiteral("direct");
+            if (mode.isEmpty() || mode == QStringLiteral("direct")) {
+                usingDirectAccess_ = true;
+                startSharing(false);
+            } else if (mode == QStringLiteral("fixed_password") || mode == QStringLiteral("one_time_password")) {
+                hostAuthMode_ = mode;
+                awaitingAccessAuth_ = true;
+                stateClock_.restart();
+                if (!control_ || !control_->send("auth/req:" + mode.toUtf8()))
+                    return stop(tr("无法发起访问验证。"));
+            } else {
+                setState(Requested);
+            }
+        } else if (!internet() && store_.allowsDirectAccess(selected_)) {
             usingDirectAccess_ = true;
             startSharing(false);
         } else {
@@ -924,7 +1025,7 @@ void DesktopSession::accept(bool rememberDevice)
 
 void DesktopSession::startSharing(bool rememberDevice)
 {
-    if (!store_.peers().contains(selected_) || (internet() ? !transport_ :
+    if (!isTrustedPeer(selected_) || (internet() ? !transport_ :
         (!probe_.receiving() || !probe_.hasLink(link_) || !isAllowedPeer(remote_.address, link_, probe_.scope()))))
         return stop(tr("无法在当前局域网共享桌面。"));
     QString reason;
@@ -1234,20 +1335,26 @@ qint64 DesktopSession::heartbeatTimeoutMs(bool interactive, NetworkScope scope, 
 
 void DesktopSession::check()
 {
-    if (usingDirectAccess_ && !store_.allowsDirectAccess(selected_))
+    if (usingDirectAccess_ && !store_.allowsDirectAccess(selected_) && !isAccountPeer(selected_))
         return stop(tr("已撤销此设备的免确认访问，本次共享已结束。"));
-    if ((!selected_.isEmpty() && !store_.peers().contains(selected_)) || (host_ && !internet() && !probe_.receiving()))
+    if ((!selected_.isEmpty() && !isTrustedPeer(selected_)) || (host_ && !internet() && !probe_.receiving()))
         return stop(tr("设备信任或接收开关已改变。"));
     if (!control_)
         return;
     if (!internet() && (!probe_.hasLink(link_) || (!remote_.address.isNull() && !isAllowedPeer(remote_.address, link_, probe_.scope()))))
         return interrupt(tr("本机局域网接口已改变。"));
-    if (state_ == Connecting && stateClock_.elapsed() > 7000)
+    if (state_ == Connecting && stateClock_.elapsed() > (awaitingAccessAuth_ ? 60000 : 7000))
         return interrupt(tr("桌面连接超时。"));
     if ((state_ == Waiting || state_ == Requested) && stateClock_.elapsed() > 45000)
         return stop(tr("本次桌面请求已超时。"));
-    if (state_ == Connecting)
+    if (state_ == Connecting) {
+        if (awaitingAccessAuth_ && keepalive_.elapsed() >= 900) {
+            if (!control_->send("K"))
+                return interrupt(tr("桌面连接已断开。"));
+            keepalive_.restart();
+        }
         return;
+    }
     const bool screenTransition = hostScreenLocked_ || signInDisplay_ ||
                                   (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
     const bool checkDirect = route_.route == ConnectionRoute::Direct && !screenTransition &&
@@ -1314,7 +1421,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
         network_->deactivateFrames();
     stillFrame_.stop();
     const bool resume = (transportLost || (recoverCancelled_ && state_ != Interrupted)) && !host_ && (state_ == Viewing || retrying_) &&
-                        store_.peers().contains(selected_);
+                        isTrustedPeer(selected_);
     const bool targetUnreachable = transportLost && !host_ && !internet() && state_ == Connecting;
     const auto fallbackKey = targetUnreachable && localFallback_ ? selected_ : QByteArray{};
     const bool fallbackControl = interactive_;
@@ -1349,6 +1456,9 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     latestPosition_.reset();
     imagePaste_.reset();
     afterPaste_.clear();
+    awaitingAccessAuth_ = false;
+    hostAuthMode_.clear();
+    authFailures_ = 0;
     resetCursorShapes();
     hostScreenLocked_ = signInDisplay_ = false;
     screenTransition_.invalidate();

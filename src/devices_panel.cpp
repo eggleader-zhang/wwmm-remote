@@ -19,6 +19,8 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDateTime>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QFrame>
 #include <QFutureWatcher>
@@ -39,6 +41,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSet>
 #include <QSettings>
 #include <QStyleHints>
 #include <QShortcut>
@@ -71,6 +74,7 @@ constexpr int accessBadgeRole = Qt::UserRole + 4;
 constexpr int pairedRole = Qt::UserRole + 5;
 constexpr int connectionRole = Qt::UserRole + 6;
 constexpr int manualAddressRole = Qt::UserRole + 7;
+constexpr int accountBadgeRole = Qt::UserRole + 8;
 constexpr int pairCodeLength = 8;
 constexpr int pairCodeLifetime = 120;
 constexpr auto directPairingSetting = "pairing/allowDirectAccess";
@@ -591,18 +595,24 @@ class DeviceDelegate final : public QStyledItemDelegate {
         const int left = line.left() + (compact_ ? 37 : 23);
         const QFontMetrics nameMetrics(nameFont), badgeMetrics(badgeFont);
         const auto state = index.data(statusRole).toString();
+        const auto accountBadge = index.data(accountBadgeRole).toString();
         const auto access = index.data(accessBadgeRole).toString();
         constexpr int gap = 6;
-        const int stateWidth = badgeMetrics.horizontalAdvance(state) + 14;
-        const int accessWidth = badgeMetrics.horizontalAdvance(access) + 14;
+        const auto badgeWidth = [&](const QString &label) { return badgeMetrics.horizontalAdvance(label) + 14; };
+        const int stateWidth = badgeWidth(state);
+        const int accountWidth = badgeWidth(accountBadge);
+        const int accessWidth = badgeWidth(access);
         int nameWidth = line.right() - left + 1;
         const int minimumName = nameMetrics.horizontalAdvance(u'…');
-        const bool showState = !state.isEmpty() && nameWidth >= minimumName + gap + stateWidth;
-        if (showState)
-            nameWidth -= gap + stateWidth;
-        const bool showAccess = !access.isEmpty() && nameWidth >= minimumName + gap + accessWidth;
-        if (showAccess)
-            nameWidth -= gap + accessWidth;
+        const auto reserve = [&](const QString &label, int width, bool &shown) {
+            shown = !label.isEmpty() && nameWidth >= minimumName + gap + width;
+            if (shown)
+                nameWidth -= gap + width;
+        };
+        bool showState = false, showAccount = false, showAccess = false;
+        reserve(state, stateWidth, showState);
+        reserve(accountBadge, accountWidth, showAccount);
+        reserve(access, accessWidth, showAccess);
 
         const auto shown = nameMetrics.elidedText(opt.text, Qt::ElideRight, qMax(0, nameWidth));
         painter.setFont(nameFont);
@@ -621,12 +631,30 @@ class DeviceDelegate final : public QStyledItemDelegate {
             painter.drawText(badge, Qt::AlignCenter, label);
             next += width + gap;
         };
-        if (showState && state == DevicesPanel::tr("公网可用"))
-            paintBadge(state, stateWidth, QColor(dark ? "#263B59" : "#E3EEFC"), QColor(dark ? "#8DB8FF" : "#245DB7"));
-        else if (showState)
-            paintBadge(state, stateWidth, QColor(dark ? "#3B485C" : "#E6ECF4"), text);
+        if (showState) {
+            const bool onlineState = state == DevicesPanel::tr("局域网") || state == DevicesPanel::tr("远程在线") ||
+                                     state == DevicesPanel::tr("公网可用");
+            const bool restricted = state == DevicesPanel::tr("仅主控");
+            if (onlineState)
+                paintBadge(state, stateWidth, QColor(dark ? "#263B59" : "#E3EEFC"),
+                           QColor(dark ? "#8DB8FF" : "#245DB7"));
+            else if (restricted)
+                paintBadge(state, stateWidth, QColor(dark ? "#473620" : "#FDF0DD"),
+                           QColor(dark ? "#FFAF62" : "#995200"));
+            else
+                paintBadge(state, stateWidth, QColor(dark ? "#3B485C" : "#E6ECF4"), text);
+        }
+        if (showAccount)
+            paintBadge(accountBadge, accountWidth, QColor(dark ? "#30463E" : "#DFEEE6"),
+                       QColor(dark ? "#B9E7D0" : "#285840"));
         if (showAccess)
-            paintBadge(access, accessWidth, QColor(dark ? "#30463E" : "#DFEEE6"), QColor(dark ? "#B9E7D0" : "#285840"));
+            paintBadge(access, accessWidth,
+                       access == DevicesPanel::tr("免确认") || access == DevicesPanel::tr("免密码")
+                           ? QColor(dark ? "#30463E" : "#DFEEE6")
+                           : QColor(dark ? "#263B59" : "#E3EEFC"),
+                       access == DevicesPanel::tr("免确认") || access == DevicesPanel::tr("免密码")
+                           ? QColor(dark ? "#B9E7D0" : "#285840")
+                           : QColor(dark ? "#8DB8FF" : "#245DB7"));
     }
 
     bool compact_ = false;
@@ -735,7 +763,186 @@ void showPermissions(QWidget *owner)
     dialog->activateWindow();
 }
 
+// 底部状态条：单行文字按可用宽度省略，保留完整 text() 供无障碍读取。
+class FooterLabel final : public QLabel {
+  public:
+    enum class Ink { Primary, Secondary };
+
+    FooterLabel(QWidget *parent, Ink ink = Ink::Secondary) : QLabel(parent), ink_(ink)
+    {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setMinimumWidth(0);
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const bool dark = darkPalette(palette());
+        const QColor color(ink_ == Ink::Primary ? (dark ? "#EDF1F7" : "#253247")
+                                                : (dark ? "#9AA6B8" : "#4C596B"));
+        QPainter painter(this);
+        painter.setPen(color);
+        painter.setFont(font());
+        const auto area = contentsRect();
+        painter.drawText(area, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, area.width()));
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::FontChange || event->type() == QEvent::LanguageChange)
+            update();
+    }
+
+  private:
+    Ink ink_;
+};
+
+class AccountFooterBar final : public QFrame {
+  public:
+    explicit AccountFooterBar(QWidget *parent) : QFrame(parent) {}
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const bool dark = darkPalette(palette());
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor(dark ? "#232832" : "#F4F6F9"));
+        painter.setPen(QColor(dark ? "#343B48" : "#E4E8EF"));
+        painter.drawLine(rect().topLeft(), rect().topRight());
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QFrame::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)
+            update();
+    }
+};
+
 } // 匿名命名空间
+
+// 顶栏账号入口：未登录为蓝色主按钮，已登录为带在线状态点的胶囊按钮。
+class AccountButton final : public QPushButton {
+  public:
+    explicit AccountButton(QWidget *parent) : QPushButton(parent)
+    {
+        setFixedHeight(30);
+        setAutoDefault(false);
+        setAttribute(Qt::WA_Hover);
+        setCursor(Qt::PointingHandCursor);
+        setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        setAccountState(false, false, {});
+    }
+
+    void setAccountState(bool loggedIn, bool online, const QString &name)
+    {
+        loggedIn_ = loggedIn;
+        online_ = online;
+        displayName_ = name;
+        if (!loggedIn_) {
+            setText(tr("登录账号"));
+            setToolTip(tr("登录或注册账号"));
+            setAccessibleName(tr("登录账号"));
+        } else {
+            setText(displayName_ + QStringLiteral(" ▾"));
+            const auto status = online_ ? tr("在线") : tr("重连中");
+            setToolTip(tr("%1 · %2").arg(displayName_, status));
+            setAccessibleName(tr("账号 %1，%2").arg(displayName_, status));
+        }
+        updateGeometry();
+        update();
+    }
+
+    QSize sizeHint() const override
+    {
+        if (!loggedIn_)
+            return {fontMetrics().horizontalAdvance(text()) + 28, 30};
+        // 窄窗下限制最大宽度，文字由 paintEvent 按可用宽度右省略。
+        const int textWidth = fontMetrics().horizontalAdvance(displayName_);
+        return {qBound(74, textWidth + 48, 150), 30};
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return loggedIn_ ? QSize(74, 30) : sizeHint();
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const bool dark = darkPalette(palette());
+        const bool hovered = underMouse() && isEnabled();
+        const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        if (!loggedIn_) {
+            const auto fill = !isEnabled() ? QColor(dark ? "#343D4D" : "#D8DCE3")
+                               : isDown() ? QColor(dark ? "#2B5AA8" : "#184283")
+                               : hovered ? QColor(dark ? "#3F76D4" : "#1E4F9E")
+                                         : QColor(dark ? "#346AC4" : "#245DB7");
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(card, 7, 7);
+            if (hasFocus()) {
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(QColor(dark ? "#B5D2FF" : "#FFFFFF"), 1.4));
+                painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+            }
+            auto font = this->font();
+            font.setWeight(QFont::DemiBold);
+            painter.setFont(font);
+            painter.setPen(QColor(isEnabled() ? "#FFFFFF" : (dark ? "#7F8A9C" : "#707B8C")));
+            painter.drawText(rect(), Qt::AlignCenter, text());
+            return;
+        }
+        const auto fill = isDown() ? QColor(dark ? "#2E3542" : "#E2E6ED")
+                          : hovered ? QColor(dark ? "#343D4D" : "#F4F6F9")
+                                    : QColor(dark ? "#282D36" : "#FFFFFF");
+        const QColor border(hasFocus() ? (dark ? "#5B96F7" : "#245DB7")
+                                       : (dark ? "#454D5C" : "#D9DFE7"));
+        painter.setPen(QPen(border, 1));
+        painter.setBrush(fill);
+        painter.drawRoundedRect(card, 15, 15);
+
+        const QColor dotColor(online_ ? (dark ? "#79DDA4" : "#27854E")
+                                      : (dark ? "#FFAF62" : "#C77B14"));
+        const QPointF dotCenter(12, height() / 2.0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(dotColor);
+        painter.drawEllipse(dotCenter, 3.5, 3.5);
+
+        const QColor textColor(dark ? "#EDF1F7" : "#253247");
+        painter.setPen(textColor);
+        painter.setFont(font());
+        const QFontMetrics metrics(font());
+        const int arrowWidth = metrics.horizontalAdvance(QStringLiteral("▾"));
+        const int textLeft = 22;
+        const int textRight = width() - 10 - arrowWidth;
+        const int textWidth = qMax(0, textRight - textLeft);
+        const auto shown = metrics.elidedText(displayName_, Qt::ElideRight, textWidth);
+        painter.drawText(QRect(textLeft, 0, textWidth, height()), Qt::AlignVCenter | Qt::AlignLeft, shown);
+        painter.setPen(QColor(dark ? "#9AA6B8" : "#4C596B"));
+        painter.drawText(QRect(textRight, 0, arrowWidth + 2, height()), Qt::AlignVCenter | Qt::AlignRight,
+                         QStringLiteral("▾"));
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QPushButton::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::EnabledChange || event->type() == QEvent::FontChange)
+            update();
+    }
+
+  private:
+    bool loggedIn_ = false;
+    bool online_ = false;
+    QString displayName_;
+};
 
 class DeviceList final : public QListWidget {
   public:
@@ -1035,12 +1242,6 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *header = new QHBoxLayout(toolbar);
     header->setContentsMargins(12, 6, 12, 6);
     header->setSpacing(8);
-    auto *wanBadge = new QPushButton(toolbar);
-    wanBadge->setObjectName("internetStatus");
-    wanBadge->setFixedHeight(22);
-    wanBadge->setCursor(Qt::PointingHandCursor);
-    wanBadge->setToolTip(tr("公网访问设置"));
-    header->addWidget(wanBadge);
     header->addStretch();
     layout->addWidget(toolbar);
     auto *divider = new QFrame(this);
@@ -1072,18 +1273,6 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     offer_->setObjectName("offerCode");
     offer_->setCheckable(true);
     header->addWidget(offer_);
-    manualPair_ = new ToolbarButton(ToolbarButton::Icon::Text, toolbar);
-    manualPair_->setObjectName("manualPairButton");
-    manualPair_->setText(tr("按地址配对"));
-    manualPair_->setToolTip(tr("通过 IP 地址和配对码连接无法自动发现的设备"));
-    header->addWidget(manualPair_);
-    auto *wanPair = new QPushButton(tr("公网配对"), toolbar);
-    wanPair->setObjectName("internetPairButton");
-    wanPair->setFixedHeight(30);
-    wanPair->setCursor(Qt::PointingHandCursor);
-    header->addWidget(wanPair);
-    connect(wanPair, &QPushButton::clicked, this, [this] { openInternetPairing(this, *internet_); });
-    connect(manualPair_, &QPushButton::clicked, this, &DevicesPanel::openManualPairDialog);
 
     settingsMenu_->setObjectName("settingsMenu");
     settingsMenu_->menuAction()->setMenuRole(QAction::NoRole);
@@ -1101,6 +1290,15 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     addMenuButton(settingsMenu_, "settingsMenuButton");
     addMenuButton(aboutMenu_, "aboutMenuButton");
 #endif
+    accountButton_ = new AccountButton(toolbar);
+    accountButton_->setObjectName("accountButton");
+    header->addWidget(accountButton_);
+    connect(accountButton_, &QPushButton::clicked, this, [this] {
+        if (internet_->loggedIn())
+            openAccountMenu(accountButton_, *internet_);
+        else
+            openAccountAuthDialog(this, *internet_);
+    });
 
     addMenuAction(settingsMenu_, localDeviceName())->setEnabled(false);
     auto *receive = addMenuAction(settingsMenu_, tr("允许局域网发现本机"));
@@ -1121,10 +1319,18 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         privateRoutedSetting->setChecked(scope == NetworkScope::PrivateRouted);
     });
     settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
-    auto *wanSettings = addMenuAction(settingsMenu_, tr("公网访问…"));
-    wanSettings->setObjectName("internetSettings");
-    connect(wanSettings, &QAction::triggered, this, [this] { openInternetSettings(this, *internet_); });
-    connect(wanBadge, &QPushButton::clicked, wanSettings, &QAction::trigger);
+    auto *accountSettings = addMenuAction(settingsMenu_, tr("登录账号…"));
+    accountSettings->setObjectName("internetSettings");
+    manualPairAction_ = addMenuAction(settingsMenu_, tr("按地址配对…"));
+    manualPairAction_->setObjectName("manualPairAction");
+    manualPairAction_->setToolTip(tr("通过 IP 地址和配对码连接无法自动发现的设备"));
+    connect(manualPairAction_, &QAction::triggered, this, &DevicesPanel::openManualPairDialog);
+    connect(accountSettings, &QAction::triggered, this, [this] {
+        if (internet_->loggedIn())
+            openAccountAccessModeDialog(this, *internet_);
+        else
+            openAccountAuthDialog(this, *internet_);
+    });
     auto *autoStart = addMenuAction(settingsMenu_, tr("开机自动启动"));
     autoStart->setObjectName("autoStartSetting");
     autoStart->setToolTip(tr("登录系统后自动在后台启动 WWMM Remote"));
@@ -1179,7 +1385,14 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     content->setContentsMargins(12, 10, 12, 12);
     content->setSpacing(8);
     layout->addLayout(content, 1);
-    content->addWidget(new DesktopControls(*desktop_, discovery, settingsMenu_, this, macKeys));
+    auto *controls = new DesktopControls(*desktop_, discovery, settingsMenu_, this, macKeys);
+    // 访问密码回调固定以控制中心自身作为父窗口，确保模态弹窗生命周期随面板管理。
+    controls->setAccessPasswordPrompt(
+        [this](const QByteArray &peerKey, const QString &peerName, const QString &mode,
+               bool retryAfterError, QWidget *) {
+            return promptAccountAccessPassword(peerKey, peerName, mode, retryAfterError, this);
+        });
+    content->addWidget(controls);
     settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
     auto *permissions = addMenuAction(settingsMenu_, tr("权限检查…"));
     permissions->setObjectName("openPermissions");
@@ -1315,7 +1528,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 #else
     empty_->setText(tr("等待局域网设备…\n请在同一网络的另一台电脑打开 WWMM Remote。"));
 #endif
-    empty_->setText(empty_->text() + u'\n' + tr("使用 EasyTier 等虚拟组网时，可点击右上角「按地址配对」。"));
+    empty_->setText(empty_->text() + u'\n' + tr("使用 EasyTier 等虚拟组网时，可在「设置」菜单中选择「按地址配对…」。"));
     content->addWidget(empty_, 1);
     issue_ = label(this);
     issue_->setObjectName("connectionHint");
@@ -1336,6 +1549,21 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     status_->hide();
     content->addWidget(status_);
 
+    // 底部精简状态条：展示本机摘要与账号登录状态，窄窗下按比例省略。
+    auto *footerBar = new AccountFooterBar(this);
+    footerBar->setObjectName("accountFooterBar");
+    footerBar->setFixedHeight(26);
+    auto *footerLayout = new QHBoxLayout(footerBar);
+    footerLayout->setContentsMargins(12, 3, 12, 4);
+    footerLayout->setSpacing(8);
+    auto *footerLocal = new FooterLabel(footerBar, FooterLabel::Ink::Primary);
+    footerLocal->setObjectName("accountFooterLocal");
+    auto *footerRight = new FooterLabel(footerBar, FooterLabel::Ink::Secondary);
+    footerRight->setObjectName("accountFooterRight");
+    footerLayout->addWidget(footerLocal, 3);
+    footerLayout->addWidget(footerRight, 2);
+    layout->addWidget(footerBar);
+
     refresh_.setSingleShot(true);
     auto schedule = [this] {
         if (!refresh_.isActive())
@@ -1344,29 +1572,44 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(&refresh_, &QTimer::timeout, this, &DevicesPanel::refreshList);
     connect(&discovery, &Discovery::changed, this, schedule);
     connect(&store, &DeviceStore::changed, this, schedule);
-    const auto updateInternet = [this, header, wanBadge, wanPair] {
-        const bool enabled = internet_->enabled();
-        wanBadge->setVisible(enabled);
-        wanPair->setVisible(enabled);
-#ifndef Q_OS_MACOS
-        header->setSpacing(enabled ? 1 : 8);
-        header->setContentsMargins(enabled ? 4 : 12, 6, enabled ? 4 : 12, 6);
-#endif
-        if (!enabled)
-            return;
-        const bool online = internet_->online();
-        const bool dark = darkPalette(palette());
-        wanBadge->setText(online ? tr("● 公网在线") : internet_->starting() ? tr("● 连接中") : tr("● 公网离线"));
-        wanBadge->setStyleSheet(networkBadgeStyle(dark, online ? NetworkTone::Online : NetworkTone::Pending));
-        wanPair->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route, true));
+    const auto refreshAccountUi = [this, accountSettings, footerLocal, footerRight] {
+        const bool logged = internet_->loggedIn();
+        const auto nickname = internet_->accountNickname().trimmed();
+        const auto email = internet_->accountEmail().trimmed();
+        const auto displayName = !nickname.isEmpty() ? nickname : email;
+        accountButton_->setAccountState(logged, internet_->accountOnline(), displayName);
+        accountSettings->setText(logged ? tr("账号与远程访问…") : tr("登录账号…"));
+        const auto localName = localDeviceName();
+        if (logged) {
+            QString modeText;
+            if (!internet_->receiving()) {
+                modeText = tr("已关闭被控");
+            } else {
+                switch (internet_->accessMode()) {
+                case AccessMode::FixedPassword: modeText = tr("固定密码"); break;
+                case AccessMode::OneTimePassword: modeText = tr("动态密码"); break;
+                case AccessMode::Direct:
+                default: modeText = tr("同账号免密码直连"); break;
+                }
+            }
+            footerLocal->setText(tr("本机：%1（%2）").arg(localName, modeText));
+            footerRight->setText(tr("同机已自动去重 · 优先局域网"));
+        } else {
+            footerLocal->setText(tr("本机：%1（仅局域网可见）").arg(localName));
+            footerRight->setText(tr("未登录账号"));
+        }
+        footerLocal->update();
+        footerRight->update();
     };
-    connect(internet_, &InternetAccess::changed, this, updateInternet);
+    connect(internet_, &InternetAccess::changed, this, refreshAccountUi);
     connect(internet_, &InternetAccess::changed, this, schedule);
     connect(internet_, &InternetAccess::notice, this, &DevicesPanel::showStatus);
-    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, updateInternet);
-    updateInternet();
+    connect(internet_, &InternetAccess::accountSessionExpired, this, &DevicesPanel::showStatus);
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, refreshAccountUi);
+    refreshAccountUi();
     connect(desktop_, &DesktopSession::localUnreachable, this, [this](const QByteArray &key, bool control) {
-        if (!asleep_ && canStartConnection() && internet_->available(key))
+        // 局域网超时后统一交给 InternetAccess 判断旧公网绑定或账号设备路径。
+        if (!asleep_ && canStartConnection())
             internet_->dial(key, control);
     });
     connect(&probe, &LanProbe::scopeChanged, this, schedule);
@@ -1691,7 +1934,7 @@ void DevicesPanel::openManualPairDialog()
 void DevicesPanel::openEditEndpointDialog()
 {
     const auto key = selectedKey();
-    if (!store_.peers().contains(key))
+    if (!store_.peers().persisted().contains(key))
         return;
     const auto title = tr("设置连接地址");
     auto *dialog = new UnifiedDialog(this, UnifiedDialog::Width::Compact, title);
@@ -1737,7 +1980,7 @@ void DevicesPanel::openEditEndpointDialog()
         const auto endpoint = validEndpoint();
         if (!endpoint && !input->text().trimmed().isEmpty())
             return;
-        if (!store_.peers().contains(key)) {
+        if (!store_.peers().persisted().contains(key)) {
             dialog->reject();
             return;
         }
@@ -1776,12 +2019,35 @@ std::optional<Endpoint> DevicesPanel::reachableEndpoint(const QByteArray &key) c
 void DevicesPanel::refreshList()
 {
     const auto &online = discovery_.devicesByKey();
-    const auto &trusted = store_.peers();
-    if (recent_.removeIf([&trusted](const QString &record) {
-            return record.size() != 65 || (record[0] != u'c' && record[0] != u'v') ||
-                   !trusted.contains(QByteArray::fromHex(record.mid(1).toLatin1()));
+    const auto &persisted = store_.peers().persisted();
+    if (recent_.removeIf([&persisted, this](const QString &record) {
+            if (record.size() != 65 || (record[0] != u'c' && record[0] != u'v'))
+                return true;
+            const auto key = QByteArray::fromHex(record.mid(1).toLatin1());
+            return !persisted.contains(key) && !internet_->isAccountPeer(key);
         }))
         QSettings().setValue(recentSetting_, recent_);
+
+    const auto modeBadge = [](AccessMode mode) {
+        switch (mode) {
+        case AccessMode::FixedPassword: return DevicesPanel::tr("安全密码");
+        case AccessMode::OneTimePassword: return DevicesPanel::tr("动态密码");
+        case AccessMode::Direct:
+        default: return DevicesPanel::tr("免密码");
+        }
+    };
+    const auto relativeTime = [](qint64 timestamp) {
+        if (timestamp <= 0)
+            return QString{};
+        const qint64 delta = qMax<qint64>(0, QDateTime::currentSecsSinceEpoch() - timestamp);
+        if (delta < 60)
+            return DevicesPanel::tr("刚刚");
+        if (delta < 3600)
+            return DevicesPanel::tr("%1 分钟前").arg(delta / 60);
+        if (delta < 86400)
+            return DevicesPanel::tr("%1 小时前").arg(delta / 3600);
+        return DevicesPanel::tr("%1 天前").arg(delta / 86400);
+    };
 
     enum class Group { PairedOnline, ManualAddress, Unpaired, Offline };
     struct Row {
@@ -1790,33 +2056,154 @@ void DevicesPanel::refreshList()
         Group group;
         qsizetype recency;
         std::optional<Endpoint> endpoint;
+        bool localOnline = false, localPaired = false;
+        bool account = false, accountOnline = false, accountReceiving = true;
+        AccountDevice device;
+        bool osKnown = false;
+        DesktopOS os = DesktopOS::macOS;
+        bool online = false, manual = false;
+        QString accountBadge, accessBadge;
     };
-    QList<Row> rows;
-    QHash<QString, int> names;
-    auto append = [&](const QByteArray &key, const QString &name, const QString &status, Group group,
-                      const std::optional<Endpoint> &endpoint = {}) {
+    QHash<QByteArray, Row> merged;
+    const auto rankFor = [this](const QByteArray &key) -> qsizetype {
         const auto hex = key.toHex();
-        const auto rank = recent_.indexOf(QStringLiteral("c") + hex);
-        const auto recent = rank < 0 ? recent_.indexOf(QStringLiteral("v") + hex) : rank;
-        rows.append({key, name, status, group, recent < 0 ? 5 : recent, endpoint});
-        ++names[name];
+        const auto controlRank = recent_.indexOf(QStringLiteral("c") + hex);
+        const auto viewRank = recent_.indexOf(QStringLiteral("v") + hex);
+        if (controlRank >= 0 && viewRank >= 0)
+            return qMin(controlRank, viewRank);
+        if (controlRank >= 0)
+            return controlRank;
+        return viewRank >= 0 ? viewRank : 5;
     };
+    const auto ensure = [&](const QByteArray &key) -> Row & {
+        auto it = merged.find(key);
+        if (it == merged.end()) {
+            Row row;
+            row.key = key;
+            row.group = Group::Offline;
+            row.recency = rankFor(key);
+            it = merged.insert(key, row);
+        }
+        return *it;
+    };
+
+    // 1. 局域网发现：未登录账号时完全沿用原有展示与配对逻辑。
     for (const auto &peer : online) {
-        const auto saved = trusted.constFind(peer.key);
-        const bool paired = saved != trusted.cend();
-        append(peer.key, paired ? *saved : peer.name, paired ? tr("已配对") : tr("待配对"),
-               paired ? Group::PairedOnline : Group::Unpaired);
+        auto &row = ensure(peer.key);
+        row.localOnline = true;
+        row.osKnown = true;
+        row.os = peer.os;
+        const auto saved = persisted.constFind(peer.key);
+        row.localPaired = saved != persisted.cend();
+        row.name = row.localPaired ? *saved : peer.name;
+        if (const auto device = internet_->accountDevice(peer.key)) {
+            row.account = true;
+            row.device = *device;
+            row.accountOnline = device->online;
+            row.accountReceiving = device->receiving;
+            if (!row.localPaired && !device->name.isEmpty())
+                row.name = device->name;
+            else if (row.name.isEmpty())
+                row.name = device->name;
+        }
+        row.online = true;
     }
-    const auto links = probe_.links();
-    for (auto it = trusted.cbegin(); it != trusted.cend(); ++it) {
-        if (online.contains(it.key()))
+
+    // 2. 本地已配对记录（含旧公网绑定与手动地址设备）。
+    for (auto it = persisted.cbegin(); it != persisted.cend(); ++it) {
+        auto &row = ensure(it.key());
+        row.localPaired = true;
+        row.name = it.value();
+        if (const auto device = internet_->accountDevice(it.key())) {
+            row.account = true;
+            row.device = *device;
+            row.accountOnline = device->online;
+            row.accountReceiving = device->receiving;
+            if (!row.localOnline) {
+                row.osKnown = true;
+                row.os = device->os;
+            }
+        }
+    }
+
+    // 3. 同账号绑定设备：防御性排除本机公钥，按 32 字节公钥与上述来源去重。
+    const auto localKey = store_.publicKey();
+    for (const auto &device : internet_->accountDevices()) {
+        if (device.key.size() != 32 || device.key.isEmpty() || device.key == localKey || device.self)
             continue;
-        const auto saved = store_.savedEndpoint(it.key());
-        const bool reachable = saved && selectOutboundLink(saved->address, links, probe_.scope());
-        const bool wan = internet_->available(it.key());
-        append(it.key(), *it, reachable ? tr("手动地址") : wan ? tr("公网可用") : tr("离线"),
-               reachable ? Group::ManualAddress : wan ? Group::PairedOnline : Group::Offline, saved);
+        auto &row = ensure(device.key);
+        row.account = true;
+        row.device = device;
+        row.accountOnline = device.online;
+        row.accountReceiving = device.receiving;
+        if (row.name.isEmpty())
+            row.name = device.name;
+        if (!row.localOnline) {
+            row.osKnown = true;
+            row.os = device.os;
+        }
     }
+
+    // 汇总每台设备的最终状态、分组与徽标。
+    const auto links = probe_.links();
+    for (auto &row : merged) {
+        if (row.name.isEmpty())
+            row.name = fingerprint(row.key);
+        if (row.localOnline) {
+            if (row.account) {
+                row.status = tr("局域网");
+                row.group = Group::PairedOnline;
+                row.accountBadge = tr("账号同机");
+                row.accessBadge = modeBadge(row.device.accessMode);
+            } else {
+                row.status = row.localPaired ? tr("已配对") : tr("待配对");
+                row.group = row.localPaired ? Group::PairedOnline : Group::Unpaired;
+                row.accessBadge = row.localPaired && store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
+            }
+            row.online = true;
+            row.manual = false;
+            continue;
+        }
+        if (row.account && row.accountOnline) {
+            row.status = row.accountReceiving ? tr("远程在线") : tr("仅主控");
+            row.group = Group::PairedOnline;
+            row.online = true;
+            row.manual = false;
+            row.accessBadge = modeBadge(row.device.accessMode);
+            continue;
+        }
+        const auto saved = store_.savedEndpoint(row.key);
+        const bool reachable = saved && selectOutboundLink(saved->address, links, probe_.scope());
+        const bool legacyWan = internet_->available(row.key);
+        row.endpoint = saved;
+        row.accessBadge = row.account ? modeBadge(row.device.accessMode)
+                                      : (row.localPaired && store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{});
+        if (reachable) {
+            row.status = tr("手动地址");
+            row.group = Group::ManualAddress;
+            row.online = true;
+            row.manual = true;
+            continue;
+        }
+        if (legacyWan) {
+            row.status = tr("公网可用");
+            row.group = Group::PairedOnline;
+            row.online = true;
+            row.manual = false;
+            continue;
+        }
+        row.group = Group::Offline;
+        row.online = false;
+        row.manual = false;
+        if (row.account) {
+            const auto relative = relativeTime(row.device.lastSeen);
+            row.status = relative.isEmpty() ? tr("离线") : tr("离线 · %1").arg(relative);
+        } else {
+            row.status = tr("离线");
+        }
+    }
+
+    QList<Row> rows = merged.values();
     std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
         if (a.group != b.group)
             return a.group < b.group;
@@ -1825,16 +2212,22 @@ void DevicesPanel::refreshList()
         const int order = QString::localeAwareCompare(a.name, b.name);
         return order ? order < 0 : a.key < b.key;
     });
+    QHash<QString, int> names;
+    for (const auto &row : rows)
+        ++names[row.name];
 
     const auto previous = selectedKey();
     const bool wasEmpty = list_->count() == 0;
     const auto scroll = list_->verticalScrollBar()->value();
     QSignalBlocker block(list_);
     QHash<QByteArray, QListWidgetItem *> items;
+    QSet<QByteArray> rowKeys;
+    for (const auto &row : rows)
+        rowKeys.insert(row.key);
     for (int i = list_->count() - 1; i >= 0; --i) {
         auto *item = list_->item(i);
         const auto key = item->data(Qt::UserRole).toByteArray();
-        if (!online.contains(key) && !trusted.contains(key))
+        if (!rowKeys.contains(key))
             delete list_->takeItem(i);
         else
             items.insert(key, item);
@@ -1850,29 +2243,26 @@ void DevicesPanel::refreshList()
             list_->insertItem(i, list_->takeItem(list_->row(item)));
         }
         const auto name = names.value(row.name) > 1 ? tr("%1 · %2").arg(row.name, fingerprint(row.key)) : row.name;
-        const auto peer = online.constFind(row.key);
-        const bool present = peer != online.cend();
-        if (present)
-            item->setData(osRole, static_cast<int>(peer->os));
-        const bool manual = row.group == Group::ManualAddress;
-        const bool wan = !present && !manual && internet_->available(row.key);
-        const auto badge = !wan && store_.allowsDirectAccess(row.key) ? tr("免确认") : QString{};
+        item->setData(osRole, static_cast<int>(row.osKnown ? row.os : DesktopOS::macOS));
         auto tooltip = fingerprint(row.key);
         if (row.endpoint)
             tooltip += u'\n' + formatEndpoint(*row.endpoint);
         item->setToolTip(tooltip);
         item->setText(name);
         item->setData(statusRole, row.status);
-        item->setData(onlineRole, present || manual || wan);
-        item->setData(manualAddressRole, manual);
-        item->setData(accessBadgeRole, badge);
-        item->setData(pairedRole, trusted.contains(row.key));
+        item->setData(onlineRole, row.online);
+        item->setData(manualAddressRole, row.manual);
+        item->setData(accessBadgeRole, row.accessBadge);
+        item->setData(accountBadgeRole, row.accountBadge);
+        item->setData(pairedRole, row.localPaired || row.account);
         auto accessible = name;
-        if (present)
-            accessible += QStringLiteral(" · ") + osName(peer->os);
+        if (row.osKnown)
+            accessible += QStringLiteral(" · ") + osName(row.os);
         accessible += QStringLiteral(" · ") + row.status;
-        if (!badge.isEmpty())
-            accessible += QStringLiteral(" · ") + badge;
+        if (!row.accountBadge.isEmpty())
+            accessible += QStringLiteral(" · ") + row.accountBadge;
+        if (!row.accessBadge.isEmpty())
+            accessible += QStringLiteral(" · ") + row.accessBadge;
         item->setData(Qt::AccessibleTextRole, accessible);
     }
     if (!previous.isEmpty())
@@ -1898,15 +2288,34 @@ void DevicesPanel::updateActions()
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
     const bool present = peer != online.cend();
-    const bool trusted = store_.peers().contains(key);
+    const auto &persisted = store_.peers().persisted();
+    const bool localPaired = persisted.contains(key);
+    const bool accountPeer = internet_->isAccountPeer(key);
+    const bool trusted = localPaired || accountPeer;
+    const auto accountDev = internet_->accountDevice(key);
+    const bool accountOnline = accountPeer && accountDev && accountDev->online;
+    const bool accountConnectable = accountPeer && accountDev && accountDev->online && accountDev->receiving &&
+                                    !accountDev->self;
     const bool manual = !present && list_->currentIndex().data(manualAddressRole).toBool();
     const bool reachable = present || manual;
-    const bool repairing = trusted && reachable && key == repairKey_;
+    const bool repairing = localPaired && reachable && key == repairKey_;
     const bool pairable = reachable && (!trusted || repairing);
     const bool busy = pairing_.busy();
     const bool wan = internet_->available(key);
-    const bool canView = trusted && (present ? peer->canRequestDesktop(false) : manual || wan);
-    const bool canControl = canView && (!present || peer->canRequestDesktop(true));
+    bool canView = false, canControl = false;
+    if (trusted) {
+        if (present) {
+            canView = peer->canRequestDesktop(false);
+            canControl = canView && peer->canRequestDesktop(true);
+        } else if (accountOnline && accountDev && !accountDev->receiving) {
+            // 对端关闭「允许同账号控制本机」时仅保留主控能力，本端连接入口置灰。
+            canView = false;
+            canControl = false;
+        } else {
+            canView = manual || wan || accountConnectable;
+            canControl = canView;
+        }
+    }
     const bool idle = desktop_->state() == DesktopSession::Idle;
     const bool ready = canStartConnection();
     for (int row = 0; row < list_->count(); ++row) {
@@ -1914,34 +2323,57 @@ void DevicesPanel::updateActions()
         const auto target = item->data(Qt::UserRole).toByteArray();
         const auto device = online.constFind(target);
         const bool found = device != online.cend();
+        const auto targetAccount = internet_->accountDevice(target);
+        const bool targetAccountPeer = internet_->isAccountPeer(target);
+        const bool targetAccountOnline = targetAccountPeer && targetAccount && targetAccount->online;
+        const bool targetAccountConnectable = targetAccountPeer && targetAccount && targetAccount->online &&
+                                              targetAccount->receiving && !targetAccount->self;
+        const bool targetManual = item->data(manualAddressRole).toBool();
+        const bool targetWan = internet_->available(target);
+        const bool targetTrusted = persisted.contains(target) || targetAccountPeer;
         auto connection = DeviceConnection::Unavailable;
-        if (ready && target != repairKey_ && item->data(pairedRole).toBool() &&
-            (found ? device->canRequestDesktop(false) : item->data(manualAddressRole).toBool() || internet_->available(target))) {
-            const bool preferControl = (!found || device->canRequestDesktop(true)) &&
-                                       !recent_.contains(QStringLiteral("v") + target.toHex());
-            connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
+        if (ready && target != repairKey_ && targetTrusted && item->data(pairedRole).toBool()) {
+            bool canV = false, canC = false;
+            if (found) {
+                canV = device->canRequestDesktop(false);
+                canC = canV && device->canRequestDesktop(true);
+            } else if (targetAccountOnline && targetAccount && !targetAccount->receiving) {
+                canV = canC = false;
+            } else {
+                canV = targetManual || targetWan || targetAccountConnectable;
+                canC = canV;
+            }
+            if (canV) {
+                const bool preferControl = canC && !recent_.contains(QStringLiteral("v") + target.toHex());
+                connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
+            }
         }
         item->setData(connectionRole, int(connection));
     }
     view_->setEnabled(ready && canView && !repairing);
     control_->setEnabled(ready && canControl && !repairing);
-    repair_->setVisible(trusted && reachable);
-    repair_->setEnabled(trusted && reachable && !busy);
+    repair_->setVisible(localPaired && reachable);
+    repair_->setEnabled(localPaired && reachable && !busy);
     repair_->setText(repairing ? tr("取消重新配对") : tr("重新配对…"));
-    editEndpoint_->setEnabled(trusted);
-    forget_->setEnabled(trusted && !busy);
+    editEndpoint_->setEnabled(localPaired);
+    forget_->setEnabled(localPaired && !busy);
     directAccess_->setText(internet_->enabled() ? tr("允许此设备在局域网内免确认查看和控制本机")
                                                 : tr("允许此设备免确认查看和控制本机"));
     directAccess_->setChecked(store_.allowsDirectAccess(key));
     const bool beingControlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
-    directAccess_->setEnabled(trusted && !busy && (!beingControlled || directAccess_->isChecked()));
+    directAccess_->setEnabled(localPaired && !busy && (!beingControlled || directAccess_->isChecked()));
     code_->setVisible(pairable && !busy);
     pair_->setVisible(pairable || busy);
     pair_->setText(busy ? tr("取消配对") : autoConnect_->isChecked() ? tr("配对并连接") : tr("配对"));
     pair_->setEnabled(busy || (pairable && isPairCode(code_->text())));
     auto hint = discovery_.issue();
-    const auto saved = trusted && !reachable ? store_.savedEndpoint(key) : std::nullopt;
-    if (wan && !reachable)
+    const auto saved = !present && !reachable ? store_.savedEndpoint(key) : std::nullopt;
+    if (!present && accountOnline) {
+        if (accountDev && !accountDev->receiving)
+            hint = tr("对方已关闭「允许同账号控制本机」，当前仅主控。");
+        else
+            hint.clear();
+    } else if (wan && !reachable)
         hint.clear();
     else if (saved) {
         const auto address = formatEndpoint(*saved);
@@ -2011,20 +2443,29 @@ void DevicesPanel::connectSelectedDevice(bool explicitRequest)
 void DevicesPanel::requestDesktop(bool control)
 {
     const auto key = selectedKey();
-    if (!canStartConnection() || key == repairKey_ || !store_.peers().contains(key))
+    const auto &persisted = store_.peers().persisted();
+    const bool accountPeer = internet_->isAccountPeer(key);
+    if (!canStartConnection() || key == repairKey_ || (!persisted.contains(key) && !accountPeer))
         return;
     pendingPeer_.clear();
     autoDial_.stop();
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
+    const auto accountDev = internet_->accountDevice(key);
+    const bool accountConnectable = accountPeer && accountDev && accountDev->online && accountDev->receiving &&
+                                    !accountDev->self;
+    const bool legacyWan = internet_->available(key);
     if (peer != online.cend()) {
         const auto target = *peer;
-        desktop_->view(target, control, internet_->available(key));
+        // 局域网与账号同机融合条目优先直连，超时后由 localUnreachable 回退公网拨号。
+        desktop_->view(target, control, legacyWan || accountPeer);
     } else if (const auto saved = reachableEndpoint(key)) {
-        desktop_->viewEndpoint(key, *saved, control, internet_->available(key));
-    } else if (internet_->available(key)) {
+        desktop_->viewEndpoint(key, *saved, control, legacyWan || accountConnectable);
+    } else if (accountPeer && accountDev && accountDev->online && !accountDev->receiving) {
+        showStatus(tr("对方已关闭「允许同账号控制本机」，当前仅主控。"));
+    } else if (accountConnectable || legacyWan) {
         if (!internet_->dial(key, control))
-            showStatus(tr("公网设备暂不可用。"));
+            showStatus(tr("设备暂不可用。"));
     } else {
         showStatus(tr("设备已离线。请在对方电脑上打开 WWMM Remote。"));
     }
@@ -2078,16 +2519,21 @@ void DevicesPanel::tryAutoConnect(bool timerDue)
     const auto key = resuming ? desktop_->peerKey() : pendingPeer_;
     if (key.isEmpty())
         return;
-    if (!store_.peers().contains(key)) {
+    const bool localPaired = store_.peers().persisted().contains(key);
+    const bool accountPeer = internet_->isAccountPeer(key);
+    if (!localPaired && !accountPeer) {
         pendingPeer_.clear();
         return;
     }
     const auto &online = discovery_.devicesByKey();
     const auto peer = online.constFind(key);
     const bool present = peer != online.cend();
+    const auto accountDev = internet_->accountDevice(key);
+    const bool accountConnectable = accountPeer && accountDev && accountDev->online && accountDev->receiving &&
+                                    !accountDev->self;
     const auto saved = present ? std::nullopt : reachableEndpoint(key);
     // 会话中断后重连时保留原有控制模式。
-    if (present ? !peer->canRequestDesktop(resuming && desktop_->interactive()) : !saved) {
+    if (present ? !peer->canRequestDesktop(resuming && desktop_->interactive()) : (!saved && !accountConnectable)) {
         autoDial_.stop();
         return;
     }
@@ -2103,9 +2549,14 @@ void DevicesPanel::tryAutoConnect(bool timerDue)
     retryDelayMs_ = qBound(1000, retryDelayMs_ * 2, 15000);
     if (present) {
         const auto target = *peer;
-        desktop_->view(target, control);
-    } else {
+        desktop_->view(target, control, internet_->available(key) || accountPeer);
+    } else if (saved) {
         desktop_->viewEndpoint(key, *saved, control);
+    } else if (accountConnectable) {
+        if (!internet_->dial(key, control)) {
+            autoDial_.stop();
+            return;
+        }
     }
 }
 } // namespace wwmm

@@ -2,13 +2,10 @@ package agent
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -35,19 +32,37 @@ func TestMain(m *testing.M) {
 		io.Copy(io.Discard, os.Stdin)
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "--account-hub" {
+		s := newMockHub()
+		ctx, end := context.WithCancel(context.Background())
+		go s.Run(ctx)
+		cfg, root, err := newMockTLSConfig()
+		if err != nil {
+			panic(err)
+		}
+		server := httptest.NewUnstartedServer(s)
+		server.TLS = cfg
+		server.StartTLS()
+		defer server.Close()
+		defer end()
+		json.NewEncoder(os.Stdout).Encode(map[string]string{"url": server.URL, "root": root})
+		io.Copy(io.Discard, os.Stdin)
+		return
+	}
 	h := &Pipe{In: os.Stdin, Out: os.Stdout}
 	a := New(h)
-	cert, e := base64.StdEncoding.DecodeString(os.Getenv("WWMM_TEST_CA"))
-	if e != nil {
-		panic(e)
+	// 仅测试夹具通过环境变量注入测试端点与测试根证书，生产二进制不读取这些变量。
+	if endpoint := os.Getenv("WWMM_TEST_ENDPOINT"); endpoint != "" {
+		a.testEndpoint = endpoint
 	}
-	root, e := x509.ParseCertificate(cert)
-	if e != nil {
-		panic(e)
+	caB64 := os.Getenv("WWMM_TEST_CA_B64")
+	if caB64 == "" {
+		// 兼容既有 Qt 集成测试设置的 WWMM_TEST_CA（DER base64）。
+		caB64 = os.Getenv("WWMM_TEST_CA")
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(root)
-	a.http.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
+	if caB64 != "" {
+		a.testCAB64 = caB64
+	}
 	a.allowLocal = true
 	a.localFilter = func(ip net.IP) bool { return ip.IsLoopback() }
 	h.run(a)

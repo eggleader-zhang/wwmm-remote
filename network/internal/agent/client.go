@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,12 +29,18 @@ type signal struct {
 type Client struct {
 	io                         IO
 	http                       *http.Client
+	baseTransport              *http.Transport
+	tlsMu                      sync.Mutex
+	tlsErr                     error
+	tlsApplied                 string
+	tlsClient                  *http.Client
 	ctx                        context.Context
 	config                     Command
 	commands                   chan Command
 	signals                    chan signal
 	results                    chan result
 	ws                         *websocket.Conn
+	wsCancel                   context.CancelFunc
 	current                    atomic.Pointer[call]
 	seen                       map[string]time.Time
 	pendingPresence            []string
@@ -43,11 +50,51 @@ type Client struct {
 	localFilter                func(net.IP) bool
 	allowLocal                 bool // 仅由同包的离线测试设置，进程命令不提供绕过地址检查的选项。
 	stun                       string
+
+	// 以下连接状态供中继等后台协程安全读取，避免与主事件循环写配置产生数据竞争。
+	stateMu      sync.RWMutex
+	baseURL      string
+	stateAccount bool
+	stateToken   string
+
+	// 账号模式状态仅由主事件循环维护。
+	accountMode  bool
+	accountPeers map[string][]byte
+
+	// 仅由同包单元测试与测试夹具注入，生产进程命令无法设置这些字段。
+	testEndpoint string
+	testCAB64    string
 }
 
 func New(h IO) *Client {
-	return &Client{io: h, commands: make(chan Command, 64), signals: make(chan signal, 64), results: make(chan result, 32), seen: map[string]time.Time{},
-		http: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13}, TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 6 * time.Second, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	cfg, err := buildTLSConfig("")
+	if err != nil {
+		// 内置根证书损坏时拒绝信任任何系统根证书，具体请求返回统一脱敏网络错误。
+		cfg = &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: x509.NewCertPool()}
+	}
+	baseTransport := &http.Transport{
+		TLSClientConfig:       cfg,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	httpClient := &http.Client{
+		Transport: baseTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return &Client{
+		io:            h,
+		http:          httpClient,
+		baseTransport: baseTransport,
+		tlsErr:        err,
+		commands:      make(chan Command, 64),
+		signals:       make(chan signal, 64),
+		results:       make(chan result, 32),
+		seen:          map[string]time.Time{},
+		accountPeers:  map[string][]byte{},
+	}
 }
 func (a *Client) Submit(c Command) bool {
 	select {
@@ -70,10 +117,18 @@ func (a *Client) Run(ctx context.Context) {
 		if c := a.current.Load(); c != nil {
 			c.cancel()
 		}
+		if a.wsCancel != nil {
+			a.wsCancel()
+		}
 		if a.ws != nil {
 			a.ws.CloseNow()
 		}
 		a.http.CloseIdleConnections()
+		a.tlsMu.Lock()
+		if a.tlsClient != nil && a.tlsClient != a.http {
+			a.tlsClient.CloseIdleConnections()
+		}
+		a.tlsMu.Unlock()
 	}()
 	for {
 		select {
@@ -148,23 +203,57 @@ func (a *Client) command(m Command) {
 		if a.config.URL != "" {
 			return
 		}
-		u, err := url.Parse(m.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 2 {
+		endpoint := a.effectiveEndpoint(m.URL)
+		u, err := url.Parse(endpoint)
+		schemeOK := err == nil && u != nil && u.Scheme == "https"
+		// 仅当测试夹具通过 testEndpoint 注入明文本地地址时放宽到 http，生产内置地址不接受降级。
+		if !schemeOK && err == nil && u != nil && u.Scheme == "http" && strings.TrimSpace(a.testEndpoint) != "" &&
+			strings.TrimRight(endpoint, "/") == strings.TrimRight(strings.TrimSpace(a.testEndpoint), "/") {
+			schemeOK = true
+		}
+		if !schemeOK || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 2 {
 			a.io.Notify(Event{Op: "error", Message: "address"})
 			return
 		}
-		m.URL = "https://" + u.Host
+		m.URL = u.Scheme + "://" + u.Host
 		a.stun = "stun:" + u.Hostname() + ":3478"
 		if strings.Contains(u.Hostname(), ":") {
 			a.stun = "stun:[" + u.Hostname() + "]:3478"
 		}
+		if m.Peers == nil {
+			m.Peers = map[string][]byte{}
+		}
+		a.accountMode = m.AccessToken != ""
+		a.accountPeers = map[string][]byte{}
+		a.setConnectionState(m.URL, a.accountMode, m.AccessToken)
+		a.retry = time.Time{}
+		a.backoff = 0
+		a.pendingPresence = nil
+		a.seen = map[string]time.Time{}
 		a.config = m
 		a.connect()
 	case "settings":
-		a.config.Peers = m.Peers
+		peers := m.Peers
+		checkPeers := m.Peers
+		if a.accountMode {
+			// 账号模式下设备目录由服务端实时推送，settings 不得覆盖已同步的同账号设备公钥。
+			merged := make(map[string][]byte, len(m.Peers)+len(a.accountPeers))
+			for id, key := range m.Peers {
+				merged[id] = key
+			}
+			for id, key := range a.accountPeers {
+				merged[id] = append([]byte(nil), key...)
+			}
+			peers = merged
+			checkPeers = merged
+			if m.AccessMode != "" {
+				a.config.AccessMode = m.AccessMode
+			}
+		}
+		a.config.Peers = peers
 		a.config.Receive = m.Receive
 		a.config.Relay = m.Relay
-		if c := a.current.Load(); c != nil && (c.host && !m.Receive || c.invite.Kind != "pair" && !bytes.Equal(m.Peers[c.other], c.key)) {
+		if c := a.current.Load(); c != nil && (c.host && !m.Receive || c.invite.Kind != "pair" && !bytes.Equal(checkPeers[c.other], c.key)) {
 			a.finish("revoked", true)
 		}
 		if a.ws != nil {
@@ -193,9 +282,32 @@ func (a *Client) command(m Command) {
 			}
 			a.finish(reason, true)
 		}
+	case "token.update":
+		a.updateToken(m.AccessToken)
+	case "disconnect":
+		a.shutdown()
+	case "cloud.status":
+		configured := a.effectiveEndpoint("") != ""
+		data, _ := json.Marshal(map[string]bool{"configured": configured})
+		a.io.Notify(Event{Op: "response", ReqID: m.ReqID, OK: true, Data: data})
+	case "account.sendCode", "account.register", "account.login", "account.resetPassword", "account.refresh", "account.logout", "account.me", "account.devices", "account.patchDevice", "account.deleteDevice":
+		a.startAccountCommand(m)
 	}
 }
 func (a *Client) policy() {
+	if a.accountMode {
+		mode := a.config.AccessMode
+		if mode == "" {
+			mode = p.AccessDirect
+		}
+		body, _ := json.Marshal(struct {
+			Receive         bool   `json:"receive"`
+			AccessMode      string `json:"access_mode"`
+			RequirePassword bool   `json:"require_password"`
+		}{Receive: a.config.Receive, AccessMode: mode, RequirePassword: mode != p.AccessDirect})
+		a.send(p.Message{Op: "policy", Body: string(body)})
+		return
+	}
 	body := "off"
 	if a.config.Receive {
 		body = "receive"
@@ -210,6 +322,74 @@ func (a *Client) refresh() {
 		}
 	}
 }
+
+// setConnectionState 更新供后台协程读取的连接快照。
+func (a *Client) setConnectionState(base string, account bool, token string) {
+	a.stateMu.Lock()
+	a.baseURL = base
+	a.stateAccount = account
+	a.stateToken = token
+	a.stateMu.Unlock()
+}
+
+// connectionSnapshot 返回当前端点、账号态与访问令牌的一致快照。
+func (a *Client) connectionSnapshot() (string, bool, string) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.baseURL, a.stateAccount, a.stateToken
+}
+
+// updateToken 加锁更新访问令牌，并在断线重连等待期间立即触发重连。
+func (a *Client) updateToken(token string) {
+	a.stateMu.Lock()
+	a.config.AccessToken = token
+	if a.accountMode {
+		a.stateToken = token
+	}
+	a.stateMu.Unlock()
+	if a.accountMode && a.config.ID != "" && a.ws == nil {
+		a.retry = time.Time{}
+		a.backoff = 0
+		a.connect()
+	}
+}
+
+// closeWS 取消当前信令连接上下文并关闭 WSS，重复调用安全。
+func (a *Client) closeWS() {
+	if a.wsCancel != nil {
+		a.wsCancel()
+		a.wsCancel = nil
+	}
+	if a.ws != nil {
+		a.ws.CloseNow()
+		a.ws = nil
+	}
+}
+
+// shutdown 处理显式 disconnect 命令：结束呼叫、关闭连接并回到空闲态，可重复调用。
+func (a *Client) shutdown() {
+	if a.current.Load() != nil {
+		a.finish("closed", true)
+	}
+	a.closeWS()
+	a.stateMu.Lock()
+	a.config = Command{}
+	a.accountMode = false
+	a.accountPeers = nil
+	a.baseURL = ""
+	a.stateAccount = false
+	a.stateToken = ""
+	a.stateMu.Unlock()
+	a.retry = time.Time{}
+	a.backoff = 0
+	a.pendingPresence = nil
+	a.presenceAt = time.Time{}
+	a.heartbeat = time.Time{}
+	a.lastSeen = time.Time{}
+	a.seen = map[string]time.Time{}
+	a.stun = ""
+}
+
 func (a *Client) sign(m *p.Message) error {
 	m.Key = a.config.Key
 	m.Hub = a.config.Hub
@@ -237,7 +417,11 @@ func (a *Client) request(ctx context.Context, method string, body any, out any) 
 		return e
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, e := a.http.Do(req)
+	client, e := a.httpClient()
+	if e != nil {
+		return e
+	}
+	resp, e := client.Do(req)
 	if e != nil {
 		return e
 	}
@@ -273,18 +457,44 @@ func (a *Client) enroll(ctx context.Context) error {
 	return nil
 }
 func (a *Client) open(ctx context.Context, path string) (*websocket.Conn, error) {
-	ws, _, e := websocket.Dial(ctx, "wss"+a.config.URL[5:]+"/v1/"+path, &websocket.DialOptions{HTTPClient: a.http})
+	base, account, token := a.connectionSnapshot()
+	if base == "" {
+		return nil, errors.New("尚未配置服务地址")
+	}
+	var root string
+	switch {
+	case strings.HasPrefix(base, "https://"):
+		root = "wss://" + strings.TrimPrefix(base, "https://")
+	case strings.HasPrefix(base, "http://"):
+		root = "ws://" + strings.TrimPrefix(base, "http://")
+	default:
+		return nil, errors.New("服务地址无效")
+	}
+	client, err := a.httpClient()
+	if err != nil {
+		return nil, err
+	}
+	opts := &websocket.DialOptions{HTTPClient: client}
+	if account && token != "" {
+		opts.HTTPHeader = http.Header{"Authorization": []string{"Bearer " + token}}
+	}
+	ws, _, e := websocket.Dial(ctx, root+"/v1/"+path, opts)
 	return ws, e
 }
 func (a *Client) connect() {
 	ctx, cancel := context.WithTimeout(a.ctx, 12*time.Second)
 	defer cancel()
-	if a.config.ID == "" {
+	if !a.accountMode && a.config.ID == "" {
 		if e := a.enroll(ctx); e != nil {
 			a.config.Code = ""
 			a.disconnect(e)
 			return
 		}
+	}
+	_, account, token := a.connectionSnapshot()
+	if a.accountMode && token == "" {
+		a.disconnect(errors.New("认证失败"))
+		return
 	}
 	ws, e := a.open(ctx, "signal")
 	if e != nil {
@@ -299,34 +509,43 @@ func (a *Client) connect() {
 		return
 	}
 	proof := p.Message{Op: "auth", Nonce: ch.Nonce}
+	if a.accountMode || account {
+		proof.Body = token
+	}
 	if a.sign(&proof) != nil || wsjson.Write(ctx, ws, proof) != nil {
 		ws.CloseNow()
 		a.disconnect(errors.New("认证失败"))
 		return
 	}
+	wsCtx, wsCancel := context.WithCancel(a.ctx)
 	a.ws = ws
+	a.wsCancel = wsCancel
 	a.lastSeen = time.Now()
 	a.heartbeat = a.lastSeen
 	go func() {
 		for {
 			var e p.Envelope
-			err := wsjson.Read(a.ctx, ws, &e)
-			select {
-			case a.signals <- signal{ws, e, err}:
-			case <-a.ctx.Done():
+			err := wsjson.Read(wsCtx, ws, &e)
+			if err != nil {
+				if wsCtx.Err() != nil {
+					return
+				}
+				select {
+				case a.signals <- signal{ws, e, err}:
+				case <-a.ctx.Done():
+				}
 				return
 			}
-			if err != nil {
+			select {
+			case a.signals <- signal{ws, e, err}:
+			case <-wsCtx.Done():
 				return
 			}
 		}
 	}()
 }
 func (a *Client) disconnect(err error) {
-	if a.ws != nil {
-		a.ws.CloseNow()
-		a.ws = nil
-	}
+	a.closeWS()
 	if c := a.current.Load(); c != nil && !c.active {
 		a.finish("offline", false)
 	}
@@ -336,7 +555,7 @@ func (a *Client) disconnect(err error) {
 	var mismatch x509.HostnameError
 	if errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &mismatch) {
 		code = "certificate"
-	} else if a.config.ID == "" {
+	} else if a.config.ID == "" && !a.accountMode {
 		code = "enroll"
 	}
 	a.io.Notify(Event{Op: "offline", Message: code})
@@ -368,6 +587,36 @@ func (a *Client) send(m p.Message) bool {
 func (a *Client) handle(e p.Envelope) {
 	m := e.Message
 	switch m.Op {
+	case "devices":
+		if !a.accountMode || (a.config.Hub != "" && m.Hub != a.config.Hub) {
+			return
+		}
+		var list []p.DeviceSummary
+		if json.Unmarshal([]byte(m.Body), &list) != nil {
+			return
+		}
+		next := make(map[string][]byte, len(list))
+		for _, d := range list {
+			if d.ID != "" && d.ID != a.config.ID && len(d.Pub) == 32 {
+				next[d.ID] = append([]byte(nil), d.Pub...)
+			}
+		}
+		if a.config.Peers == nil {
+			a.config.Peers = map[string][]byte{}
+		}
+		// 清理已不在账号设备目录中的旧设备公钥，同时保留调用方手工配置的其他对端。
+		for id := range a.accountPeers {
+			if _, ok := next[id]; !ok {
+				delete(a.config.Peers, id)
+			}
+		}
+		for id, key := range next {
+			a.config.Peers[id] = key
+		}
+		a.accountPeers = next
+		a.refresh()
+		a.io.Notify(Event{Op: "devices", Data: json.RawMessage(append([]byte(nil), m.Body...))})
+		return
 	case "online":
 		if m.From != a.config.ID || m.Hub != a.config.Hub {
 			return

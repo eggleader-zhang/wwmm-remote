@@ -24,9 +24,12 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLinearGradient>
 #include <QMenu>
 #include <QMouseEvent>
@@ -168,6 +171,16 @@ class HostPrivacyBar final : public QWidget {
         label_->setTextFormat(Qt::PlainText);
         label_->setAttribute(Qt::WA_TransparentForMouseEvents);
         row->addWidget(label_);
+        const auto &route = session.route();
+        const QString routeText = !route.internet()
+            ? tr("局域网直连")
+            : route.route == ConnectionRoute::Direct ? tr("互联网 P2P") : tr("互联网中继");
+        route_ = new QLabel(routeText, content_);
+        route_->setObjectName("hostPrivacyRoute");
+        route_->setTextFormat(Qt::PlainText);
+        route_->setAttribute(Qt::WA_TransparentForMouseEvents);
+        route_->setStyleSheet(QStringLiteral("color: #A9B4C5; font-weight: 500;"));
+        row->addWidget(route_);
 
         sound_ = new QPushButton(content_);
         sound_->setObjectName("hostPrivacySound");
@@ -608,6 +621,8 @@ class HostPrivacyBar final : public QWidget {
         const bool collapsed = collapse_->isChecked();
         const auto status = collapsed ? (interactive_ ? tr("控制中") : tr("共享中")) : message_;
         label_->setText(label_->fontMetrics().elidedText(status, Qt::ElideRight, 260));
+        if (route_)
+            route_->setVisible(!collapsed);
         sound_->setVisible(!collapsed && rich_);
         stop_->setVisible(!collapsed);
         collapse_->setText(collapsed ? QStringLiteral("▾") : QStringLiteral("▴"));
@@ -622,7 +637,7 @@ class HostPrivacyBar final : public QWidget {
     bool rich_ = false, hidden_ = false, hovered_ = false, firstShow_ = true, dragMoved_ = false;
     QString message_;
     QWidget *content_;
-    QLabel *label_;
+    QLabel *label_, *route_ = nullptr;
     QPushButton *sound_, *stop_, *collapse_;
     QObject *pressedWidget_ = nullptr;
     QPointer<QScreen> screen_;
@@ -868,6 +883,10 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         }
     });
     connect(&session, &DesktopSession::connectionStatsChanged, this, &DesktopControls::updateConnectionStats);
+    connect(&session, &DesktopSession::accessPasswordRequired, this,
+            [this](const QByteArray &peerKey, const QString &peerName, const QString &mode, bool retry) {
+                handleAccessPasswordRequired(peerKey, peerName, mode, retry);
+            });
     connect(&session, &DesktopSession::notice, this, [this](const QString &message) {
         if (viewer_)
             viewer_->setStatus(message);
@@ -1387,9 +1406,97 @@ void DesktopControls::savePeerPreference(const QString &name, const QVariant &va
         QSettings().setValue(peerViewSettings(key) + u'/' + name, value);
 }
 
+void DesktopControls::handleAccessPasswordRequired(const QByteArray &peerKey, const QString &peerName,
+                                                   const QString &mode, bool retryAfterError)
+{
+    if (session_.state() != DesktopSession::Waiting)
+        return;
+    if (peerKey != autoTriedKey_ || mode != autoTriedMode_) {
+        autoTried_ = false;
+        autoTriedKey_ = peerKey;
+        autoTriedMode_ = mode;
+    }
+    if (retryAfterError) {
+        if (autoTried_) {
+            QString error;
+            session_.store().saveRememberedPeerSecret(peerKey, {}, error);
+            autoTried_ = false;
+        }
+    } else if (mode == QStringLiteral("fixed_password") && !autoTried_) {
+        const auto remembered = session_.store().rememberedPeerSecret(peerKey);
+        if (!remembered.isEmpty()) {
+            autoTried_ = true;
+            autoTriedKey_ = peerKey;
+            autoTriedMode_ = mode;
+            session_.submitAccessPassword(remembered);
+            return;
+        }
+    } else if (autoTried_) {
+        return;
+    }
+
+    const auto promptDefault = [&](QWidget *parent) -> std::optional<AccessPasswordResult> {
+        QDialog dialog(parent);
+        dialog.setObjectName("accessPasswordDialog");
+        dialog.setWindowTitle(tr("访问验证"));
+        dialog.setModal(true);
+        auto *column = new QVBoxLayout(&dialog);
+        const bool fixed = mode == QStringLiteral("fixed_password");
+        auto *title = new QLabel(
+            tr("%1 请求访问本机，请输入%2。")
+                .arg(peerName, fixed ? tr("固定访问密码") : tr("一次性访问密码")),
+            &dialog);
+        title->setWordWrap(true);
+        column->addWidget(title);
+        auto *input = new QLineEdit(&dialog);
+        input->setObjectName("accessPasswordInput");
+        input->setAccessibleName(tr("访问密码"));
+        input->setEchoMode(QLineEdit::Password);
+        input->setMaxLength(200);
+        column->addWidget(input);
+        QCheckBox *remember = nullptr;
+        if (fixed) {
+            remember = new QCheckBox(tr("记住密码"), &dialog);
+            remember->setObjectName("accessPasswordRemember");
+            column->addWidget(remember);
+        }
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        column->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        dialog.resize(360, dialog.sizeHint().height());
+        if (dialog.exec() != QDialog::Accepted)
+            return std::nullopt;
+        return AccessPasswordResult{input->text(), remember && remember->isChecked()};
+    };
+    const auto result = passwordPrompt_
+        ? passwordPrompt_(peerKey, peerName, mode, retryAfterError, window())
+        : promptDefault(window());
+    if (!result) {
+        autoTried_ = false;
+        autoTriedKey_.clear();
+        autoTriedMode_.clear();
+        session_.stop(tr("已取消访问密码验证。"));
+        return;
+    }
+    if (result->remember && mode == QStringLiteral("fixed_password")) {
+        QString error;
+        if (!session_.store().saveRememberedPeerSecret(peerKey, result->secret, error)) {
+            if (viewer_)
+                viewer_->setStatus(error);
+        }
+    }
+    session_.submitAccessPassword(result->secret);
+}
+
 void DesktopControls::updateState()
 {
     const auto s = session_.state();
+    if (s != DesktopSession::Waiting) {
+        autoTried_ = false;
+        autoTriedKey_.clear();
+        autoTriedMode_.clear();
+    }
     const bool control = session_.interactive();
     const bool disconnected = s == DesktopSession::Idle || s == DesktopSession::Interrupted;
     if (disconnected) {
@@ -1418,8 +1525,8 @@ void DesktopControls::updateState()
         row->insertWidget(row->indexOf(yes_), stop_);
         const bool direct = session_.route().route == ConnectionRoute::Direct;
         const bool dark = qGray(palette().window().color().rgb()) < 128;
-        internetPath_->setText(direct ? tr("●  P2P 直连") : tr("●  加密中继"));
-        internetPath_->setStyleSheet(networkBadgeStyle(dark, direct ? NetworkTone::Online : NetworkTone::Route));
+        internetPath_->setText(direct ? tr("●  互联网 · P2P 直连") : tr("●  互联网 · 加密中继"));
+        internetPath_->setStyleSheet(networkBadgeStyle(dark, direct ? NetworkTone::Route : NetworkTone::Pending));
         const auto name = session_.peerName();
         const auto title = s == DesktopSession::Requested ?
             (control ? tr("%1 请求控制本机") : tr("%1 请求查看本机")) :

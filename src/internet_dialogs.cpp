@@ -1,33 +1,181 @@
 #include "internet_dialogs.h"
 #include "dialog_kit.h"
 #include "internet_access.h"
+#include <QAbstractButton>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QDateTime>
+#include <QEvent>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
-#include <QProgressBar>
+#include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStyleHints>
+#include <QTimer>
 #include <QUrl>
+#include <QVBoxLayout>
 
 namespace wwmm {
 namespace {
 using Dialog = UnifiedDialog;
 using Role = Dialog::ButtonRole;
 using Text = Dialog::TextRole;
+using Tone = Dialog::Tone;
+
 bool dark(const QWidget *w)
 {
     const auto scheme = QGuiApplication::styleHints()->colorScheme();
     return scheme == Qt::ColorScheme::Unknown ? qGray(w->palette().window().color().rgb()) < 128
                                                : scheme == Qt::ColorScheme::Dark;
 }
+
+// 与 UnifiedDialog / DevicesPanel 共用的浅色、深色主题令牌。
+struct DialogTokens {
+    const char *window, *surface, *footer, *input;
+    const char *border, *cardBorder, *divider, *inputBorder, *focus;
+    const char *text, *secondary, *muted, *accent;
+    const char *primary, *primaryHover, *danger, *dangerHover;
+    const char *successBg, *successFg, *warningBg, *warningFg, *errorBg, *errorFg;
+    const char *infoBg, *infoFg, *disabledText;
+};
+
+const DialogTokens &tokens(bool night)
+{
+    static const DialogTokens light{
+        "#ECEEF2", "#FFFFFF", "#F4F6F9", "#FFFFFF",
+        "#D8DCE3", "#D9DFE7", "#E4E8EF", "#CFD6E1", "#245DB7",
+        "#263247", "#4C596B", "#707B8C", "#245DB7",
+        "#245DB7", "#1E4F9E", "#C34748", "#AC3540",
+        "#DFEEE6", "#197642", "#FDF0DD", "#995200", "#FBE8EB", "#AC3540",
+        "#E3EEFC", "#245DB7", "#707B8C"
+    };
+    static const DialogTokens nightColors{
+        "#1E222A", "#282D36", "#232832", "#1F242D",
+        "#2F3644", "#454D5C", "#343B48", "#454D5C", "#5B96F7",
+        "#E8EDF5", "#9AA6B8", "#7F8A9C", "#8DB8FF",
+        "#346AC4", "#3F76D4", "#C34748", "#AC3540",
+        "#28463D", "#67D391", "#473620", "#FFAF62", "#472C35", "#FFB6BD",
+        "#263B59", "#8DB8FF", "#7F8A9C"
+    };
+    return night ? nightColors : light;
+}
+
+QString color(const char *value)
+{
+    return QString::fromLatin1(value);
+}
+
+// 将 UnifiedDialog 的固定宽度调整到 Penpot 指定的 420 / 440 / 480，并重新锁定高度。
+void settleDialogSize(Dialog &dialog, int width)
+{
+    auto *outer = dialog.layout();
+    if (outer)
+        outer->setSizeConstraint(QLayout::SetNoConstraint);
+    QWidget *client = nullptr;
+    if (outer) {
+        for (int i = 0; i < outer->count(); ++i) {
+            if (auto *widget = outer->itemAt(i)->widget()) {
+                client = widget;
+                break;
+            }
+        }
+    }
+    if (client) {
+        client->setFixedWidth(width);
+        if (auto *layout = client->layout()) {
+            layout->invalidate();
+            layout->activate();
+        }
+    }
+    dialog.setMinimumSize(0, 0);
+    dialog.setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    dialog.setFixedWidth(width);
+    if (!outer) {
+        dialog.adjustSize();
+        return;
+    }
+    outer->invalidate();
+    outer->activate();
+    dialog.setFixedHeight(qMax(1, outer->sizeHint().height()));
+}
+
+// 保留完整 text() 供无障碍与测试读取，绘制时按可用宽度省略。
+class ElidedLabel final : public QLabel {
+public:
+    enum class Ink { Primary, Secondary, Muted, Accent, Danger, Success, Warning };
+
+    ElidedLabel(QWidget *parent, Ink ink = Ink::Secondary) : QLabel(parent), ink_(ink)
+    {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+
+    void setInk(Ink ink)
+    {
+        ink_ = ink;
+        update();
+    }
+
+    QSize sizeHint() const override
+    {
+        const int width = fontMetrics().horizontalAdvance(text());
+        return {qMin(width, 260), fontMetrics().height() + 2};
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return {0, fontMetrics().height() + 2};
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const auto &c = tokens(dark(this));
+        QColor paintColor;
+        switch (ink_) {
+        case Ink::Primary: paintColor = QColor(c.text); break;
+        case Ink::Muted: paintColor = QColor(c.muted); break;
+        case Ink::Accent: paintColor = QColor(c.accent); break;
+        case Ink::Danger: paintColor = QColor(c.errorFg); break;
+        case Ink::Success: paintColor = QColor(c.successFg); break;
+        case Ink::Warning: paintColor = QColor(c.warningFg); break;
+        case Ink::Secondary: default: paintColor = QColor(c.secondary); break;
+        }
+        QPainter painter(this);
+        painter.setPen(paintColor);
+        painter.setFont(font());
+        const auto area = contentsRect();
+        painter.drawText(area, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, area.width()));
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::FontChange)
+            update();
+    }
+
+private:
+    Ink ink_;
+};
+
+// 与公网访问旧弹窗保持一致的开关外观，同时保证 QAbstractButton 的点击与 toggled 语义。
 class InternetSwitch final : public QCheckBox {
 public:
     InternetSwitch(QWidget *parent, const QString &title, const char *name) : QCheckBox(title, parent)
@@ -41,17 +189,20 @@ public:
     bool hitButton(const QPoint &p) const override { return rect().contains(p); }
     void paintEvent(QPaintEvent *) override
     {
-        const auto night = dark(this);
+        const bool night = dark(this);
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        auto font = this->font();
-        font.setPixelSize(12);
-        p.setFont(font);
-        p.setPen(QColor(night ? "#E8EDF5" : "#263247"));
+        auto textFont = this->font();
+        textFont.setPixelSize(12);
+        p.setFont(textFont);
+        const bool disabled = !isEnabled();
+        p.setPen(QColor(disabled ? tokens(night).disabledText : tokens(night).text));
         p.drawText(rect().adjusted(0, 0, -40, 0), Qt::AlignLeft | Qt::AlignVCenter, text());
         const QRectF track(width() - 33, 5, 32, 16);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(isChecked() ? (night ? "#346AC4" : "#245DB7") : (night ? "#505E71" : "#A5B2C6")));
+        const auto base = isChecked() ? QColor(night ? "#346AC4" : "#245DB7")
+                                      : QColor(night ? "#505E71" : "#A5B2C6");
+        p.setBrush(disabled ? base.darker(120) : base);
         p.drawRoundedRect(track, 8, 8);
         p.setBrush(QColor(night ? "#EDF3FC" : "#FFFFFF"));
         p.drawEllipse(track.left() + (isChecked() ? 18 : 2), 7, 12, 12);
@@ -62,367 +213,1974 @@ public:
         }
     }
 };
-QWidget *choices(Dialog *d, const QStringList &labels, const QString &name, int initial,
-                 std::function<void(int)> choose)
+
+QLineEdit *addLabeledInput(QVBoxLayout *layout, QWidget *parent, const QString &title, const char *name,
+                           const QString &placeholder = {}, int maxLength = 0)
 {
-    auto *frame = new QFrame(d);
-    frame->setObjectName(name);
-    frame->setFixedHeight(34);
-    auto *layout = new QHBoxLayout(frame);
-    layout->setContentsMargins(3, 3, 3, 3);
-    layout->setSpacing(2);
-    auto *group = new QButtonGroup(frame);
-    for (int i = 0; i < labels.size(); ++i) {
-        auto *b = new QPushButton(labels[i], frame);
-        b->setObjectName(name + QString::number(i));
-        b->setAutoDefault(false);
-        b->setCheckable(true);
-        b->setFixedHeight(28);
-        b->setChecked(initial == i);
-        group->addButton(b, i);
-        layout->addWidget(b, 1);
-    }
-    QObject::connect(group, &QButtonGroup::idClicked, d, std::move(choose));
-    auto theme = [frame, name] {
-        const bool night = dark(frame);
-        frame->setStyleSheet(QStringLiteral(
-            "QFrame#%1{background:%2;border-radius:8px}"
-            "QPushButton{background:transparent;border:1px solid transparent;border-radius:6px;color:%3;font-size:12px}"
-            "QPushButton:checked{background:%4;color:%5;font-weight:600;border-color:%6}"
-            "QPushButton:focus{border-color:%5}")
-            .arg(name, night ? "#343B48" : "#E2E6ED", night ? "#9AA6B8" : "#4C596B",
-                 night ? "#282D36" : "#FFFFFF", night ? "#8DB8FF" : "#245DB7", night ? "#454D5C" : "#D9DFE7"));
-    };
-    QObject::connect(d, &Dialog::themeChanged, frame, theme);
-    theme();
-    return frame;
-}
-QLabel *note(QVBoxLayout *layout, const QString &text, Text tone = Text::Secondary)
-{
-    auto *v = Dialog::makeLabel(layout->parentWidget(), text, tone);
-    v->setWordWrap(true);
-    layout->addWidget(v);
-    return v;
-}
-QLineEdit *field(QVBoxLayout *layout, const QString &label, const char *name)
-{
-    auto *title = note(layout, label, Text::Primary);
-    auto *input = Dialog::makeInput(layout->parentWidget());
+    auto *label = Dialog::makeLabel(parent, title, Text::Primary);
+    label->setBuddy(nullptr);
+    auto *input = Dialog::makeInput(parent);
     input->setObjectName(QString::fromLatin1(name));
-    input->setAccessibleName(label);
-    title->setBuddy(input);
+    input->setAccessibleName(title);
+    if (!placeholder.isEmpty())
+        input->setPlaceholderText(placeholder);
+    if (maxLength > 0)
+        input->setMaxLength(maxLength);
+    label->setBuddy(input);
+    layout->addWidget(label);
     layout->addWidget(input);
     return input;
 }
-QLabel *idRow(QVBoxLayout *layout, const QString &title)
+
+QLineEdit *addSecretInput(QVBoxLayout *layout, QWidget *parent, const QString &title, const char *name,
+                          const char *toggleName, QPushButton **toggleOut)
 {
+    auto *label = Dialog::makeLabel(parent, title, Text::Primary);
     auto *row = new QHBoxLayout;
-    auto *w = layout->parentWidget();
-    auto *label = Dialog::makeLabel(w);
-    Dialog::setMonospaceFont(*label);
-    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    auto *copy = Dialog::makeInlineButton(w, QObject::tr("复制 ID"));
-    row->addWidget(Dialog::makeLabel(w, title, Text::Secondary));
-    row->addStretch();
-    row->addWidget(label);
-    row->addStretch();
-    row->addWidget(copy);
-    layout->addLayout(row);
-    QObject::connect(copy, &QPushButton::clicked, label, [label] {
-        QApplication::clipboard()->setText(InternetAccess::digits(label->text()));
+    row->setSpacing(6);
+    auto *input = Dialog::makeInput(parent);
+    input->setObjectName(QString::fromLatin1(name));
+    input->setAccessibleName(title);
+    input->setEchoMode(QLineEdit::Password);
+    input->setMaxLength(128);
+    label->setBuddy(input);
+    auto *toggle = new QPushButton(parent);
+    toggle->setObjectName(QString::fromLatin1(toggleName));
+    toggle->setProperty("dialogButton", "secondary");
+    toggle->setAutoDefault(false);
+    toggle->setCursor(Qt::PointingHandCursor);
+    toggle->setFixedHeight(34);
+    toggle->setFixedWidth(52);
+    auto font = toggle->font();
+    font.setPixelSize(12);
+    toggle->setFont(font);
+    toggle->setText(QObject::tr("显示"));
+    toggle->setAccessibleName(QObject::tr("显示密码"));
+    QObject::connect(toggle, &QPushButton::clicked, input, [input, toggle] {
+        const bool hidden = input->echoMode() == QLineEdit::Password;
+        input->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+        toggle->setText(hidden ? QObject::tr("隐藏") : QObject::tr("显示"));
+        toggle->setAccessibleName(hidden ? QObject::tr("隐藏密码") : QObject::tr("显示密码"));
+        input->setFocus();
     });
+    row->addWidget(input, 1);
+    row->addWidget(toggle);
+    layout->addWidget(label);
+    layout->addLayout(row);
+    if (toggleOut)
+        *toggleOut = toggle;
+    return input;
+}
+
+QLineEdit *addVerificationCodeInput(QVBoxLayout *layout, QWidget *parent, const QString &title,
+                                    const char *name, const char *sendName, QPushButton **sendOut)
+{
+    auto *label = Dialog::makeLabel(parent, title, Text::Primary);
+    auto *row = new QHBoxLayout;
+    row->setSpacing(6);
+    auto *input = Dialog::makeInput(parent);
+    input->setObjectName(QString::fromLatin1(name));
+    input->setAccessibleName(title);
+    input->setPlaceholderText(QObject::tr("6 位验证码"));
+    input->setInputMethodHints(Qt::ImhDigitsOnly);
+    input->setMaxLength(32);
+    Dialog::setMonospaceFont(*input);
+    label->setBuddy(input);
+    QObject::connect(input, &QLineEdit::textChanged, input, [input](const QString &text) {
+        QString digits;
+        for (const QChar ch : text) {
+            if (ch.isDigit())
+                digits += ch;
+            if (digits.size() == 6)
+                break;
+        }
+        if (digits != text) {
+            const QSignalBlocker block(input);
+            input->setText(digits);
+        }
+    });
+    auto *send = new QPushButton(parent);
+    send->setObjectName(QString::fromLatin1(sendName));
+    send->setProperty("dialogButton", "secondary");
+    send->setAutoDefault(false);
+    send->setCursor(Qt::PointingHandCursor);
+    send->setFixedHeight(34);
+    send->setMinimumWidth(112);
+    auto font = send->font();
+    font.setPixelSize(12);
+    send->setFont(font);
+    send->setText(QObject::tr("获取验证码"));
+    send->setAccessibleName(QObject::tr("获取邮箱验证码"));
+    row->addWidget(input, 1);
+    row->addWidget(send);
+    layout->addWidget(label);
+    layout->addLayout(row);
+    if (sendOut)
+        *sendOut = send;
+    return input;
+}
+
+QLabel *makeMessageLabel(QWidget *parent, const char *name)
+{
+    auto *label = Dialog::makeLabel(parent, {}, Text::Primary);
+    label->setObjectName(QString::fromLatin1(name));
+    label->setWordWrap(true);
+    label->setVisible(false);
     return label;
 }
-QVBoxLayout *page(QStackedWidget *stack)
+
+void applyMessageColor(QLabel *label, int tone)
 {
-    auto *w = new QWidget(stack);
-    auto *v = new QVBoxLayout(w);
-    v->setContentsMargins(0, 0, 0, 0);
-    v->setSpacing(8);
-    stack->addWidget(w);
-    return v;
+    if (!label)
+        return;
+    const auto &c = tokens(dark(label));
+    const char *fg = c.text;
+    switch (tone) {
+    case 1: fg = c.successFg; break;
+    case 2: fg = c.warningFg; break;
+    case 3: fg = c.errorFg; break;
+    case 4: fg = c.infoFg; break;
+    default: break;
+    }
+    label->setStyleSheet(QStringLiteral("QLabel{color:%1;}").arg(color(fg)));
 }
 
-class SettingsDialog final : public Dialog {
-public:
-    SettingsDialog(QWidget *owner, InternetAccess &a)
-        : Dialog(owner, Width::Standard, tr("公网访问")), access_(a)
-    {
-        setObjectName("internetSettingsDialog");
-        // 同一窗口在引导、接入和已登记三种不同高度间切换，避免外层布局保留上页尺寸。
-        layout()->setSizeConstraint(QLayout::SetNoConstraint);
-        setAttribute(Qt::WA_DeleteOnClose);
-        auto *card = addCard({}, 0);
-        stack_ = new QStackedWidget(this);
-        card->addWidget(stack_);
-        auto *off = page(stack_);
-        const auto padding = QMargins(16, 14, 16, 14);
-        off->setContentsMargins(padding);
-        auto *enable = new InternetSwitch(this, tr("启用公网访问"), "internetEnable");
-        off->addWidget(enable);
-        note(off, tr("关闭时不会向公网服务注册设备，仍可使用局域网和虚拟组网。"));
-        off->addStretch();
-        auto *setup = page(stack_);
-        setup->setContentsMargins(padding);
-        setup->setSpacing(6);
-        address_ = field(setup, tr("服务器地址"), "internetServer");
-        address_->setPlaceholderText("https://remote.example.com");
-        address_->setText(a.server());
-        code_ = field(setup, tr("一次性接入码"), "internetEnrollment");
-        code_->setEchoMode(QLineEdit::Password);
-        code_->setMaxLength(64);
-        setupNote_ = note(setup, tr("接入码由管理员提供，每台设备使用一个。接入后仍需与对方配对。"));
-        setup->addStretch();
-        auto *online = page(stack_);
-        online->setContentsMargins(padding);
-        online->setSpacing(10);
-        id_ = idRow(online, tr("本机设备 ID"));
-        online->addWidget(makeDivider(this));
-        auto *receive = new InternetSwitch(this, tr("允许通过公网连接本机"), "internetReceive");
-        receive->setChecked(a.receiving());
-        online->addWidget(receive);
-        receiveNote_ = note(online, {});
-        online->addWidget(choices(this, {tr("优先直连"), tr("仅用中继")}, "internetRoute", a.relayOnly(),
-            [this](int i) { access_.setPolicy(access_.receiving(), i == 1); }));
-        routeNote_ = note(online, {});
-        online->addStretch();
-        auto *disable = addFooterButton(tr("关闭公网访问"), Role::Subtle, Side::Left);
-        disable->setObjectName("internetDisable");
-        auto *cancel = addFooterButton(tr("取消"), Role::Secondary);
-        auto *ok = addFooterButton(tr("完成"), Role::Primary);
-        ok->setObjectName("internetApply");
-        auto update = [this, enable, receive, disable, ok, cancel] {
-            const bool setup = editing_;
-            const bool registered = access_.enabled() && !setup;
-            const QSignalBlocker b(enable), c(receive);
-            enable->setChecked(false);
-            receive->setChecked(access_.receiving());
-            if (registered) {
-                auto *route = findChild<QPushButton *>(access_.relayOnly() ? "internetRoute1" : "internetRoute0");
-                route->setChecked(true);
-                setHeader(Icon::None, tr("公网访问"), QUrl(access_.server()).authority(),
-                          access_.online() ? tr("公网在线") : access_.starting() ? tr("正在连接") : tr("连接失败"));
-                auto *badge = findChild<QLabel *>("dialogHeaderBadge");
-                setBadge(*badge, badge->text(), access_.online() ? Tone::Success : Tone::Warning);
-                id_->setText(InternetAccess::formatId(access_.id()));
-                receiveNote_->setText(access_.receiving() ? tr("每次连接都需要你在本机确认。")
-                                                         : tr("目前只能连接其他设备，对方无法通过公网访问本机。"));
-                routeNote_->setText(access_.relayOnly() ? tr("公网会话始终走中继，不向对方发送直连地址。")
-                                                       : tr("优先尝试 P2P 直连，无法直连时自动使用加密中继。"));
-            } else if (setup) {
-                setHeader(Icon::None, tr("接入自建服务器"), tr("两台设备需要使用同一台服务器。"),
-                          failed_ ? tr("连接失败") : QString());
-                if (failed_)
-                    setBadge(*findChild<QLabel *>("dialogHeaderBadge"), tr("连接失败"), Tone::Error);
-            } else {
-                setHeader(Icon::None, tr("公网访问"), tr("通过自建服务器连接不在同一网络的设备。"));
-            }
-            stack_->setCurrentIndex(registered ? 2 : setup ? 1 : 0);
-            setFixedHeight(registered ? 370 : setup ? 362 : 260);
-            disable->setVisible(registered);
-            cancel->setVisible(setup);
-            ok->setText(registered ? tr("完成") : !setup ? tr("关闭") : access_.starting() ? tr("正在连接")
-                        : failed_ ? tr("重新连接") : tr("启用并连接"));
-            ok->setEnabled(!setup || !access_.starting());
-            code_->setEnabled(!access_.starting());
-            address_->setEnabled(!access_.starting());
-        };
-        connect(enable, &QCheckBox::clicked, this, [this, update] {
-            editing_ = true;
-            failed_ = false;
-            update();
-            address_->setFocus();
-        });
-        connect(receive, &QCheckBox::clicked, this, [this, update](bool checked) {
-            access_.setPolicy(checked, access_.relayOnly());
-            update();
-        });
-        connect(disable, &QPushButton::clicked, this, [this] { access_.disable(); });
-        connect(ok, &QPushButton::clicked, this, [this] {
-            if (!editing_)
-                return accept();
-            const auto token = code_->text();
-            code_->clear();
-            access_.enroll(address_->text(), token);
-        });
-        connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
-        connect(&a, &InternetAccess::changed, this, [this, update] {
-            if (access_.online())
-                editing_ = false;
-            update();
-        });
-        connect(&a, &InternetAccess::notice, this, [this, update](const QString &text) {
-            if (editing_) {
-                failed_ = true;
-                setupNote_->setText(text);
-                update();
-            }
-        });
-        connect(this, &QDialog::finished, &a, [this] {
-            if (editing_ && access_.starting())
-                access_.disable();
-        });
-        update();
+enum class MessageTone { None = 0, Success = 1, Warning = 2, Error = 3, Info = 4 };
+
+void setMessage(QLabel *label, const QString &text, MessageTone tone)
+{
+    if (!label)
+        return;
+    label->setText(text);
+    label->setProperty("accountMessageTone", int(tone));
+    label->setVisible(!text.isEmpty());
+    applyMessageColor(label, int(tone));
+}
+
+bool validEmail(const QString &email)
+{
+    static const QRegularExpression pattern(QStringLiteral("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"));
+    return !email.isEmpty() && email.size() <= 254 && pattern.match(email).hasMatch();
+}
+
+QString shortModeText(AccessMode mode)
+{
+    switch (mode) {
+    case AccessMode::FixedPassword:
+        return QObject::tr("安全密码");
+    case AccessMode::OneTimePassword:
+        return QObject::tr("动态密码");
+    case AccessMode::Direct:
+    default:
+        return QObject::tr("免密码");
     }
+}
+
+QString menuModeText(AccessMode mode)
+{
+    switch (mode) {
+    case AccessMode::FixedPassword:
+        return QObject::tr("固定安全密码");
+    case AccessMode::OneTimePassword:
+        return QObject::tr("一次性动态密码");
+    case AccessMode::Direct:
+    default:
+        return QObject::tr("免密码直连");
+    }
+}
+
+QString formatRelativeTime(qint64 timestamp)
+{
+    if (timestamp <= 0)
+        return {};
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 delta = qMax<qint64>(0, now - timestamp);
+    if (delta < 60)
+        return QObject::tr("刚刚");
+    if (delta < 3600)
+        return QObject::tr("%1 分钟前").arg(delta / 60);
+    if (delta < 86400)
+        return QObject::tr("%1 小时前").arg(delta / 3600);
+    return QObject::tr("%1 天前").arg(delta / 86400);
+}
+
+// ---------------------------------------------------------------------------
+// 账号 · 05 / 06 / 07：登录、注册、重置密码三视图弹窗
+// ---------------------------------------------------------------------------
+class AccountAuthDialog final : public Dialog {
+public:
+    AccountAuthDialog(QWidget *owner, InternetAccess &access, int initialTab)
+        : Dialog(owner, Width::Compact, tr("账号")), access_(access)
+    {
+        setObjectName("accountAuthDialog");
+        setAttribute(Qt::WA_DeleteOnClose);
+        auto *card = addCard(QMargins(16, 14, 16, 14), 8);
+        auto *surface = card->parentWidget();
+        stack_ = new QStackedWidget(surface);
+        stack_->setObjectName("accountAuthStack");
+        card->addWidget(stack_);
+
+        // Tab 0：登录账号
+        auto *login = new QWidget(stack_);
+        login->setObjectName("accountLoginTab");
+        auto *loginLayout = new QVBoxLayout(login);
+        loginLayout->setContentsMargins(0, 0, 0, 0);
+        loginLayout->setSpacing(8);
+        loginEmail_ = addLabeledInput(loginLayout, login, tr("邮箱"), "accountEmailInput",
+                                      tr("name@example.com"), 254);
+        loginEmail_->setInputMethodHints(Qt::ImhEmailCharactersOnly | Qt::ImhNoAutoUppercase);
+        loginPassword_ = addSecretInput(loginLayout, login, tr("密码"), "accountPasswordInput",
+                                        "accountPasswordToggle", nullptr);
+        auto *forgotRow = new QHBoxLayout;
+        forgotRow->setContentsMargins(0, 0, 0, 0);
+        forgotButton_ = makeInlineButton(login, tr("忘记密码？"));
+        forgotButton_->setObjectName("accountForgotButton");
+        forgotButton_->setAccessibleName(tr("忘记密码？"));
+        forgotRow->addWidget(forgotButton_);
+        forgotRow->addStretch(1);
+        loginLayout->addLayout(forgotRow);
+        loginMessage_ = makeMessageLabel(login, "accountLoginMessage");
+        loginLayout->addWidget(loginMessage_);
+        loginLayout->addStretch(1);
+        stack_->addWidget(login);
+
+        // Tab 1：注册账号
+        auto *reg = new QWidget(stack_);
+        reg->setObjectName("accountRegisterTab");
+        auto *regLayout = new QVBoxLayout(reg);
+        regLayout->setContentsMargins(0, 0, 0, 0);
+        regLayout->setSpacing(8);
+        registerEmail_ = addLabeledInput(regLayout, reg, tr("邮箱"), "registerEmailInput",
+                                         tr("name@example.com"), 254);
+        registerEmail_->setInputMethodHints(Qt::ImhEmailCharactersOnly | Qt::ImhNoAutoUppercase);
+        registerCode_ = addVerificationCodeInput(regLayout, reg, tr("邮箱验证码"), "registerCodeInput",
+                                                "registerSendCodeButton", &registerSendButton_);
+        registerPassword_ = addSecretInput(regLayout, reg, tr("设置密码"), "registerPasswordInput",
+                                           "registerPasswordToggle", nullptr);
+        registerPassword_->setPlaceholderText(tr("8~128 位密码"));
+        registerNickname_ = addLabeledInput(regLayout, reg, tr("昵称（可选）"), "registerNicknameInput",
+                                            tr("显示在设备列表中的称呼"), 64);
+        registerMessage_ = makeMessageLabel(reg, "accountRegisterMessage");
+        regLayout->addWidget(registerMessage_);
+        regLayout->addStretch(1);
+        stack_->addWidget(reg);
+
+        // Tab 2：重置密码
+        auto *reset = new QWidget(stack_);
+        reset->setObjectName("accountResetTab");
+        auto *resetLayout = new QVBoxLayout(reset);
+        resetLayout->setContentsMargins(0, 0, 0, 0);
+        resetLayout->setSpacing(8);
+        resetEmail_ = addLabeledInput(resetLayout, reset, tr("注册邮箱"), "resetEmailInput",
+                                      tr("name@example.com"), 254);
+        resetEmail_->setInputMethodHints(Qt::ImhEmailCharactersOnly | Qt::ImhNoAutoUppercase);
+        resetCode_ = addVerificationCodeInput(resetLayout, reset, tr("邮箱验证码"), "resetCodeInput",
+                                             "resetSendCodeButton", &resetSendButton_);
+        resetPassword_ = addSecretInput(resetLayout, reset, tr("新密码"), "resetPasswordInput",
+                                        "resetPasswordToggle", nullptr);
+        resetPassword_->setPlaceholderText(tr("8~128 位新密码"));
+        warnings_.append(new QFrame(reset));
+        auto *warning = warnings_.last();
+        warning->setObjectName("accountResetWarning");
+        warning->setAttribute(Qt::WA_StyledBackground);
+        auto *warningLayout = new QVBoxLayout(warning);
+        warningLayout->setContentsMargins(10, 8, 10, 8);
+        auto *warningLabel = Dialog::makeLabel(warning, tr("重置密码成功后，当前账号在其他设备上的登录会话将自动退出"),
+                                               Text::Primary);
+        warningLabel->setObjectName("accountResetWarningLabel");
+        warningLabel->setWordWrap(true);
+        warningLayout->addWidget(warningLabel);
+        resetLayout->addWidget(warning);
+        resetMessage_ = makeMessageLabel(reset, "accountResetMessage");
+        resetLayout->addWidget(resetMessage_);
+        resetLayout->addStretch(1);
+        stack_->addWidget(reset);
+
+        // 底栏：左侧链接与右侧取消/主按钮按当前视图显示。
+        toRegister_ = addFooterButton(tr("没有账号？去注册"), Role::Subtle, Side::Left);
+        toRegister_->setObjectName("accountToRegisterButton");
+        toLogin_ = addFooterButton(tr("已有账号？去登录"), Role::Subtle, Side::Left);
+        toLogin_->setObjectName("accountToLoginButton");
+        resetToLogin_ = addFooterButton(tr("返回登录"), Role::Subtle, Side::Left);
+        resetToLogin_->setObjectName("accountResetToLoginButton");
+        cancel_ = addFooterButton(tr("取消"), Role::Secondary);
+        cancel_->setObjectName("accountAuthCancel");
+        loginSubmit_ = addFooterButton(tr("登录"), Role::Primary);
+        loginSubmit_->setObjectName("accountLoginSubmit");
+        registerSubmit_ = addFooterButton(tr("注册并登录"), Role::Primary);
+        registerSubmit_->setObjectName("accountRegisterSubmit");
+        resetSubmit_ = addFooterButton(tr("确认重置"), Role::Primary);
+        resetSubmit_->setObjectName("accountResetSubmit");
+
+        registerCountdown_ = new QTimer(this);
+        registerCountdown_->setInterval(1000);
+        resetCountdown_ = new QTimer(this);
+        resetCountdown_->setInterval(1000);
+        connect(registerCountdown_, &QTimer::timeout, this, [this] {
+            if (--registerSecondsLeft_ > 0) {
+                registerSendButton_->setText(tr("%1s 后重发").arg(registerSecondsLeft_));
+            } else {
+                registerCountdown_->stop();
+                registerSendButton_->setText(tr("获取验证码"));
+                registerSendButton_->setEnabled(true);
+            }
+        });
+        connect(resetCountdown_, &QTimer::timeout, this, [this] {
+            if (--resetSecondsLeft_ > 0) {
+                resetSendButton_->setText(tr("%1s 后重发").arg(resetSecondsLeft_));
+            } else {
+                resetCountdown_->stop();
+                resetSendButton_->setText(tr("获取验证码"));
+                resetSendButton_->setEnabled(true);
+            }
+        });
+
+        connect(forgotButton_, &QPushButton::clicked, this, [this] {
+            const auto email = loginEmail_->text().trimmed();
+            if (!email.isEmpty())
+                resetEmail_->setText(email);
+            showTab(2);
+            if (resetEmail_->text().trimmed().isEmpty())
+                resetEmail_->setFocus();
+            else
+                resetCode_->setFocus();
+        });
+        connect(toRegister_, &QPushButton::clicked, this, [this] {
+            const auto email = loginEmail_->text().trimmed();
+            if (!email.isEmpty())
+                registerEmail_->setText(email);
+            showTab(1);
+            registerEmail_->setFocus();
+        });
+        connect(toLogin_, &QPushButton::clicked, this, [this] {
+            const auto email = registerEmail_->text().trimmed();
+            if (!email.isEmpty())
+                loginEmail_->setText(email);
+            showTab(0);
+            loginPassword_->setFocus();
+        });
+        connect(resetToLogin_, &QPushButton::clicked, this, [this] {
+            const auto email = resetEmail_->text().trimmed();
+            if (!email.isEmpty())
+                loginEmail_->setText(email);
+            showTab(0);
+            loginPassword_->setFocus();
+        });
+        connect(cancel_, &QPushButton::clicked, this, &QDialog::reject);
+        connect(loginSubmit_, &QPushButton::clicked, this, &AccountAuthDialog::submitLogin);
+        connect(registerSubmit_, &QPushButton::clicked, this, &AccountAuthDialog::submitRegister);
+        connect(resetSubmit_, &QPushButton::clicked, this, &AccountAuthDialog::submitReset);
+        connect(loginEmail_, &QLineEdit::returnPressed, this, [this] { loginPassword_->setFocus(); });
+        connect(loginPassword_, &QLineEdit::returnPressed, loginSubmit_, &QPushButton::click);
+        connect(registerCode_, &QLineEdit::returnPressed, this, [this] { registerPassword_->setFocus(); });
+        connect(registerNickname_, &QLineEdit::returnPressed, registerSubmit_, &QPushButton::click);
+        connect(resetCode_, &QLineEdit::returnPressed, this, [this] { resetPassword_->setFocus(); });
+        connect(resetPassword_, &QLineEdit::returnPressed, resetSubmit_, &QPushButton::click);
+        connect(registerSendButton_, &QPushButton::clicked, this, [this] {
+            requestEmailCode(registerEmail_, registerSendButton_, "register", 1);
+        });
+        connect(resetSendButton_, &QPushButton::clicked, this, [this] {
+            requestEmailCode(resetEmail_, resetSendButton_, "reset_password", 2);
+        });
+        connect(&access_, &InternetAccess::accountActionFinished, this, &AccountAuthDialog::handleActionFinished);
+        connect(&access_, &InternetAccess::accountSessionExpired, this, [this](const QString &message) {
+            showTab(0);
+            setMessage(loginMessage_, message.isEmpty() ? tr("账号登录已失效，请重新登录") : message,
+                       MessageTone::Error);
+            settleDialogSize(*this, 420);
+        });
+        connect(this, &Dialog::themeChanged, this, [this] {
+            for (auto *label : {loginMessage_, registerMessage_, resetMessage_})
+                if (label)
+                    applyMessageColor(label, label->property("accountMessageTone").toInt());
+            applyCustomTheme();
+        });
+        applyCustomTheme();
+        showTab(initialTab);
+    }
+
+    void showTab(int index)
+    {
+        index = qBound(0, index, 2);
+        stack_->setCurrentIndex(index);
+        for (auto *label : {loginMessage_, registerMessage_, resetMessage_})
+            setMessage(label, {}, MessageTone::None);
+        forgotButton_->setVisible(index == 0);
+        toRegister_->setVisible(index == 0);
+        toLogin_->setVisible(index == 1);
+        resetToLogin_->setVisible(index == 2);
+        loginSubmit_->setVisible(index == 0);
+        registerSubmit_->setVisible(index == 1);
+        resetSubmit_->setVisible(index == 2);
+        cancel_->setVisible(true);
+        if (index == 0) {
+            setWindowTitle(tr("登录账号"));
+            setHeader(Icon::None, tr("登录账号"), tr("使用邮箱和密码登录 WWMM 账号"));
+        } else if (index == 1) {
+            setWindowTitle(tr("注册账号"));
+            setHeader(Icon::None, tr("注册账号"), tr("验证邮箱后创建账号并登录"));
+        } else {
+            setWindowTitle(tr("重置密码"));
+            setHeader(Icon::None, tr("重置密码"), tr("通过邮箱验证码设置新密码"));
+        }
+        settleDialogSize(*this, 420);
+    }
+
 private:
+    void applyCustomTheme()
+    {
+        const auto &c = tokens(dark(this));
+        for (auto *warning : warnings_) {
+            warning->setStyleSheet(QStringLiteral(
+                "QFrame#accountResetWarning{background:%1;border:1px solid %2;border-radius:7px;}"
+                "QLabel#accountResetWarningLabel{color:%3;}")
+                .arg(color(c.warningBg), color(c.warningFg), color(c.warningFg)));
+        }
+    }
+
+    void setBusy(const QString &action, QPushButton *submit, const QString &busyText)
+    {
+        busyAction_ = action;
+        for (auto *button : {loginSubmit_, registerSubmit_, resetSubmit_})
+            button->setEnabled(false);
+        submit->setText(busyText);
+        submit->setEnabled(false);
+    }
+
+    void clearBusy()
+    {
+        busyAction_.clear();
+        loginSubmit_->setText(tr("登录"));
+        registerSubmit_->setText(tr("注册并登录"));
+        resetSubmit_->setText(tr("确认重置"));
+        for (auto *button : {loginSubmit_, registerSubmit_, resetSubmit_})
+            button->setEnabled(true);
+    }
+
+    void requestEmailCode(QLineEdit *emailInput, QPushButton *sendButton, const QString &purpose, int tab)
+    {
+        const auto email = emailInput->text().trimmed();
+        if (!validEmail(email)) {
+            showTabForError(tab, tr("请输入有效的邮箱地址。"));
+            emailInput->setFocus();
+            return;
+        }
+        if (!sendButton->isEnabled())
+            return;
+        pendingCodePurpose_ = purpose;
+        sendButton->setEnabled(false);
+        sendButton->setText(tr("发送中…"));
+        access_.sendEmailCode(email, purpose);
+    }
+
+    void startCodeCountdown(bool forReset)
+    {
+        auto *timer = forReset ? resetCountdown_ : registerCountdown_;
+        auto *button = forReset ? resetSendButton_ : registerSendButton_;
+        int &seconds = forReset ? resetSecondsLeft_ : registerSecondsLeft_;
+        seconds = 60;
+        button->setEnabled(false);
+        button->setText(tr("%1s 后重发").arg(seconds));
+        timer->start(1000);
+    }
+
+    void showTabForError(int tab, const QString &message)
+    {
+        showTab(tab);
+        auto *label = tab == 0 ? loginMessage_ : tab == 1 ? registerMessage_ : resetMessage_;
+        setMessage(label, message, MessageTone::Error);
+        settleDialogSize(*this, 420);
+    }
+
+    void submitLogin()
+    {
+        if (!busyAction_.isEmpty())
+            return;
+        const auto email = loginEmail_->text().trimmed();
+        if (!validEmail(email)) {
+            showTabForError(0, tr("请输入有效的邮箱地址。"));
+            loginEmail_->setFocus();
+            return;
+        }
+        if (loginPassword_->text().isEmpty()) {
+            showTabForError(0, tr("请输入密码。"));
+            loginPassword_->setFocus();
+            return;
+        }
+        showTab(0);
+        setBusy("account.login", loginSubmit_, tr("登录中…"));
+        access_.loginAccount(email, loginPassword_->text());
+    }
+
+    void submitRegister()
+    {
+        if (!busyAction_.isEmpty())
+            return;
+        const auto email = registerEmail_->text().trimmed();
+        if (!validEmail(email)) {
+            showTabForError(1, tr("请输入有效的邮箱地址。"));
+            registerEmail_->setFocus();
+            return;
+        }
+        if (registerCode_->text().size() != 6) {
+            showTabForError(1, tr("请输入 6 位邮箱验证码。"));
+            registerCode_->setFocus();
+            return;
+        }
+        if (registerPassword_->text().isEmpty()) {
+            showTabForError(1, tr("请输入要设置的密码。"));
+            registerPassword_->setFocus();
+            return;
+        }
+        showTab(1);
+        setBusy("account.register", registerSubmit_, tr("注册中…"));
+        access_.registerAccount(email, registerPassword_->text(), registerCode_->text(),
+                                registerNickname_->text().trimmed());
+    }
+
+    void submitReset()
+    {
+        if (!busyAction_.isEmpty())
+            return;
+        const auto email = resetEmail_->text().trimmed();
+        if (!validEmail(email)) {
+            showTabForError(2, tr("请输入有效的注册邮箱。"));
+            resetEmail_->setFocus();
+            return;
+        }
+        if (resetCode_->text().size() != 6) {
+            showTabForError(2, tr("请输入 6 位邮箱验证码。"));
+            resetCode_->setFocus();
+            return;
+        }
+        if (resetPassword_->text().isEmpty()) {
+            showTabForError(2, tr("请输入新密码。"));
+            resetPassword_->setFocus();
+            return;
+        }
+        showTab(2);
+        setBusy("account.resetPassword", resetSubmit_, tr("重置中…"));
+        access_.resetPassword(email, resetCode_->text(), resetPassword_->text());
+    }
+
+    void handleActionFinished(const QString &action, bool ok, const QString &code, const QString &message)
+    {
+        Q_UNUSED(code);
+        if (action == QStringLiteral("account.sendCode")) {
+            const bool forReset = pendingCodePurpose_ == QStringLiteral("reset_password") ||
+                                  (pendingCodePurpose_.isEmpty() && stack_->currentIndex() == 2);
+            pendingCodePurpose_.clear();
+            auto *button = forReset ? resetSendButton_ : registerSendButton_;
+            auto *label = forReset ? resetMessage_ : registerMessage_;
+            const int tab = forReset ? 2 : 1;
+            if (ok) {
+                showTab(tab == 2 ? 2 : 1);
+                setMessage(label, tr("验证码已发送，请查收邮箱。"), MessageTone::Info);
+                startCodeCountdown(forReset);
+            } else {
+                button->setEnabled(true);
+                button->setText(tr("获取验证码"));
+                showTabForError(tab, message.isEmpty() ? tr("验证码发送失败，请稍后重试。") : message);
+                return;
+            }
+            settleDialogSize(*this, 420);
+            return;
+        }
+        if (action == QStringLiteral("account.login")) {
+            clearBusy();
+            if (ok) {
+                loginPassword_->clear();
+                accept();
+            } else {
+                showTabForError(0, message.isEmpty() ? tr("登录失败，请检查邮箱和密码。") : message);
+            }
+            return;
+        }
+        if (action == QStringLiteral("account.register")) {
+            clearBusy();
+            if (ok) {
+                registerPassword_->clear();
+                registerCode_->clear();
+                accept();
+            } else {
+                showTabForError(1, message.isEmpty() ? tr("注册失败，请稍后重试。") : message);
+            }
+            return;
+        }
+        if (action == QStringLiteral("account.resetPassword")) {
+            clearBusy();
+            if (ok) {
+                const auto email = resetEmail_->text().trimmed();
+                resetCode_->clear();
+                resetPassword_->clear();
+                if (!email.isEmpty())
+                    loginEmail_->setText(email);
+                loginPassword_->clear();
+                showTab(0);
+                setMessage(loginMessage_, tr("密码重置成功，请使用新密码登录。"), MessageTone::Success);
+                loginPassword_->setFocus();
+                settleDialogSize(*this, 420);
+            } else {
+                showTabForError(2, message.isEmpty() ? tr("重置密码失败，请稍后重试。") : message);
+            }
+        }
+    }
+
     InternetAccess &access_;
-    QStackedWidget *stack_;
-    QLineEdit *address_, *code_;
-    QLabel *id_, *setupNote_, *receiveNote_, *routeNote_;
-    bool editing_ = false, failed_ = false;
+    QStackedWidget *stack_ = nullptr;
+    QLineEdit *loginEmail_ = nullptr, *loginPassword_ = nullptr;
+    QLineEdit *registerEmail_ = nullptr, *registerCode_ = nullptr, *registerPassword_ = nullptr,
+              *registerNickname_ = nullptr;
+    QLineEdit *resetEmail_ = nullptr, *resetCode_ = nullptr, *resetPassword_ = nullptr;
+    QPushButton *forgotButton_ = nullptr, *registerSendButton_ = nullptr, *resetSendButton_ = nullptr;
+    QPushButton *toRegister_ = nullptr, *toLogin_ = nullptr, *resetToLogin_ = nullptr;
+    QPushButton *cancel_ = nullptr, *loginSubmit_ = nullptr, *registerSubmit_ = nullptr, *resetSubmit_ = nullptr;
+    QLabel *loginMessage_ = nullptr, *registerMessage_ = nullptr, *resetMessage_ = nullptr;
+    QList<QFrame *> warnings_;
+    QTimer *registerCountdown_ = nullptr, *resetCountdown_ = nullptr;
+    int registerSecondsLeft_ = 0, resetSecondsLeft_ = 0;
+    QString busyAction_, pendingCodePurpose_;
 };
 
-class PairDialog final : public Dialog {
+// ---------------------------------------------------------------------------
+// 账号 · 08：本机远程访问验证设置
+// ---------------------------------------------------------------------------
+class AccountAccessModeDialog final : public Dialog {
 public:
-    PairDialog(QWidget *owner, InternetAccess &a) : Dialog(owner, Width::Standard, tr("公网配对")), access_(a)
+    AccountAccessModeDialog(QWidget *owner, InternetAccess &access)
+        : Dialog(owner, Width::Standard, tr("本机远程访问验证设置")), access_(access)
     {
-        setObjectName("internetPairDialog");
+        setObjectName("accountAccessModeDialog");
         setAttribute(Qt::WA_DeleteOnClose);
-        replaceHeader(choices(this, {tr("连接对方"), tr("让对方连接")}, "internetPairTab", 0, [this](int index) {
-            if (giving_ != bool(index)) {
-                giving_ = index;
-                offered_ = false;
-                access_.cancelPair();
-                code_->clear();
-                updatePage();
-            }
-        }));
-        auto *card = addCard({}, 0);
-        stack_ = new QStackedWidget(this);
-        card->addWidget(stack_);
-        stack_->setFixedHeight(231);
-        auto *join = page(stack_);
-        join->setContentsMargins(16, 14, 16, 14);
-        join->setSpacing(6);
-        id_ = field(join, tr("对方设备 ID"), "internetTarget");
-        code_ = field(join, tr("8 位配对码"), "internetPairCode");
-        for (auto *box : {id_, code_}) {
-            setMonospaceFont(*box);
-            box->setInputMethodHints(Qt::ImhDigitsOnly);
-            box->setMaxLength(24);
+        setHeader(Icon::None, tr("本机远程访问验证设置"), tr("控制同账号设备访问本机时的验证方式"));
+
+        // 顶部总开关卡片
+        auto *switchCard = addCard(QMargins(14, 12, 14, 12), 4);
+        auto *switchSurface = switchCard->parentWidget();
+        switchSurface->setObjectName("accountAllowControlCard");
+        allowSwitch_ = new InternetSwitch(switchSurface, tr("允许同账号设备控制本机"), "accountAllowControlSwitch");
+        switchCard->addWidget(allowSwitch_);
+        auto *switchNote = Dialog::makeLabel(switchSurface, tr("关闭后，同账号设备无法查看或控制本机。"), Text::Secondary);
+        switchNote->setWordWrap(true);
+        switchCard->addWidget(switchNote);
+
+        // 三选一访问模式卡片
+        auto *directCardLayout = addCard(QMargins(14, 12, 14, 12), 4);
+        directCard_ = qobject_cast<QFrame *>(directCardLayout->parentWidget());
+        directCard_->setObjectName("accountModeDirectCard");
+        auto *directRow = new QHBoxLayout;
+        directRow->setSpacing(8);
+        directRadio_ = new QRadioButton(tr("无需密码 · 同账号直接访问"), directCard_);
+        directRadio_->setObjectName("modeDirectRadio");
+        directRadio_->setAccessibleName(tr("无需密码 · 同账号直接访问"));
+        directRow->addWidget(directRadio_);
+        auto *defaultBadge = Dialog::makeBadge(directCard_, tr("默认"), Tone::Success);
+        defaultBadge->setObjectName("modeDirectDefaultBadge");
+        directRow->addWidget(defaultBadge);
+        directRow->addStretch(1);
+        directCardLayout->addLayout(directRow);
+        auto *directNote = Dialog::makeLabel(directCard_, tr("同账号登录的设备可直接查看或控制本机，无需输入密码。"),
+                                             Text::Secondary);
+        directNote->setWordWrap(true);
+        directCardLayout->addWidget(directNote);
+
+        auto *fixedCardLayout = addCard(QMargins(14, 12, 14, 12), 6);
+        fixedCard_ = qobject_cast<QFrame *>(fixedCardLayout->parentWidget());
+        fixedCard_->setObjectName("accountModeFixedCard");
+        fixedRadio_ = new QRadioButton(tr("固定安全密码验证"), fixedCard_);
+        fixedRadio_->setObjectName("modeFixedRadio");
+        fixedRadio_->setAccessibleName(tr("固定安全密码验证"));
+        fixedCardLayout->addWidget(fixedRadio_);
+        auto *fixedNote = Dialog::makeLabel(fixedCard_, tr("同账号设备需要输入本机设置的安全密码。"), Text::Secondary);
+        fixedNote->setWordWrap(true);
+        fixedCardLayout->addWidget(fixedNote);
+        fixedFields_ = new QWidget(fixedCard_);
+        fixedFields_->setObjectName("fixedPasswordFields");
+        auto *fixedLayout = new QVBoxLayout(fixedFields_);
+        fixedLayout->setContentsMargins(20, 2, 0, 0);
+        fixedLayout->setSpacing(6);
+        fixedPasswordInput_ = addSecretInput(fixedLayout, fixedFields_, tr("安全密码"), "fixedPasswordInput",
+                                             "fixedPasswordToggle", nullptr);
+        fixedPasswordConfirmInput_ = addSecretInput(fixedLayout, fixedFields_, tr("确认安全密码"),
+                                                    "fixedPasswordConfirmInput", "fixedPasswordConfirmToggle", nullptr);
+        const bool hasFixed = access_.hasFixedPassword();
+        fixedPasswordInput_->setPlaceholderText(hasFixed ? tr("留空则保持当前密码不变") : tr("请输入 4~64 位安全密码"));
+        fixedPasswordConfirmInput_->setPlaceholderText(hasFixed ? tr("留空则保持当前密码不变") : tr("请再次输入安全密码"));
+        fixedCardLayout->addWidget(fixedFields_);
+
+        auto *oneTimeCardLayout = addCard(QMargins(14, 12, 14, 12), 6);
+        oneTimeCard_ = qobject_cast<QFrame *>(oneTimeCardLayout->parentWidget());
+        oneTimeCard_->setObjectName("accountModeOneTimeCard");
+        oneTimeRadio_ = new QRadioButton(tr("一次性动态密码验证（自动生成）"), oneTimeCard_);
+        oneTimeRadio_->setObjectName("modeOneTimeRadio");
+        oneTimeRadio_->setAccessibleName(tr("一次性动态密码验证（自动生成）"));
+        oneTimeCardLayout->addWidget(oneTimeRadio_);
+        auto *oneTimeNote = Dialog::makeLabel(oneTimeCard_, tr("本机生成 6 位动态码，每次连接使用后立即作废。"),
+                                              Text::Secondary);
+        oneTimeNote->setWordWrap(true);
+        oneTimeCardLayout->addWidget(oneTimeNote);
+        oneTimeFields_ = new QWidget(oneTimeCard_);
+        oneTimeFields_->setObjectName("oneTimePasswordFields");
+        auto *oneTimeLayout = new QVBoxLayout(oneTimeFields_);
+        oneTimeLayout->setContentsMargins(20, 2, 0, 0);
+        oneTimeLayout->setSpacing(6);
+        auto *codeRow = new QHBoxLayout;
+        codeRow->setSpacing(8);
+        oneTimeCodeLabel_ = new QLabel(oneTimeFields_);
+        oneTimeCodeLabel_->setObjectName("oneTimeCodeLabel");
+        oneTimeCodeLabel_->setAccessibleName(tr("本机一次性动态密码"));
+        oneTimeCodeLabel_->setAlignment(Qt::AlignCenter);
+        UnifiedDialog::setMonospaceFont(*oneTimeCodeLabel_);
+        auto codeFont = oneTimeCodeLabel_->font();
+        codeFont.setPixelSize(25);
+        codeFont.setWeight(QFont::DemiBold);
+        codeFont.setLetterSpacing(QFont::AbsoluteSpacing, 4);
+        oneTimeCodeLabel_->setFont(codeFont);
+        oneTimeCodeLabel_->setMinimumHeight(40);
+        codeRow->addWidget(oneTimeCodeLabel_, 1);
+        oneTimeCountdownLabel_ = Dialog::makeLabel(oneTimeFields_, {}, Text::Secondary);
+        oneTimeCountdownLabel_->setObjectName("oneTimeCountdownLabel");
+        oneTimeCountdownLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        oneTimeCountdownLabel_->setMinimumWidth(92);
+        codeRow->addWidget(oneTimeCountdownLabel_);
+        oneTimeLayout->addLayout(codeRow);
+        auto *oneTimeButtons = new QHBoxLayout;
+        oneTimeButtons->setSpacing(8);
+        copyOneTimeCodeButton_ = makeInlineButton(oneTimeFields_, tr("复制"));
+        copyOneTimeCodeButton_->setObjectName("copyOneTimeCodeButton");
+        refreshOneTimeCodeButton_ = makeInlineButton(oneTimeFields_, tr("立即换码"));
+        refreshOneTimeCodeButton_->setObjectName("refreshOneTimeCodeButton");
+        oneTimeButtons->addWidget(copyOneTimeCodeButton_);
+        oneTimeButtons->addWidget(refreshOneTimeCodeButton_);
+        oneTimeButtons->addStretch(1);
+        oneTimeLayout->addLayout(oneTimeButtons);
+        oneTimeCardLayout->addWidget(oneTimeFields_);
+
+        errorLabel_ = addBodyNote({});
+        errorLabel_->setObjectName("accessModeErrorLabel");
+        errorLabel_->setWordWrap(true);
+        errorLabel_->setVisible(false);
+        privacyLabel_ = addBodyNote(tr("固定密码与动态密码均仅在被控端本地保存与端到端校验，服务器无法获取"),
+                                    Text::Secondary);
+        privacyLabel_->setObjectName("accessModePrivacyBar");
+        privacyLabel_->setWordWrap(true);
+        privacyLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+        auto *cancel = addFooterButton(tr("取消"), Role::Secondary);
+        cancel->setObjectName("cancelAccessModeButton");
+        saveButton_ = addFooterButton(tr("保存设置"), Role::Primary);
+        saveButton_->setObjectName("saveAccessModeButton");
+
+        // 初始状态来自当前策略；未登录时默认关闭被控开关。
+        allowSwitch_->setChecked(access_.receiving());
+        const auto mode = access_.accessMode();
+        auto *group = new QButtonGroup(this);
+        group->setExclusive(true);
+        group->addButton(directRadio_, int(AccessMode::Direct));
+        group->addButton(fixedRadio_, int(AccessMode::FixedPassword));
+        group->addButton(oneTimeRadio_, int(AccessMode::OneTimePassword));
+        if (mode == AccessMode::FixedPassword)
+            fixedRadio_->setChecked(true);
+        else if (mode == AccessMode::OneTimePassword)
+            oneTimeRadio_->setChecked(true);
+        else
+            directRadio_->setChecked(true);
+
+        copyFeedback_ = new QTimer(this);
+        copyFeedback_->setSingleShot(true);
+        copyFeedback_->setInterval(1500);
+        connect(copyFeedback_, &QTimer::timeout, this, [this] { copyOneTimeCodeButton_->setText(tr("复制")); });
+
+        if (oneTimeRadio_->isChecked() && access_.oneTimePassword().isEmpty())
+            access_.refreshOneTimePassword();
+
+        connect(allowSwitch_, &QCheckBox::toggled, this, [this] { updateStates(); });
+        connect(group, &QButtonGroup::idClicked, this, [this](int) { updateStates(); });
+        for (auto *radio : {directRadio_, fixedRadio_, oneTimeRadio_}) {
+            connect(radio, &QRadioButton::toggled, this, [this](bool checked) {
+                if (checked)
+                    updateStates();
+            });
         }
-        joinNote_ = note(join, tr("请向对方索取临时配对码。配对成功后，仍需对方确认每次连接。"));
-        join->addStretch();
-        auto *give = page(stack_);
-        give->setContentsMargins(16, 14, 16, 14);
-        idRow(give, tr("本机设备 ID"))->setText(InternetAccess::formatId(a.id()));
-        give->addWidget(makeDivider(this));
-        auto *row = new QHBoxLayout;
-        offeredCode_ = makeLabel(this);
-        offeredCode_->setObjectName("internetOfferedCode");
-        setMonospaceFont(*offeredCode_);
-        auto font = offeredCode_->font();
-        font.setPixelSize(24);
-        font.setWeight(QFont::DemiBold);
-        offeredCode_->setFont(font);
-        row->addWidget(offeredCode_);
-        row->addStretch();
-        copy_ = makeInlineButton(this, tr("复制配对码"));
-        row->addWidget(copy_);
-        give->addLayout(row);
-        details_ = note(give, {});
-        progress_ = new QProgressBar(this);
-        progress_->setRange(0, 120);
-        progress_->setTextVisible(false);
-        progress_->setFixedHeight(6);
-        give->addWidget(progress_);
-        publicHint_ = note(give, {});
-        give->addStretch();
-        auto *locked = page(stack_);
-        locked->setContentsMargins(16, 14, 16, 14);
-        auto *why = note(locked, tr("尚未开启公网接收"), Text::Primary);
-        auto heading = why->font();
-        heading.setWeight(QFont::DemiBold);
-        heading.setPixelSize(14);
-        why->setFont(heading);
-        note(locked, tr("要让对方与你配对，请先到公网访问设置中开启「允许通过公网连接本机」，然后生成临时配对码。"));
-        note(locked, tr("开启后，每次查看或控制仍需要你在本机确认。"));
-        locked->addStretch();
-        cancel_ = addFooterButton(tr("取消"), Role::Secondary);
-        action_ = addFooterButton(tr("配对"), Role::Primary);
-        action_->setObjectName("internetPairApply");
-        connect(copy_, &QPushButton::clicked, this, [this] {
-            if (access_.secondsLeft())
-                QApplication::clipboard()->setText(access_.code());
+        connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+        connect(saveButton_, &QPushButton::clicked, this, &AccountAccessModeDialog::save);
+        connect(copyOneTimeCodeButton_, &QPushButton::clicked, this, [this] {
+            ensureOneTimeCode();
+            const auto code = access_.oneTimePassword();
+            if (code.isEmpty())
+                return;
+            QApplication::clipboard()->setText(code);
+            copyOneTimeCodeButton_->setText(tr("已复制"));
+            copyFeedback_->start();
         });
-        connect(cancel_, &QPushButton::clicked, this, [this] {
-            if (giving_ && access_.secondsLeft()) {
-                offered_ = false;
-                access_.cancelPair();
-                updatePage();
-            } else {
-                reject();
-            }
+        connect(refreshOneTimeCodeButton_, &QPushButton::clicked, this, [this] {
+            access_.refreshOneTimePassword();
+            updateOneTimeDisplay();
         });
-        connect(action_, &QPushButton::clicked, this, [this] {
-            if (!giving_) {
-                access_.pair(id_->text(), code_->text());
-            } else if (!access_.receiving()) {
-                reject();
-                openInternetSettings(parentWidget(), access_);
-            } else {
-                offered_ = true;
-                access_.offer();
-                updatePage();
-            }
+        oneTimeTimer_ = new QTimer(this);
+        oneTimeTimer_->setInterval(1000);
+        connect(oneTimeTimer_, &QTimer::timeout, this, [this] {
+            if (oneTimeRadio_->isChecked() && access_.oneTimePasswordSecondsLeft() <= 0)
+                access_.refreshOneTimePassword();
+            updateOneTimeDisplay();
         });
-        connect(&a, &InternetAccess::changed, this, &PairDialog::updatePage);
-        connect(&a, &InternetAccess::pairFinished, this, [this](bool ok, const QString &msg) {
-            if (ok)
-                return accept();
-            joinNote_->setText(msg);
-            code_->clear();
-            if (!giving_)
-                code_->setFocus();
-            updatePage();
+        oneTimeTimer_->start();
+        connect(&access_, &InternetAccess::changed, this, [this] { updateOneTimeDisplay(); });
+        connect(this, &Dialog::themeChanged, this, [this] {
+            if (errorLabel_ && errorLabel_->isVisible())
+                applyMessageColor(errorLabel_, 3);
+            applyTheme();
+            settleDialogSize(*this, 440);
         });
-        connect(this, &QDialog::finished, this, [this] {
-            // 离线关窗时取消配对也会发出 changed，先解除订阅，避免再次关闭本窗口。
-            access_.disconnect(this);
-            access_.cancelPair();
-        });
-        for (auto *box : {id_, code_})
-            connect(box, &QLineEdit::textChanged, this, &PairDialog::updatePage);
-        auto *timer = new QTimer(this);
-        connect(timer, &QTimer::timeout, this, &PairDialog::updatePage);
-        timer->start(1000);
-        updatePage();
-        id_->setFocus();
+        updateStates();
     }
+
 private:
-    void updatePage()
+    void ensureOneTimeCode()
     {
-        if (!access_.online())
-            return reject();
-        const auto valid = access_.secondsLeft() > 0;
-        const auto disabled = !access_.receiving();
-        stack_->setCurrentIndex(!giving_ ? 0 : disabled ? 2 : 1);
-        const auto code = access_.code();
-        offeredCode_->setText(valid ? code.left(4) + u' ' + code.mid(4) : QString());
-        offeredCode_->setVisible(valid);
-        progress_->setVisible(valid);
-        copy_->setVisible(valid);
-        progress_->setValue(access_.secondsLeft());
-        details_->setText(valid ? tr("剩余 %1 秒　·　可尝试 %2 次").arg(access_.secondsLeft()).arg(access_.attemptsLeft())
-                  : offered_ ? tr("配对码已失效。请生成新的配对码。") : tr("生成临时配对码"));
-        publicHint_->setText(valid ? tr("仅与信任的人分享配对码。对方配对成功或你停止配对后，配对码立即失效。")
-                             : tr("配对码有效期为 120 秒，最多可尝试 5 次。请将本机设备 ID 和临时配对码告诉对方。"));
-        action_->setText(!giving_ ? (access_.pairing() ? tr("正在验证") : tr("配对")) :
-                         disabled ? tr("前往设置") : valid ? tr("换一个码") : offered_ ? tr("生成新码") : tr("生成配对码"));
-        cancel_->setText(!giving_ || disabled ? tr("取消") : valid ? tr("停止配对") : tr("关闭"));
-        const auto target = InternetAccess::digits(id_->text());
-        action_->setEnabled(!access_.pairing() && (giving_ ||
-            (!InternetAccess::formatId(target).isEmpty() && validPairCode(InternetAccess::digits(code_->text())))));
+        if (!oneTimeRadio_->isChecked() || !access_.oneTimePassword().isEmpty() || refreshing_)
+            return;
+        refreshing_ = true;
+        access_.refreshOneTimePassword();
+        refreshing_ = false;
     }
+
+    void updateOneTimeDisplay()
+    {
+        if (!oneTimeCodeLabel_ || !oneTimeCountdownLabel_)
+            return;
+        const auto code = access_.oneTimePassword();
+        oneTimeCodeLabel_->setText(code);
+        const int seconds = access_.oneTimePasswordSecondsLeft();
+        oneTimeCountdownLabel_->setText(seconds > 0 ? tr("剩余 %1 秒").arg(seconds) : tr("已失效"));
+    }
+
+    void updateCardStyle(QFrame *card, bool selected, bool enabled)
+    {
+        if (!card)
+            return;
+        const auto &c = tokens(dark(this));
+        const char *bg = !enabled ? c.footer : c.surface;
+        const char *border = !enabled ? c.border : selected ? c.focus : c.cardBorder;
+        const char *radioColor = enabled ? c.text : c.disabledText;
+        card->setStyleSheet(QStringLiteral(
+            "QFrame#%1{background:%2;border:1px solid %3;border-radius:10px;}"
+            "QRadioButton{color:%4;font-size:12px;}"
+            "QRadioButton:disabled{color:%5;}")
+            .arg(card->objectName(), color(bg), color(border), color(radioColor), color(c.disabledText)));
+    }
+
+    void applyTheme()
+    {
+        const auto &c = tokens(dark(this));
+        const bool allowed = allowSwitch_->isChecked();
+        updateCardStyle(directCard_, directRadio_->isChecked(), allowed);
+        updateCardStyle(fixedCard_, fixedRadio_->isChecked(), allowed);
+        updateCardStyle(oneTimeCard_, oneTimeRadio_->isChecked(), allowed);
+        if (oneTimeCodeLabel_) {
+            oneTimeCodeLabel_->setStyleSheet(QStringLiteral(
+                "QLabel#oneTimeCodeLabel{background:%1;color:%2;border:1px solid %3;border-radius:7px;}")
+                .arg(color(c.input), color(c.text), color(c.inputBorder)));
+        }
+        if (privacyLabel_) {
+            privacyLabel_->setStyleSheet(QStringLiteral(
+                "QLabel#accessModePrivacyBar{background:%1;color:%2;border-radius:7px;padding:8px 10px;}")
+                .arg(color(c.successBg), color(c.successFg)));
+        }
+        if (errorLabel_)
+            applyMessageColor(errorLabel_, 3);
+        if (oneTimeCountdownLabel_)
+            oneTimeCountdownLabel_->setStyleSheet(
+                QStringLiteral("QLabel{color:%1;}").arg(color(c.secondary)));
+        if (allowSwitch_)
+            allowSwitch_->update();
+    }
+
+    void updateStates()
+    {
+        const bool allowed = allowSwitch_->isChecked();
+        directCard_->setEnabled(allowed);
+        fixedCard_->setEnabled(allowed);
+        oneTimeCard_->setEnabled(allowed);
+        fixedFields_->setVisible(fixedRadio_->isChecked());
+        oneTimeFields_->setVisible(oneTimeRadio_->isChecked());
+        if (errorLabel_ && errorLabel_->isVisible()) {
+            errorLabel_->setText({});
+            errorLabel_->setVisible(false);
+        }
+        ensureOneTimeCode();
+        updateOneTimeDisplay();
+        applyTheme();
+        settleDialogSize(*this, 440);
+    }
+
+    void showError(const QString &message)
+    {
+        errorLabel_->setText(message);
+        errorLabel_->setVisible(true);
+        applyMessageColor(errorLabel_, 3);
+        settleDialogSize(*this, 440);
+    }
+
+    void save()
+    {
+        const bool allowed = allowSwitch_->isChecked();
+        const AccessMode mode = directRadio_->isChecked() ? AccessMode::Direct
+                                : fixedRadio_->isChecked() ? AccessMode::FixedPassword
+                                                           : AccessMode::OneTimePassword;
+        std::optional<QString> newFixedPassword;
+        if (allowed && mode == AccessMode::FixedPassword) {
+            const auto first = fixedPasswordInput_->text();
+            const auto confirm = fixedPasswordConfirmInput_->text();
+            if (first.isEmpty() && confirm.isEmpty()) {
+                if (!access_.hasFixedPassword()) {
+                    showError(tr("请设置安全密码（4~64 位）。"));
+                    fixedPasswordInput_->setFocus();
+                    return;
+                }
+            } else {
+                if (first != confirm) {
+                    showError(tr("两次输入的安全密码不一致。"));
+                    fixedPasswordConfirmInput_->setFocus();
+                    return;
+                }
+                if (first.size() < 4 || first.size() > 64) {
+                    showError(tr("安全密码长度需为 4~64 位。"));
+                    fixedPasswordInput_->setFocus();
+                    return;
+                }
+                newFixedPassword = first;
+            }
+        }
+        if (errorLabel_ && errorLabel_->isVisible()) {
+            errorLabel_->setText({});
+            errorLabel_->setVisible(false);
+        }
+        access_.setAccountAccessPolicy(allowed, mode, newFixedPassword);
+        accept();
+    }
+
     InternetAccess &access_;
-    QStackedWidget *stack_;
-    QLineEdit *id_, *code_;
-    QLabel *joinNote_, *offeredCode_, *publicHint_, *details_;
-    QPushButton *action_, *cancel_, *copy_;
-    QProgressBar *progress_;
-    bool giving_ = false, offered_ = false;
+    QFrame *directCard_ = nullptr, *fixedCard_ = nullptr, *oneTimeCard_ = nullptr;
+    QWidget *fixedFields_ = nullptr, *oneTimeFields_ = nullptr;
+    InternetSwitch *allowSwitch_ = nullptr;
+    QRadioButton *directRadio_ = nullptr, *fixedRadio_ = nullptr, *oneTimeRadio_ = nullptr;
+    QLineEdit *fixedPasswordInput_ = nullptr, *fixedPasswordConfirmInput_ = nullptr;
+    QLabel *oneTimeCodeLabel_ = nullptr, *oneTimeCountdownLabel_ = nullptr;
+    QPushButton *copyOneTimeCodeButton_ = nullptr, *refreshOneTimeCodeButton_ = nullptr;
+    QLabel *errorLabel_ = nullptr, *privacyLabel_ = nullptr;
+    QPushButton *saveButton_ = nullptr;
+    QTimer *copyFeedback_ = nullptr, *oneTimeTimer_ = nullptr;
+    bool refreshing_ = false;
 };
-} // namespace
+
+// ---------------------------------------------------------------------------
+// 账号 · 09 / 09b：访问密码验证弹窗（固定安全密码 / 一次性动态密码）
+// ---------------------------------------------------------------------------
+} // 匿名命名空间
+
+// ---------------------------------------------------------------------------
+// 账号 · 10：账号设备管理
+// ---------------------------------------------------------------------------
+namespace {
+class AccountDevicesDialog final : public Dialog {
+public:
+    AccountDevicesDialog(QWidget *owner, InternetAccess &access)
+        : Dialog(owner, Width::Wide, tr("账号设备管理")), access_(access)
+    {
+        setObjectName("accountDevicesDialog");
+        setAttribute(Qt::WA_DeleteOnClose);
+        setHeader(Icon::None, tr("账号设备管理"), tr("查看并管理绑定到当前账号的设备"));
+        auto *card = addCard(QMargins(12, 10, 12, 10), 8);
+        auto *surface = card->parentWidget();
+        message_ = Dialog::makeLabel(surface, {}, Text::Primary);
+        message_->setObjectName("accountDevicesMessage");
+        message_->setWordWrap(true);
+        message_->setVisible(false);
+        card->addWidget(message_);
+        scroll_ = new QScrollArea(surface);
+        scroll_->setObjectName("accountDevicesList");
+        scroll_->setFrameShape(QFrame::NoFrame);
+        scroll_->setWidgetResizable(true);
+        scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll_->setFixedHeight(260);
+        scroll_->viewport()->setAutoFillBackground(false);
+        container_ = new QWidget(scroll_);
+        container_->setObjectName("accountDevicesContainer");
+        container_->setAutoFillBackground(false);
+        cardsLayout_ = new QVBoxLayout(container_);
+        cardsLayout_->setContentsMargins(0, 0, 0, 0);
+        cardsLayout_->setSpacing(8);
+        scroll_->setWidget(container_);
+        card->addWidget(scroll_);
+        auto *done = addFooterButton(tr("完成"), Role::Primary);
+        done->setObjectName("closeAccountDevicesDialog");
+        connect(done, &QPushButton::clicked, this, &QDialog::accept);
+        connect(&access_, &InternetAccess::changed, this, [this] { refreshCards(); });
+        connect(&access_, &InternetAccess::accountActionFinished, this, &AccountDevicesDialog::handleAction);
+        connect(this, &Dialog::themeChanged, this, [this] {
+            applyTheme();
+            refreshCards();
+        });
+        applyTheme();
+        setMessage(tr("正在加载账号设备…"), MessageTone::Info);
+        access_.refreshAccountDevices();
+        refreshCards();
+    }
+
+private:
+    void applyTheme()
+    {
+        if (scroll_) {
+            scroll_->setStyleSheet(QStringLiteral(
+                "QScrollArea{background:transparent;border:none;}"
+                "QWidget#accountDevicesContainer{background:transparent;}"));
+        }
+        if (message_ && message_->isVisible())
+            applyMessageColor(message_, messageTone_);
+    }
+
+    void setMessage(const QString &text, MessageTone tone)
+    {
+        messageTone_ = int(tone);
+        if (!message_)
+            return;
+        message_->setText(text);
+        message_->setVisible(!text.isEmpty());
+        applyMessageColor(message_, messageTone_);
+    }
+
+    void handleAction(const QString &action, bool ok, const QString &code, const QString &message)
+    {
+        Q_UNUSED(code);
+        if (action == QStringLiteral("account.devices")) {
+            if (!ok) {
+                setMessage(message.isEmpty() ? tr("无法获取账号设备列表。") : message, MessageTone::Error);
+                return;
+            }
+            setMessage({}, MessageTone::None);
+            refreshCards();
+            return;
+        }
+        if (action == QStringLiteral("account.patchDevice") || action == QStringLiteral("account.deleteDevice")) {
+            if (!ok) {
+                if (isVisible()) {
+                    const auto prefix = action == QStringLiteral("account.deleteDevice") ? tr("解绑失败：")
+                                                                                          : tr("重命名失败：");
+                    setMessage(prefix + (message.isEmpty() ? tr("请稍后重试。") : message), MessageTone::Error);
+                }
+            } else if (messageTone_ == int(MessageTone::Error)) {
+                setMessage({}, MessageTone::None);
+            }
+            refreshCards();
+        }
+    }
+
+    QFrame *makeCard(const AccountDevice &device, bool self, bool night)
+    {
+        const auto &c = tokens(night);
+        const auto displayName = device.name.isEmpty() ? device.id : device.name;
+        auto *card = new QFrame(container_);
+        card->setObjectName("accountDeviceCard");
+        card->setProperty("deviceId", device.id);
+        card->setProperty("self", self);
+        card->setAttribute(Qt::WA_StyledBackground);
+        card->setStyleSheet(QStringLiteral(
+            "QFrame#accountDeviceCard{background:%1;border:1px solid %2;border-radius:9px;}")
+            .arg(color(c.surface), color(c.cardBorder)));
+        card->setAccessibleName(displayName);
+        auto *row = new QHBoxLayout(card);
+        row->setContentsMargins(12, 10, 12, 10);
+        row->setSpacing(8);
+
+        const bool windows = device.os == DesktopOS::windows;
+        auto *osBadge = Dialog::makeBadge(card, windows ? QStringLiteral("Windows") : QStringLiteral("macOS"),
+                                          Tone::Info);
+        osBadge->setObjectName("accountDeviceOsBadge");
+        osBadge->setAccessibleName(windows ? tr("Windows 设备") : tr("macOS 设备"));
+        row->addWidget(osBadge, 0, Qt::AlignVCenter);
+
+        auto *info = new QVBoxLayout;
+        info->setSpacing(4);
+        auto *nameLabel = new ElidedLabel(card, ElidedLabel::Ink::Primary);
+        nameLabel->setObjectName("accountDeviceName");
+        auto nameFont = nameLabel->font();
+        nameFont.setPixelSize(13);
+        nameFont.setWeight(QFont::DemiBold);
+        nameLabel->setFont(nameFont);
+        nameLabel->setText(displayName);
+        nameLabel->setToolTip(displayName);
+        info->addWidget(nameLabel);
+
+        auto *badges = new QHBoxLayout;
+        badges->setSpacing(6);
+        QString statusText;
+        Tone statusTone = Tone::Info;
+        if (self) {
+            statusText = tr("当前设备");
+            statusTone = Tone::Info;
+        } else if (device.online) {
+            statusText = tr("在线");
+            statusTone = Tone::Success;
+        } else {
+            const auto relative = formatRelativeTime(device.lastSeen);
+            statusText = relative.isEmpty() ? tr("离线") : tr("离线 · %1").arg(relative);
+            statusTone = Tone::Warning;
+        }
+        auto *statusBadge = Dialog::makeBadge(card, statusText, statusTone);
+        statusBadge->setObjectName("accountDeviceStatusBadge");
+        badges->addWidget(statusBadge);
+        auto *modeBadge = Dialog::makeBadge(card, shortModeText(device.accessMode), Tone::Info);
+        modeBadge->setObjectName("accountDeviceAccessModeBadge");
+        badges->addWidget(modeBadge);
+        badges->addStretch(1);
+        info->addLayout(badges);
+        row->addLayout(info, 1);
+
+        auto *actions = new QHBoxLayout;
+        actions->setSpacing(6);
+        auto *rename = makeInlineButton(card, tr("重命名"));
+        rename->setObjectName("renameAccountDeviceButton");
+        rename->setProperty("deviceId", device.id);
+        rename->setAccessibleName(tr("重命名 %1").arg(displayName));
+        actions->addWidget(rename);
+        connect(rename, &QPushButton::clicked, card, [this, device] { openRenameDialog(device); });
+        if (!self) {
+            auto *unbind = makeInlineButton(card, tr("解绑"));
+            unbind->setObjectName("unbindAccountDeviceButton");
+            unbind->setProperty("dialogButton", "danger");
+            unbind->setProperty("deviceId", device.id);
+            unbind->setAccessibleName(tr("解绑 %1").arg(displayName));
+            unbind->ensurePolished();
+            unbind->style()->unpolish(unbind);
+            unbind->style()->polish(unbind);
+            actions->addWidget(unbind);
+            connect(unbind, &QPushButton::clicked, card, [this, device] { openUnbindDialog(device); });
+        }
+        row->addLayout(actions);
+        return card;
+    }
+
+    void refreshCards()
+    {
+        if (!cardsLayout_)
+            return;
+        while (auto *item = cardsLayout_->takeAt(0)) {
+            if (auto *widget = item->widget())
+                delete widget;
+            delete item;
+        }
+        const bool night = dark(this);
+        const auto devices = access_.allAccountDevices();
+        if (devices.isEmpty()) {
+            auto *empty = Dialog::makeLabel(container_, tr("暂无账号设备。登录并刷新后可查看账号中绑定的设备。"),
+                                            Text::Secondary);
+            empty->setObjectName("accountDevicesEmpty");
+            empty->setAlignment(Qt::AlignCenter);
+            empty->setWordWrap(true);
+            empty->setMinimumHeight(120);
+            cardsLayout_->addWidget(empty);
+            cardsLayout_->addStretch(1);
+            return;
+        }
+        for (const auto &device : devices) {
+            if (device.key.size() != 32 || device.id.isEmpty())
+                continue;
+            const bool self = device.self || device.id == access_.accountDeviceId();
+            cardsLayout_->addWidget(makeCard(device, self, night));
+        }
+        cardsLayout_->addStretch(1);
+    }
+
+    void openRenameDialog(const AccountDevice &device)
+    {
+        auto *dialog = new Dialog(this, Width::Compact, tr("重命名设备"));
+        dialog->setObjectName("renameAccountDeviceDialog");
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setHeader(Icon::None, tr("重命名设备"), tr("为账号中的这台设备设置新名称"));
+        auto *card = dialog->addCard();
+        auto *surface = card->parentWidget();
+        auto *label = Dialog::makeLabel(surface, tr("设备名称"), Text::Primary);
+        auto *input = Dialog::makeInput(surface);
+        input->setObjectName("renameAccountDeviceInput");
+        input->setAccessibleName(tr("设备名称"));
+        input->setMaxLength(64);
+        input->setText(device.name);
+        label->setBuddy(input);
+        card->addWidget(label);
+        card->addWidget(input);
+        auto *error = Dialog::makeLabel(surface, {}, Text::Primary);
+        error->setObjectName("renameAccountDeviceError");
+        error->setWordWrap(true);
+        error->setVisible(false);
+        card->addWidget(error);
+        auto *cancel = dialog->addFooterButton(tr("取消"), Role::Secondary);
+        auto *confirm = dialog->addFooterButton(tr("保存"), Role::Primary);
+        confirm->setObjectName("renameAccountDeviceConfirm");
+        auto applyError = [dialog, error] {
+            if (error->isVisible())
+                applyMessageColor(error, 3);
+        };
+        connect(dialog, &Dialog::themeChanged, dialog, applyError);
+        connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+        connect(confirm, &QPushButton::clicked, dialog, [this, dialog, input, error, device] {
+            const auto name = input->text().trimmed();
+            if (name.isEmpty()) {
+                error->setText(tr("设备名称不能为空。"));
+                error->setVisible(true);
+                applyMessageColor(error, 3);
+                settleDialogSize(*dialog, 400);
+                input->setFocus();
+                return;
+            }
+            access_.renameAccountDevice(device.id, name);
+            dialog->accept();
+        });
+        connect(input, &QLineEdit::returnPressed, confirm, &QPushButton::click);
+        settleDialogSize(*dialog, 400);
+        applyError();
+        dialog->show();
+        input->setFocus();
+        input->selectAll();
+    }
+
+    void openUnbindDialog(const AccountDevice &device)
+    {
+        const auto displayName = device.name.isEmpty() ? device.id : device.name;
+        auto *dialog = new Dialog(this, Width::Compact, tr("解绑设备"));
+        dialog->setObjectName("unbindAccountDeviceDialog");
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setHeader(Icon::Warning, tr("解绑设备"), tr("从当前账号中移除这台设备"));
+        auto *card = dialog->addCard();
+        auto *surface = card->parentWidget();
+        auto *question = Dialog::makeLabel(surface, tr("确定要解绑「%1」吗？").arg(displayName), Text::Primary);
+        question->setWordWrap(true);
+        card->addWidget(question);
+        auto *note = Dialog::makeLabel(surface, tr("解绑后需要在该设备上重新登录账号才能再次绑定。"), Text::Secondary);
+        note->setWordWrap(true);
+        card->addWidget(note);
+        auto *cancel = dialog->addFooterButton(tr("取消"), Role::Secondary);
+        auto *confirm = dialog->addFooterButton(tr("解绑"), Role::Danger);
+        confirm->setObjectName("unbindAccountDeviceConfirm");
+        connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+        connect(confirm, &QPushButton::clicked, dialog, [this, dialog, device] {
+            access_.unbindAccountDevice(device.id);
+            dialog->accept();
+        });
+        settleDialogSize(*dialog, 400);
+        dialog->show();
+        confirm->setFocus();
+    }
+
+    InternetAccess &access_;
+    QLabel *message_ = nullptr;
+    QScrollArea *scroll_ = nullptr;
+    QWidget *container_ = nullptr;
+    QVBoxLayout *cardsLayout_ = nullptr;
+    int messageTone_ = 4;
+};
+
+// ---------------------------------------------------------------------------
+// 账号 · 03：顶栏账号下拉菜单
+// ---------------------------------------------------------------------------
+class AccountMenuPopup final : public QWidget {
+public:
+    AccountMenuPopup(QWidget *anchor, InternetAccess &access)
+        : QWidget(anchor, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint),
+          anchor_(anchor), access_(access)
+    {
+        setObjectName("accountMenuPopup");
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_DeleteOnClose);
+        setFocusPolicy(Qt::StrongFocus);
+        if (anchor)
+            setPalette(anchor->palette());
+        setFixedWidth(282);
+
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(14, 12, 14, 12);
+        root->setSpacing(10);
+
+        // 顶部账号卡片
+        accountCard_ = new QFrame(this);
+        accountCard_->setObjectName("accountMenuAccountCard");
+        accountCard_->setAttribute(Qt::WA_StyledBackground);
+        auto *accountLayout = new QVBoxLayout(accountCard_);
+        accountLayout->setContentsMargins(10, 8, 10, 8);
+        accountLayout->setSpacing(4);
+        auto *onlineRow = new QHBoxLayout;
+        onlineRow->setSpacing(6);
+        onlineDot_ = new QLabel(accountCard_);
+        onlineDot_->setObjectName("accountMenuOnlineDot");
+        onlineDot_->setFixedSize(8, 8);
+        onlineRow->addWidget(onlineDot_);
+        onlineText_ = new ElidedLabel(accountCard_, ElidedLabel::Ink::Secondary);
+        onlineText_->setObjectName("accountMenuOnlineText");
+        onlineRow->addWidget(onlineText_, 1);
+        accountLayout->addLayout(onlineRow);
+        nicknameLabel_ = new ElidedLabel(accountCard_, ElidedLabel::Ink::Primary);
+        nicknameLabel_->setObjectName("accountMenuNickname");
+        auto nickFont = nicknameLabel_->font();
+        nickFont.setPixelSize(13);
+        nickFont.setWeight(QFont::DemiBold);
+        nicknameLabel_->setFont(nickFont);
+        accountLayout->addWidget(nicknameLabel_);
+        emailLabel_ = new ElidedLabel(accountCard_, ElidedLabel::Ink::Secondary);
+        emailLabel_->setObjectName("accountMenuEmail");
+        accountLayout->addWidget(emailLabel_);
+        root->addWidget(accountCard_);
+
+        allowSwitch_ = new InternetSwitch(this, tr("允许同账号控制本机"), "accountMenuAllowControlSwitch");
+        allowSwitch_->setAccessibleName(tr("允许同账号控制本机"));
+        root->addWidget(allowSwitch_);
+
+        // 访问验证方式入口
+        auto *modeRow = new QHBoxLayout;
+        modeRow->setSpacing(6);
+        modeButton_ = new QPushButton(tr("访问验证方式…"), this);
+        modeButton_->setObjectName("accountAccessModeButton");
+        modeButton_->setAutoDefault(false);
+        modeButton_->setCursor(Qt::PointingHandCursor);
+        modeButton_->setFlat(true);
+        modeButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        modeValue_ = new ElidedLabel(this, ElidedLabel::Ink::Accent);
+        modeValue_->setObjectName("accountAccessModeValue");
+        modeValue_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        modeRow->addWidget(modeButton_, 1);
+        modeRow->addWidget(modeValue_);
+        root->addLayout(modeRow);
+
+        // 本机动态密码快捷卡（仅一次性动态密码且允许被控时显示）
+        oneTimeCard_ = new QFrame(this);
+        oneTimeCard_->setObjectName("accountMenuOneTimeCard");
+        oneTimeCard_->setAttribute(Qt::WA_StyledBackground);
+        auto *oneTimeLayout = new QVBoxLayout(oneTimeCard_);
+        oneTimeLayout->setContentsMargins(10, 8, 10, 8);
+        oneTimeLayout->setSpacing(6);
+        auto *codeRow = new QHBoxLayout;
+        codeRow->setSpacing(8);
+        oneTimeCodeLabel_ = new QLabel(oneTimeCard_);
+        oneTimeCodeLabel_->setObjectName("accountMenuOneTimeCode");
+        oneTimeCodeLabel_->setAccessibleName(tr("本机一次性动态密码"));
+        UnifiedDialog::setMonospaceFont(*oneTimeCodeLabel_);
+        auto codeFont = oneTimeCodeLabel_->font();
+        codeFont.setPixelSize(22);
+        codeFont.setWeight(QFont::DemiBold);
+        codeFont.setLetterSpacing(QFont::AbsoluteSpacing, 4);
+        oneTimeCodeLabel_->setFont(codeFont);
+        codeRow->addWidget(oneTimeCodeLabel_, 1);
+        oneTimeCountdownLabel_ = new QLabel(oneTimeCard_);
+        oneTimeCountdownLabel_->setObjectName("accountMenuOneTimeCountdown");
+        oneTimeCountdownLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        codeRow->addWidget(oneTimeCountdownLabel_);
+        oneTimeLayout->addLayout(codeRow);
+        auto *oneTimeButtons = new QHBoxLayout;
+        oneTimeButtons->setSpacing(6);
+        copyOneTimeButton_ = new QPushButton(tr("复制"), oneTimeCard_);
+        copyOneTimeButton_->setObjectName("accountMenuCopyOneTimeCode");
+        copyOneTimeButton_->setFlat(true);
+        copyOneTimeButton_->setCursor(Qt::PointingHandCursor);
+        refreshOneTimeButton_ = new QPushButton(tr("刷新"), oneTimeCard_);
+        refreshOneTimeButton_->setObjectName("accountMenuRefreshOneTimeCode");
+        refreshOneTimeButton_->setFlat(true);
+        refreshOneTimeButton_->setCursor(Qt::PointingHandCursor);
+        oneTimeButtons->addWidget(copyOneTimeButton_);
+        oneTimeButtons->addWidget(refreshOneTimeButton_);
+        oneTimeButtons->addStretch(1);
+        oneTimeLayout->addLayout(oneTimeButtons);
+        root->addWidget(oneTimeCard_);
+
+        // 账号设备管理入口
+        auto *devicesRow = new QHBoxLayout;
+        devicesRow->setSpacing(6);
+        devicesButton_ = new QPushButton(tr("账号设备管理…"), this);
+        devicesButton_->setObjectName("accountDevicesButton");
+        devicesButton_->setAutoDefault(false);
+        devicesButton_->setCursor(Qt::PointingHandCursor);
+        devicesButton_->setFlat(true);
+        devicesButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        devicesCount_ = new ElidedLabel(this, ElidedLabel::Ink::Secondary);
+        devicesCount_->setObjectName("accountDevicesCount");
+        devicesCount_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        devicesRow->addWidget(devicesButton_, 1);
+        devicesRow->addWidget(devicesCount_);
+        root->addLayout(devicesRow);
+
+        // 互联网连接策略分段切换
+        auto *routeRow = new QFrame(this);
+        routeRow->setObjectName("accountRouteRow");
+        routeRow->setAttribute(Qt::WA_StyledBackground);
+        auto *routeLayout = new QHBoxLayout(routeRow);
+        routeLayout->setContentsMargins(2, 2, 2, 2);
+        routeLayout->setSpacing(2);
+        auto *routeGroup = new QButtonGroup(routeRow);
+        routeGroup->setExclusive(true);
+        directRouteButton_ = new QPushButton(tr("优先 P2P 直连"), routeRow);
+        directRouteButton_->setObjectName("accountRouteDirectButton");
+        directRouteButton_->setCheckable(true);
+        directRouteButton_->setAutoDefault(false);
+        directRouteButton_->setFixedHeight(26);
+        directRouteButton_->setCursor(Qt::PointingHandCursor);
+        relayRouteButton_ = new QPushButton(tr("仅用加密中继"), routeRow);
+        relayRouteButton_->setObjectName("accountRouteRelayButton");
+        relayRouteButton_->setCheckable(true);
+        relayRouteButton_->setAutoDefault(false);
+        relayRouteButton_->setFixedHeight(26);
+        relayRouteButton_->setCursor(Qt::PointingHandCursor);
+        routeGroup->addButton(directRouteButton_, 0);
+        routeGroup->addButton(relayRouteButton_, 1);
+        routeLayout->addWidget(directRouteButton_, 1);
+        routeLayout->addWidget(relayRouteButton_, 1);
+        root->addWidget(routeRow);
+        routeNote_ = new ElidedLabel(this, ElidedLabel::Ink::Muted);
+        routeNote_->setObjectName("accountRouteNote");
+        routeNote_->setText(tr("局域网不通时生效"));
+        root->addWidget(routeNote_);
+
+        // 底部退出登录
+        logoutButton_ = new QPushButton(tr("退出登录"), this);
+        logoutButton_->setObjectName("accountLogoutButton");
+        logoutButton_->setAutoDefault(false);
+        logoutButton_->setFixedHeight(30);
+        logoutButton_->setCursor(Qt::PointingHandCursor);
+        root->addWidget(logoutButton_);
+
+        copyFeedback_ = new QTimer(this);
+        copyFeedback_->setSingleShot(true);
+        copyFeedback_->setInterval(1500);
+        connect(copyFeedback_, &QTimer::timeout, this, [this] { copyOneTimeButton_->setText(tr("复制")); });
+
+        connect(allowSwitch_, &QCheckBox::toggled, this, [this](bool checked) {
+            if (updating_)
+                return;
+            access_.setAccountAccessPolicy(checked, access_.accessMode(), std::nullopt);
+        });
+        connect(routeGroup, &QButtonGroup::idClicked, this, [this](int id) {
+            access_.setAccountRelayOnly(id == 1);
+            updateAccount();
+        });
+        connect(modeButton_, &QPushButton::clicked, this, [this] {
+            QWidget *owner = anchor_.data();
+            close();
+            openAccountAccessModeDialog(owner, access_);
+        });
+        connect(devicesButton_, &QPushButton::clicked, this, [this] {
+            QWidget *owner = anchor_.data();
+            close();
+            openAccountDevicesDialog(owner, access_);
+        });
+        connect(copyOneTimeButton_, &QPushButton::clicked, this, [this] {
+            ensureOneTimeCode();
+            const auto code = access_.oneTimePassword();
+            if (code.isEmpty())
+                return;
+            QApplication::clipboard()->setText(code);
+            copyOneTimeButton_->setText(tr("已复制"));
+            copyFeedback_->start();
+        });
+        connect(refreshOneTimeButton_, &QPushButton::clicked, this, [this] {
+            access_.refreshOneTimePassword();
+            updateOneTimeDisplay();
+        });
+        connect(logoutButton_, &QPushButton::clicked, this, [this] {
+            close();
+            access_.logoutAccount();
+        });
+        connect(&access_, &InternetAccess::changed, this, [this] { updateAccount(); });
+        connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
+            refreshTheme();
+            update();
+        });
+        oneTimeTimer_ = new QTimer(this);
+        oneTimeTimer_->setInterval(1000);
+        connect(oneTimeTimer_, &QTimer::timeout, this, [this] {
+            if (oneTimeCard_->isVisible() && access_.oneTimePasswordSecondsLeft() <= 0)
+                access_.refreshOneTimePassword();
+            updateOneTimeDisplay();
+            updateAccountSize();
+        });
+        oneTimeTimer_->start();
+        updateAccount();
+        refreshTheme();
+    }
+
+    void showNearAnchor()
+    {
+        updateAccountSize();
+        positionNearAnchor();
+        show();
+        raise();
+        activateWindow();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const bool night = dark(this);
+        const auto &c = tokens(night);
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        painter.setPen(QPen(QColor(c.border), 1));
+        painter.setBrush(QColor(c.surface));
+        painter.drawRoundedRect(card, 10, 10);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (event->key() == Qt::Key_Escape) {
+            close();
+            return;
+        }
+        QWidget::keyPressEvent(event);
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        QWidget::hideEvent(event);
+        deleteLater();
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QWidget::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+            refreshTheme();
+            update();
+        }
+    }
+
+private:
+    void refreshTheme()
+    {
+        if (theming_)
+            return;
+        theming_ = true;
+        const auto &c = tokens(dark(this));
+        const QString sheet = QStringLiteral(
+            "QFrame#accountMenuAccountCard{background:%1;border:1px solid %2;border-radius:8px;}"
+            "QFrame#accountMenuOneTimeCard{background:%3;border:1px solid %2;border-radius:8px;}"
+            "QPushButton#accountAccessModeButton,QPushButton#accountDevicesButton{"
+            "background:transparent;border:none;text-align:left;padding:5px 0;color:%4;font-size:12px;}"
+            "QPushButton#accountAccessModeButton:hover,QPushButton#accountDevicesButton:hover{color:%5;}"
+            "QFrame#accountRouteRow{background:%6;border:1px solid %2;border-radius:7px;}"
+            "QPushButton#accountRouteDirectButton,QPushButton#accountRouteRelayButton{"
+            "background:transparent;border:1px solid transparent;border-radius:5px;color:%7;font-size:11px;}"
+            "QPushButton#accountRouteDirectButton:checked,QPushButton#accountRouteRelayButton:checked{"
+            "background:%1;color:%5;border-color:%8;font-weight:600;}"
+            "QPushButton#accountLogoutButton{background:%9;border:1px solid %10;border-radius:7px;color:%11;font-size:12px;}"
+            "QPushButton#accountLogoutButton:hover{background:%12;}"
+            "QPushButton#accountMenuCopyOneTimeCode,QPushButton#accountMenuRefreshOneTimeCode{"
+            "background:%1;border:1px solid %2;border-radius:6px;color:%13;font-size:11px;padding:2px 8px;}"
+            "QLabel#accountMenuOneTimeCode{color:%4;}"
+            "QLabel#accountMenuOneTimeCountdown{color:%7;}")
+            .arg(color(c.surface)).arg(color(c.cardBorder)).arg(color(c.footer)).arg(color(c.text))
+            .arg(color(c.accent)).arg(color(c.footer)).arg(color(c.secondary)).arg(color(c.focus))
+            .arg(color(c.errorBg)).arg(color(c.errorFg)).arg(color(c.errorFg)).arg(color(c.surface))
+            .arg(color(c.secondary));
+        setStyleSheet(sheet);
+        if (onlineDot_)
+            onlineDot_->setStyleSheet(QStringLiteral("background:%1;border-radius:4px;")
+                                          .arg(color(access_.accountOnline() ? c.successFg : c.warningFg)));
+        if (nicknameLabel_)
+            nicknameLabel_->update();
+        if (emailLabel_)
+            emailLabel_->update();
+        if (modeValue_)
+            modeValue_->update();
+        if (devicesCount_)
+            devicesCount_->update();
+        if (routeNote_)
+            routeNote_->update();
+        if (onlineText_)
+            onlineText_->update();
+        if (allowSwitch_)
+            allowSwitch_->update();
+        theming_ = false;
+    }
+
+    void ensureOneTimeCode()
+    {
+        if (access_.oneTimePassword().isEmpty() && !refreshing_) {
+            refreshing_ = true;
+            access_.refreshOneTimePassword();
+            refreshing_ = false;
+        }
+    }
+
+    void updateOneTimeDisplay()
+    {
+        if (!oneTimeCard_)
+            return;
+        const auto code = access_.oneTimePassword();
+        if (oneTimeCodeLabel_)
+            oneTimeCodeLabel_->setText(code);
+        if (oneTimeCountdownLabel_) {
+            const int seconds = access_.oneTimePasswordSecondsLeft();
+            oneTimeCountdownLabel_->setText(seconds > 0 ? tr("剩余 %1 秒").arg(seconds) : tr("已失效"));
+        }
+    }
+
+    void updateAccount()
+    {
+        if (updating_)
+            return;
+        updating_ = true;
+        const bool logged = access_.loggedIn();
+        const bool online = access_.accountOnline();
+        const auto &c = tokens(dark(this));
+        nicknameLabel_->setText(logged ? (access_.accountNickname().trimmed().isEmpty()
+                                               ? access_.accountEmail().trimmed()
+                                               : access_.accountNickname().trimmed())
+                                       : tr("未登录账号"));
+        const auto email = access_.accountEmail().trimmed();
+        const bool showEmail = logged && !email.isEmpty() &&
+                               !access_.accountNickname().trimmed().isEmpty();
+        emailLabel_->setText(logged ? email : QString());
+        emailLabel_->setVisible(showEmail);
+        onlineText_->setText(online ? tr("在线") : access_.starting() ? tr("正在连接") : tr("重连中"));
+        onlineDot_->setStyleSheet(QStringLiteral("background:%1;border-radius:4px;")
+                                      .arg(color(online ? c.successFg : c.warningFg)));
+        onlineDot_->setAccessibleName(online ? tr("账号在线") : tr("账号重连中"));
+        {
+            const QSignalBlocker block(allowSwitch_);
+            allowSwitch_->setChecked(access_.receiving());
+        }
+        allowSwitch_->setEnabled(logged);
+        modeValue_->setText(menuModeText(access_.accessMode()));
+        int count = access_.allAccountDevices().size();
+        if (count == 0 && logged)
+            count = 1;
+        devicesCount_->setText(tr("%1 台 ▸").arg(count));
+        const bool relay = access_.relayOnly();
+        {
+            const QSignalBlocker block(directRouteButton_);
+            const QSignalBlocker block2(relayRouteButton_);
+            directRouteButton_->setChecked(!relay);
+            relayRouteButton_->setChecked(relay);
+        }
+        const bool quick = logged && access_.accessMode() == AccessMode::OneTimePassword && access_.receiving();
+        if (quick && access_.oneTimePassword().isEmpty())
+            ensureOneTimeCode();
+        oneTimeCard_->setVisible(quick);
+        if (quick)
+            updateOneTimeDisplay();
+        updateAccountSize();
+        updating_ = false;
+    }
+
+    void updateAccountSize()
+    {
+        if (sizing_)
+            return;
+        sizing_ = true;
+        auto *root = layout();
+        if (root) {
+            root->invalidate();
+            root->activate();
+            const int height = qMax(60, root->sizeHint().height());
+            if (height != this->height() || width() != 282)
+                resize(282, height);
+        }
+        if (isVisible())
+            positionNearAnchor();
+        sizing_ = false;
+    }
+
+    void positionNearAnchor()
+    {
+        if (!anchor_)
+            return;
+        const QPoint anchorTop = anchor_->mapToGlobal(QPoint(0, 0));
+        QScreen *screen = QGuiApplication::screenAt(anchorTop);
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        const QRect available = screen ? screen->availableGeometry() : QRect(0, 0, 1024, 768);
+        const int popupWidth = width() > 0 ? width() : 282;
+        const int popupHeight = height() > 0 ? height() : sizeHint().height();
+        int x = anchorTop.x() + anchor_->width() - popupWidth;
+        int y = anchorTop.y() + anchor_->height() + 6;
+        if (y + popupHeight > available.bottom() + 1) {
+            const int above = anchorTop.y() - 6 - popupHeight;
+            y = above >= available.top() ? above : qMax(available.top(), available.bottom() + 1 - popupHeight);
+        }
+        x = qBound(available.left(), x, qMax(available.left(), available.right() + 1 - popupWidth));
+        y = qBound(available.top(), y, qMax(available.top(), available.bottom() + 1 - popupHeight));
+        move(x, y);
+    }
+
+    QPointer<QWidget> anchor_;
+    InternetAccess &access_;
+    QFrame *accountCard_ = nullptr;
+    QLabel *onlineDot_ = nullptr;
+    ElidedLabel *onlineText_ = nullptr, *nicknameLabel_ = nullptr, *emailLabel_ = nullptr;
+    InternetSwitch *allowSwitch_ = nullptr;
+    QPushButton *modeButton_ = nullptr;
+    ElidedLabel *modeValue_ = nullptr;
+    QFrame *oneTimeCard_ = nullptr;
+    QLabel *oneTimeCodeLabel_ = nullptr, *oneTimeCountdownLabel_ = nullptr;
+    QPushButton *copyOneTimeButton_ = nullptr, *refreshOneTimeButton_ = nullptr;
+    QPushButton *devicesButton_ = nullptr;
+    ElidedLabel *devicesCount_ = nullptr;
+    QFrame *routeRow_ = nullptr;
+    QPushButton *directRouteButton_ = nullptr, *relayRouteButton_ = nullptr;
+    ElidedLabel *routeNote_ = nullptr;
+    QPushButton *logoutButton_ = nullptr;
+    QTimer *copyFeedback_ = nullptr, *oneTimeTimer_ = nullptr;
+    bool updating_ = false, refreshing_ = false, sizing_ = false, theming_ = false;
+};
+} // 匿名命名空间
+
+// ---------------------------------------------------------------------------
+// 访问密码模态验证入口
+// ---------------------------------------------------------------------------
+std::optional<DesktopControls::AccessPasswordResult> promptAccountAccessPassword(
+    const QByteArray &peerKey, const QString &peerName, const QString &mode,
+    bool retryAfterError, QWidget *parent)
+{
+    Q_UNUSED(peerKey);
+    Dialog dialog(parent, Dialog::Width::Compact, QObject::tr("访问验证"));
+    dialog.setObjectName("accessPasswordDialog");
+    dialog.setModal(true);
+    const bool oneTime = mode == QStringLiteral("one_time_password");
+    const auto modeLabel = oneTime ? QObject::tr("一次性动态密码") : QObject::tr("固定安全密码");
+    dialog.setHeader(Dialog::Icon::None, QObject::tr("访问验证"),
+                     QObject::tr("对方请求查看或控制本机桌面，请完成访问验证"));
+
+    // 顶部目标设备信息卡片：只展示设备名与验证模式，不暴露任何网络地址。
+    auto *peerCard = dialog.addCard(QMargins(14, 10, 14, 10), 6);
+    auto *peerSurface = peerCard->parentWidget();
+    peerSurface->setObjectName("accessPasswordPeerCard");
+    auto *peerNameLabel = Dialog::makeLabel(peerSurface, peerName.isEmpty() ? QObject::tr("未知设备") : peerName,
+                                            Text::Primary);
+    peerNameLabel->setObjectName("accessPasswordPeerName");
+    peerNameLabel->setWordWrap(true);
+    auto nameFont = peerNameLabel->font();
+    nameFont.setPixelSize(13);
+    nameFont.setWeight(QFont::DemiBold);
+    peerNameLabel->setFont(nameFont);
+    peerCard->addWidget(peerNameLabel);
+    auto *modeRow = new QHBoxLayout;
+    modeRow->setSpacing(6);
+    auto *modeBadge = Dialog::makeBadge(peerSurface, modeLabel,
+                                        oneTime ? Tone::Warning : Tone::Info);
+    modeBadge->setObjectName("accessPasswordModeLabel");
+    modeRow->addWidget(modeBadge);
+    modeRow->addStretch(1);
+    peerCard->addLayout(modeRow);
+
+    auto *form = dialog.addCard(QMargins(14, 12, 14, 12), 8);
+    auto *surface = form->parentWidget();
+    auto *inputLabel = Dialog::makeLabel(surface, oneTime ? QObject::tr("一次性动态码") : QObject::tr("访问密码"),
+                                         Text::Primary);
+    QLineEdit *input = nullptr;
+    QCheckBox *remember = nullptr;
+    if (oneTime) {
+        input = Dialog::makeInput(surface);
+        input->setObjectName("accessPasswordInput");
+        input->setAccessibleName(QObject::tr("一次性动态码"));
+        input->setPlaceholderText(QObject::tr("请输入 6 位动态码"));
+        input->setMaxLength(64);
+        input->setAlignment(Qt::AlignCenter);
+        Dialog::setMonospaceFont(*input);
+        auto font = input->font();
+        font.setPixelSize(20);
+        font.setWeight(QFont::DemiBold);
+        font.setLetterSpacing(QFont::AbsoluteSpacing, 4);
+        input->setFont(font);
+        inputLabel->setBuddy(input);
+        form->addWidget(inputLabel);
+        form->addWidget(input);
+    } else {
+        auto *row = new QHBoxLayout;
+        row->setSpacing(6);
+        input = Dialog::makeInput(surface);
+        input->setObjectName("accessPasswordInput");
+        input->setAccessibleName(QObject::tr("访问密码"));
+        input->setEchoMode(QLineEdit::Password);
+        input->setMaxLength(128);
+        inputLabel->setBuddy(input);
+        auto *toggle = new QPushButton(surface);
+        toggle->setObjectName("accessPasswordToggle");
+        toggle->setProperty("dialogButton", "secondary");
+        toggle->setAutoDefault(false);
+        toggle->setFixedHeight(34);
+        toggle->setFixedWidth(52);
+        auto font = toggle->font();
+        font.setPixelSize(12);
+        toggle->setFont(font);
+        toggle->setText(QObject::tr("显示"));
+        toggle->setAccessibleName(QObject::tr("显示密码"));
+        QObject::connect(toggle, &QPushButton::clicked, input, [input, toggle] {
+            const bool hidden = input->echoMode() == QLineEdit::Password;
+            input->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+            toggle->setText(hidden ? QObject::tr("隐藏") : QObject::tr("显示"));
+            toggle->setAccessibleName(hidden ? QObject::tr("隐藏密码") : QObject::tr("显示密码"));
+            input->setFocus();
+        });
+        row->addWidget(input, 1);
+        row->addWidget(toggle);
+        form->addWidget(inputLabel);
+        form->addLayout(row);
+        remember = Dialog::makeCheckBox(surface, QObject::tr("在本机钥匙串中记住该设备的访问密码"));
+        remember->setObjectName("rememberPasswordCheck");
+        remember->setAccessibleName(QObject::tr("在本机钥匙串中记住该设备的访问密码"));
+        remember->setChecked(true);
+        form->addWidget(remember);
+    }
+
+    QLabel *hint = nullptr;
+    if (oneTime) {
+        auto *hintFrame = new QFrame(surface);
+        hintFrame->setObjectName("accessPasswordOneTimeHintBar");
+        hintFrame->setAttribute(Qt::WA_StyledBackground);
+        auto *hintLayout = new QVBoxLayout(hintFrame);
+        hintLayout->setContentsMargins(10, 8, 10, 8);
+        hint = Dialog::makeLabel(hintFrame, QObject::tr("该密码为被控端自动生成的一次性动态码，本次连接建立后将立即作废"),
+                                 Text::Primary);
+        hint->setObjectName("accessPasswordOneTimeHint");
+        hint->setWordWrap(true);
+        hintLayout->addWidget(hint);
+        form->addWidget(hintFrame);
+    }
+
+    auto *error = Dialog::makeLabel(surface, {}, Text::Primary);
+    error->setObjectName("accessPasswordError");
+    error->setWordWrap(true);
+    error->setVisible(retryAfterError);
+    if (retryAfterError)
+        error->setText(QObject::tr("密码不正确，请核对后重新输入"));
+    form->addWidget(error);
+
+    auto *cancel = dialog.addFooterButton(QObject::tr("取消"), Role::Secondary);
+    cancel->setObjectName("accessPasswordCancel");
+    auto *submit = dialog.addFooterButton(QObject::tr("验证并连接"), Role::Primary);
+    submit->setObjectName("accessPasswordSubmit");
+
+    const auto applyTheme = [&dialog, hint, error, oneTime] {
+        const auto &tk = tokens(dark(&dialog));
+        if (error && error->isVisible())
+            applyMessageColor(error, 3);
+        if (oneTime && hint) {
+            if (auto *frame = qobject_cast<QFrame *>(hint->parentWidget()))
+                frame->setStyleSheet(QStringLiteral(
+                    "QFrame#accessPasswordOneTimeHintBar{background:%1;border:1px solid %2;border-radius:7px;}"
+                    "QLabel#accessPasswordOneTimeHint{color:%3;}")
+                    .arg(color(tk.warningBg), color(tk.warningFg), color(tk.warningFg)));
+        }
+    };
+    const auto submitInput = [&dialog, input, error, submit] {
+        if (input->text().isEmpty()) {
+            error->setText(QObject::tr("请输入访问密码。"));
+            error->setVisible(true);
+            applyMessageColor(error, 3);
+            settleDialogSize(dialog, 420);
+            input->setFocus();
+            return;
+        }
+        if (error->isVisible() && error->text() != QObject::tr("密码不正确，请核对后重新输入")) {
+            error->setVisible(false);
+            settleDialogSize(dialog, 420);
+        }
+        dialog.accept();
+    };
+    QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(submit, &QPushButton::clicked, &dialog, submitInput);
+    QObject::connect(input, &QLineEdit::returnPressed, submit, &QPushButton::click);
+    QObject::connect(&dialog, &Dialog::themeChanged, &dialog, applyTheme);
+    QObject::connect(input, &QLineEdit::textChanged, &dialog, [error, dialog = &dialog] {
+        if (error->isVisible() && error->text() == QObject::tr("请输入访问密码。")) {
+            error->setVisible(false);
+            settleDialogSize(*dialog, 420);
+        }
+    });
+    settleDialogSize(dialog, 420);
+    applyTheme();
+    input->setFocus();
+    if (dialog.exec() != QDialog::Accepted)
+        return std::nullopt;
+    DesktopControls::AccessPasswordResult result;
+    result.secret = input->text();
+    result.remember = !oneTime && remember && remember->isChecked();
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// 对外入口与旧函数转发
+// ---------------------------------------------------------------------------
+void openAccountAuthDialog(QWidget *parent, InternetAccess &access, int initialTab)
+{
+    static QPointer<AccountAuthDialog> current;
+    if (current) {
+        if (current->isVisible()) {
+            current->showTab(initialTab);
+            current->show();
+            current->raise();
+            current->activateWindow();
+            return;
+        }
+        current->deleteLater();
+        current = nullptr;
+    }
+    auto *dialog = new AccountAuthDialog(parent, access, initialTab);
+    current = dialog;
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void openAccountAccessModeDialog(QWidget *parent, InternetAccess &access)
+{
+    static QPointer<AccountAccessModeDialog> current;
+    if (current) {
+        if (current->isVisible()) {
+            current->show();
+            current->raise();
+            current->activateWindow();
+            return;
+        }
+        current->deleteLater();
+        current = nullptr;
+    }
+    auto *dialog = new AccountAccessModeDialog(parent, access);
+    current = dialog;
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void openAccountDevicesDialog(QWidget *parent, InternetAccess &access)
+{
+    static QPointer<AccountDevicesDialog> current;
+    if (current) {
+        if (current->isVisible()) {
+            current->show();
+            current->raise();
+            current->activateWindow();
+            return;
+        }
+        current->deleteLater();
+        current = nullptr;
+    }
+    auto *dialog = new AccountDevicesDialog(parent, access);
+    current = dialog;
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void openAccountMenu(QWidget *anchor, InternetAccess &access)
+{
+    static QPointer<AccountMenuPopup> current;
+    if (current && current->isVisible()) {
+        current->close();
+        current = nullptr;
+    }
+    auto *popup = new AccountMenuPopup(anchor, access);
+    current = popup;
+    popup->showNearAnchor();
+}
 
 QString networkBadgeStyle(bool dark, NetworkTone tone, bool button)
 {
@@ -443,16 +2201,21 @@ QString networkBadgeStyle(bool dark, NetworkTone tone, bool button)
 
 void openInternetSettings(QWidget *owner, InternetAccess &access)
 {
-    auto *d = new SettingsDialog(owner, access);
-    d->open();
+    // 旧入口在 Stage 3.3 转发到新版账号入口，避免旧引用失效。
+    if (access.loggedIn())
+        openAccountAccessModeDialog(owner, access);
+    else
+        openAccountAuthDialog(owner, access);
 }
+
 void openInternetPairing(QWidget *owner, InternetAccess &access)
 {
-    if (access.online())
-        (new PairDialog(owner, access))->open();
+    if (access.loggedIn())
+        openAccountDevicesDialog(owner, access);
     else
-        openInternetSettings(owner, access);
+        openAccountAuthDialog(owner, access);
 }
+
 void showInternetWaiting(QWidget *owner, DesktopSession &session)
 {
     auto *d = new Dialog(owner, Dialog::Width::Standard, QObject::tr("连接到 %1").arg(session.peerName()));
@@ -473,7 +2236,12 @@ void showInternetWaiting(QWidget *owner, DesktopSession &session)
     row->addWidget(id);
     card->addLayout(row);
     card->addWidget(Dialog::makeDivider(d));
-    note(card, QObject::tr("对方有 45 秒确认。等待期间不会传输桌面画面或键鼠输入。"));
+    static_cast<void>(0);
+    auto *note = Dialog::makeLabel(card->parentWidget(),
+                                   QObject::tr("对方有 45 秒确认。等待期间不会传输桌面画面或键鼠输入。"),
+                                   Text::Secondary);
+    note->setWordWrap(true);
+    card->addWidget(note);
     auto *cancel = d->addFooterButton(QObject::tr("取消请求"), Role::Secondary);
     QObject::connect(cancel, &QPushButton::clicked, d, &QDialog::reject);
     QObject::connect(d, &QDialog::rejected, &session, [&session, sid = session.route().sessionId] {

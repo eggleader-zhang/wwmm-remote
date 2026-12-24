@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <memory>
 #include <openssl/curve25519.h>
+#include <openssl/crypto.h>
 #include <openssl/mem.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 
 namespace wwmm
@@ -42,10 +44,41 @@ struct OpenedStore {
     QMap<QByteArray, QString> peers;
     QSet<QByteArray> directAccess;
     QJsonObject internet;
+    QJsonObject account;
     QString error;
     ~OpenedStore() { OPENSSL_cleanse(signingKey.data(), signingKey.size()); }
 };
 } // namespace
+
+PeerMap::PeerMap(Map peers, std::function<std::optional<QString>(const QByteArray &)> resolver)
+    : peers_(std::move(peers)), resolver_(std::move(resolver))
+{
+}
+
+bool PeerMap::contains(const QByteArray &key) const
+{
+    if (peers_.contains(key))
+        return true;
+    return key.size() == 32 && resolver_ && resolver_(key).has_value();
+}
+
+QString PeerMap::value(const QByteArray &key, const QString &defaultValue) const
+{
+    const auto it = peers_.constFind(key);
+    if (it != peers_.cend())
+        return it.value();
+    if (key.size() == 32 && resolver_) {
+        if (const auto name = resolver_(key))
+            return *name;
+    }
+    return defaultValue;
+}
+
+QDebug operator<<(QDebug debug, const PeerMap &peers)
+{
+    debug << peers.persisted();
+    return debug;
+}
 
 bool validDeviceName(const QString &name)
 {
@@ -105,10 +138,13 @@ void DeviceStore::openAsync()
                 publicKey_.swap(snapshot->publicKey);
                 signingKey_.swap(snapshot->signingKey);
             }
-            if (peers_ != snapshot->peers || directAccess_ != snapshot->directAccess || internet_ != snapshot->internet) {
+            if (peers_ != snapshot->peers || directAccess_ != snapshot->directAccess ||
+                internet_ != snapshot->internet || account_ != snapshot->account) {
                 internet_ = snapshot->internet;
+                account_ = snapshot->account;
                 peers_.swap(snapshot->peers);
                 directAccess_.swap(snapshot->directAccess);
+                rebuildVisiblePeers();
                 emit changed();
             }
         }
@@ -122,6 +158,7 @@ void DeviceStore::openAsync()
             snapshot->publicKey.swap(reader.publicKey_);
             snapshot->signingKey.swap(reader.signingKey_);
             snapshot->internet = reader.internet_;
+            snapshot->account = reader.account_;
             snapshot->peers.swap(reader.peers_);
             snapshot->directAccess.swap(reader.directAccess_);
         } else if (snapshot->error.isEmpty()) {
@@ -201,6 +238,105 @@ bool DeviceStore::saveInternetProfile(const QJsonObject &profile, QString &error
     return update(Change::Configure, {}, {}, error, profile);
 }
 
+void DeviceStore::setPeerTrustResolver(std::function<std::optional<QString>(const QByteArray &)> resolver)
+{
+    trustResolver_ = std::move(resolver);
+    rebuildVisiblePeers();
+}
+
+void DeviceStore::rebuildVisiblePeers()
+{
+    bool hasPeers = false;
+    if (trustResolver_) {
+        // 仅在解析器实际能识别账号设备时保留，避免无意义的回调拷贝。
+        hasPeers = true;
+    }
+    visiblePeers_ = PeerMap(peers_, hasPeers ? trustResolver_ : std::function<std::optional<QString>(const QByteArray &)>{});
+}
+
+bool DeviceStore::saveAccountProfile(const QJsonObject &profile, QString &error)
+{
+    return update(Change::Account, {}, {}, error, profile);
+}
+
+QJsonObject DeviceStore::hashLocalSecret(const QString &secret)
+{
+    const QByteArray password = secret.toUtf8();
+    if (password.isEmpty())
+        return {};
+    uint8_t salt[16];
+    uint8_t derived[32];
+    if (RAND_bytes(salt, sizeof(salt)) != 1)
+        return {};
+    const auto ok = PKCS5_PBKDF2_HMAC(password.constData(), password.size(), salt, sizeof(salt), 100000,
+                                      EVP_sha256(), sizeof(derived), derived);
+    if (ok != 1) {
+        OPENSSL_cleanse(derived, sizeof(derived));
+        return {};
+    }
+    const QByteArray saltBytes(reinterpret_cast<const char *>(salt), sizeof(salt));
+    const QByteArray hashBytes(reinterpret_cast<const char *>(derived), sizeof(derived));
+    OPENSSL_cleanse(derived, sizeof(derived));
+    return {{"salt", QString::fromLatin1(saltBytes.toBase64())},
+            {"hash", QString::fromLatin1(hashBytes.toBase64())}};
+}
+
+bool DeviceStore::verifyLocalSecret(const QJsonObject &stored, const QString &secret)
+{
+    const QByteArray password = secret.toUtf8();
+    if (password.isEmpty())
+        return false;
+    const auto salt = QByteArray::fromBase64(stored["salt"].toString().toLatin1(),
+                                             QByteArray::AbortOnBase64DecodingErrors);
+    const auto expected = QByteArray::fromBase64(stored["hash"].toString().toLatin1(),
+                                                 QByteArray::AbortOnBase64DecodingErrors);
+    if (salt.size() != 16 || expected.size() != 32)
+        return false;
+    uint8_t derived[32];
+    const auto ok = PKCS5_PBKDF2_HMAC(password.constData(), password.size(),
+                                      reinterpret_cast<const uint8_t *>(salt.constData()), salt.size(), 100000,
+                                      EVP_sha256(), sizeof(derived), derived);
+    if (ok != 1) {
+        OPENSSL_cleanse(derived, sizeof(derived));
+        return false;
+    }
+    const bool matched = CRYPTO_memcmp(derived, expected.constData(), sizeof(derived)) == 0;
+    OPENSSL_cleanse(derived, sizeof(derived));
+    return matched;
+}
+
+QString DeviceStore::rememberedPeerSecret(const QByteArray &peerKey) const
+{
+    if (peerKey.size() != 32)
+        return {};
+    return account_["rememberedSecrets"].toObject().value(QString::fromLatin1(peerKey.toHex())).toString();
+}
+
+bool DeviceStore::saveRememberedPeerSecret(const QByteArray &peerKey, const QString &secret, QString &error)
+{
+    if (peerKey.size() != 32) {
+        error = tr("设备身份无效。");
+        return false;
+    }
+    const QByteArray bytes = secret.toUtf8();
+    if (!secret.isEmpty() && (bytes.size() > 200 || secret.contains(u'\r') || secret.contains(u'\n'))) {
+        error = tr("访问密码无效。");
+        return false;
+    }
+    auto profile = account_;
+    auto remembered = profile["rememberedSecrets"].toObject();
+    const auto id = QString::fromLatin1(peerKey.toHex());
+    if (secret.isEmpty())
+        remembered.remove(id);
+    else
+        remembered.insert(id, secret);
+    if (remembered.isEmpty())
+        profile.remove("rememberedSecrets");
+    else
+        profile["rememberedSecrets"] = remembered;
+    return saveAccountProfile(profile, error);
+}
+
 bool DeviceStore::rememberInternet(const QByteArray &key, const QString &name, const QString &id,
                                    bool pending, QString &error)
 {
@@ -273,6 +409,7 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
     }
     const auto id = QString::fromLatin1(key.toHex());
     auto internet = obj.value("internet").toObject();
+    auto account = obj.value("account").isObject() ? obj.value("account").toObject() : QJsonObject{};
     auto bindings = internet.value("peers").toObject();
     auto pending = internet.value("pending").toObject();
     // 公网配对不能改变局域网免确认权限。身份、服务绑定与确认状态在同一次保险库写入中提交。
@@ -285,6 +422,8 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
         }
         internet = profile;
     }
+    if (change == Change::Account)
+        account = profile;
     if (change == Change::Pair || change == Change::PairWithDirectAccess ||
         change == Change::PairInternet || change == Change::PrepareInternet) {
         if (!verified.contains(key) && verified.size() >= 128) {
@@ -346,6 +485,8 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
             internet.insert("pending", pending);
             obj.insert("internet", internet);
         }
+        if (!account.isEmpty() || change == Change::Account)
+            obj.insert("account", account);
         obj.insert("peers", peers);
         QJsonObject grants;
         for (const auto &peer : direct)
@@ -358,15 +499,17 @@ bool DeviceStore::update(Change change, const QByteArray &key, const QString &na
         publicKey_ = pub;
         signingKey_ = QByteArray(priv.constData(), priv.size());
     }
-    const bool notify = peers_ != verified || directAccess_ != direct || internet != internet_;
+    const bool notify = peers_ != verified || directAccess_ != direct || internet != internet_ || account != account_;
     internet_ = std::move(internet);
+    account_ = std::move(account);
     peers_ = std::move(verified);
     directAccess_ = std::move(direct);
+    rebuildVisiblePeers();
     if (change == Change::Forget)
         saveEndpoint(key, {});
     ++revision_;
     lock.unlock();
-    if (notify)
+    if (notify || change == Change::Account)
         emit changed();
     return true;
 }

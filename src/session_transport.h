@@ -2,6 +2,7 @@
 
 #include <QIODevice>
 #include <QPointer>
+#include <QString>
 #include <functional>
 
 namespace wwmm {
@@ -33,6 +34,8 @@ struct ConnectionInfo {
     QByteArray peerKey, sessionId, binding;
     bool host = false, control = false;
     int platform = 0;
+    bool account = false;
+    QString peerName;
     bool internet() const { return route != ConnectionRoute::Local; }
 };
 

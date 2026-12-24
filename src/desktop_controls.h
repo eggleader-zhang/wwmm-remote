@@ -6,6 +6,7 @@
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
+#include <functional>
 #include <optional>
 class QLabel;
 class QCheckBox;
@@ -33,15 +34,25 @@ bool applyRemoteInput(HostInput &input, InputSink &sink, const InputEvent &event
 
 class DesktopControls final : public QWidget {
   public:
+    struct AccessPasswordResult {
+        QString secret;
+        bool remember = false;
+    };
+    using AccessPasswordPrompt = std::function<std::optional<AccessPasswordResult>(
+        const QByteArray &peerKey, const QString &peerName, const QString &mode,
+        bool retryAfterError, QWidget *parent)>;
     DesktopControls(DesktopSession &session, Discovery &discovery, QMenu *settings, QWidget *parent,
                     QAction *macKeysAction = nullptr);
     ~DesktopControls() override;
     DesktopViewer *viewer() const;
+    void setAccessPasswordPrompt(AccessPasswordPrompt prompt) { passwordPrompt_ = std::move(prompt); }
 
   private:
     friend struct DesktopTransportTest;
     struct Callbacks;
     void updateState();
+    void handleAccessPasswordRequired(const QByteArray &peerKey, const QString &peerName,
+                                      const QString &mode, bool retryAfterError);
     void loadPeerInitialPreferences();
     void loadPeerMediaPreferences();
     void applyPendingPeerQuality();
@@ -123,5 +134,9 @@ class DesktopControls final : public QWidget {
     std::optional<VideoQuality> pendingPeerQuality_;
     std::optional<int> pendingPeerFrameRate_;
     bool focusPending_ = false;
+    AccessPasswordPrompt passwordPrompt_;
+    QByteArray autoTriedKey_;
+    QString autoTriedMode_;
+    bool autoTried_ = false;
 };
 } // namespace wwmm

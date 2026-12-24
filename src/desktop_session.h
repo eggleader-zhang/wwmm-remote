@@ -47,12 +47,23 @@ class DesktopSession final : public QObject {
     State state() const { return state_; }
     void setHostScreenLocked(bool locked);
     static qint64 heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition);
-    bool authorizedForLockScreen() const { return !internet() && state_ == Sharing && store_.allowsDirectAccess(selected_); }
+    bool authorizedForLockScreen() const
+    {
+        return state_ == Sharing &&
+               (usingDirectAccess_ || (!internet() && store_.allowsDirectAccess(selected_)));
+    }
     bool canInstallUpdate() const { return state_ == Idle && !control_ && data_.fileState() == SessionData::NoFile; }
     bool reserveUpdate() { return installing_ = canInstallUpdate(); }
     void releaseUpdate() { installing_ = false; }
 
     QString peerName() const;
+    DeviceStore &store() const { return store_; }
+    // 当前登录账号的绑定设备解析回调：返回设备名称表示可信。
+    void setAccountPeerResolver(std::function<std::optional<QString>(const QByteArray &key)> fn);
+    // 账号访问验证回调：modeFn 返回本机策略，verifyFn 校验主控端提交的密码。
+    void setAccountAccessPolicy(std::function<QString()> modeFn,
+                                std::function<bool(const QString &mode, const QString &secret)> verifyFn);
+    void submitAccessPassword(const QString &secret);
     ConnectionStats connectionStats() const;
     void view(const NearbyDevice &peer, bool withInput = false, bool fallback = false);
     void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false, bool fallback = false);
@@ -169,6 +180,8 @@ class DesktopSession final : public QObject {
     void remoteCursorUnavailable();
     void cursorShapeReceived(const wwmm::CursorShape &shape);
     void capsLockReceived(bool on);
+    void accessPasswordRequired(const QByteArray &peerKey, const QString &peerName,
+                                const QString &mode, bool retryAfterError);
 
   private:
     friend struct DesktopTransportTest;
@@ -208,6 +221,9 @@ class DesktopSession final : public QObject {
     void checkStillFrame();
     void finishSession(const QString &reason, bool transportLost);
     void receiveInput(const InputEvent &event);
+    bool isTrustedPeer(const QByteArray &key) const;
+    bool isAccountPeer(const QByteArray &key) const;
+    QString trustedPeerName(const QByteArray &key) const;
     const DesktopOS platform_;
     LanProbe &probe_;
     DeviceStore &store_;
@@ -223,6 +239,12 @@ class DesktopSession final : public QObject {
     Endpoint remote_;
     QByteArray selected_;
     QString peerName_;
+    std::function<std::optional<QString>(const QByteArray &key)> accountPeerResolver_;
+    std::function<QString()> accountMode_;
+    std::function<bool(const QString &mode, const QString &secret)> accountVerify_;
+    QString hostAuthMode_;
+    bool awaitingAccessAuth_ = false;
+    int authFailures_ = 0;
     ConnectionStats stats_;
     bool localFallback_ = false, recoverPending_ = false, recoverCancelled_ = false;
     bool host_ = false, received_ = false, rich_ = false, adaptive_ = false, retrying_ = false;

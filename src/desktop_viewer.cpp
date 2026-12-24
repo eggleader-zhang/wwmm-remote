@@ -1757,8 +1757,8 @@ class StatsOverlay final : public QWidget {
     {
         const QString unavailable = QStringLiteral("—");
         const bool wan = stats.route.internet();
-        titles_.last()->setVisible(wan);
-        values_.last()->setVisible(wan);
+        titles_.last()->setVisible(true);
+        values_.last()->setVisible(true);
         titles_[1]->setText(wan ? tr("对端设备 ID") : tr("对端地址"));
         auto protocol = stats.tlsVersion;
         if (!protocol.isEmpty()) {
@@ -1793,6 +1793,9 @@ class StatsOverlay final : public QWidget {
         auto video = tr("%1 · %2").arg(formatBitrate(stats.videoBitsPerSecond), qualityText(stats.quality));
         if (stats.adaptiveReduced)
             video += tr(" · 自适应降档");
+        const auto pathText = !wan ? tr("局域网直连 (LAN)")
+            : stats.route.route == ConnectionRoute::Direct ? tr("互联网 · P2P 直连")
+                                                           : tr("互联网 · 加密中继");
         const QStringList lines{
             protocol.isEmpty() ? unavailable : protocol,
             wan ? InternetAccess::formatId(stats.route.peerId) : stats.peer.port ? formatEndpoint(stats.peer) : unavailable,
@@ -1800,8 +1803,7 @@ class StatsOverlay final : public QWidget {
             formatSpeed(stats.mediaBytesPerSecond),
             video, frameRate, networkMetrics(stats), encoder, decoder,
             stats.audioEnabled ? tr("Opus 48kHz (SRTP)") : tr("未开启"),
-            !wan ? QString() : stats.route.route == ConnectionRoute::Direct ? tr("P2P 直连 · ICE / UDP")
-                : tr("加密中继 · WSS · %1").arg(QUrl(stats.route.service).authority())};
+            pathText};
         for (qsizetype i = 0; i < lines.size(); ++i)
             values_[i]->setText(lines[i]);
         const auto delay = networkDelay(stats);
@@ -2798,6 +2800,7 @@ void DesktopViewer::showInterrupted(const QString &message, bool canRetry)
     lastLossPercent_.reset();
     statsOverlay_->clearTrend();
     setConnectionStats({});
+    routeBadge_->hide();
 }
 
 void DesktopViewer::showInternetInterrupted(const QString &title, const QString &detail, bool pending, bool cancelled)
@@ -3200,10 +3203,25 @@ void DesktopViewer::updateSessionTime()
 
 void DesktopViewer::setConnectionStats(const ConnectionStats &stats)
 {
-    if (stats.route.internet()) {
-        const bool direct = stats.route.route == ConnectionRoute::Direct;
-        const auto tone = direct ? NetworkTone::Online : NetworkTone::Route;
-        routeBadge_->setText(direct ? tr("●  P2P 直连") : tr("●  加密中继"));
+    const auto route = stats.route.route;
+    const bool hasConnection = route != ConnectionRoute::Local || stats.route.internet() ||
+                               !stats.tlsVersion.isEmpty() || stats.peer.port ||
+                               !stats.route.peerId.isEmpty() || stats.framesPerSecond > 0 ||
+                               stats.videoBitsPerSecond > 0;
+    if (hasConnection && route != ConnectionRoute::Negotiating) {
+        QString text;
+        NetworkTone tone = NetworkTone::Online;
+        if (route == ConnectionRoute::Direct) {
+            text = tr("●  互联网 · P2P 直连");
+            tone = NetworkTone::Route;
+        } else if (route == ConnectionRoute::Relay) {
+            text = tr("●  互联网 · 加密中继");
+            tone = NetworkTone::Pending;
+        } else {
+            text = tr("●  局域网直连");
+            tone = NetworkTone::Online;
+        }
+        routeBadge_->setText(text);
         if (routeBadge_->isHidden() || routeBadge_->property("tone").toInt() != int(tone)) {
             routeBadge_->setProperty("tone", int(tone));
             routeBadge_->setStyleSheet(networkBadgeStyle(darkTheme_.value_or(false), tone));
