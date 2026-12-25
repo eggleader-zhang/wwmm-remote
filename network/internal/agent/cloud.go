@@ -22,6 +22,13 @@ import (
 var builtInEndpoint string
 var builtInCAB64 string
 
+// 时钟偏差检测阈值与统一错误文案，供账号绑定与 WSS 建连共用。
+const maxClockSkewSeconds = 25
+const clockSkewMessage = "设备系统时间与服务器偏差过大，请同步本机系统时间后重试"
+
+// errClockSkew 表示本机系统时间与服务器偏差过大。
+var errClockSkew = errors.New("clock_skew")
+
 // effectiveEndpoint 解析实际使用的云端端点；显式传入的端点优先，其次才回退内置端点。
 func effectiveEndpoint(override string) string {
 	if override = strings.TrimSpace(override); override != "" {
@@ -297,6 +304,13 @@ func (a *Client) bindProof(ctx context.Context, email string, m Command) (p.Mess
 	if len(m.Key) != 32 {
 		return p.Message{}, "sign_error", "设备签名失败"
 	}
+	localExpires := a.nowTime().Add(30 * time.Second).Unix()
+	// 服务器下发有效 challenge 过期时间时，先校验本机时间偏差，避免签名完成后才被判定无效。
+	if ch.Expires > 0 {
+		if diff := localExpires - ch.Expires; diff < -maxClockSkewSeconds || diff > maxClockSkewSeconds {
+			return p.Message{}, "clock_skew", clockSkewMessage
+		}
+	}
 	proof := p.Message{
 		Op:       "bind",
 		Hub:      ch.Hub,
@@ -304,7 +318,7 @@ func (a *Client) bindProof(ctx context.Context, email string, m Command) (p.Mess
 		Peer:     p.Hash([]byte(email)),
 		Platform: m.Platform,
 		Nonce:    ch.Nonce,
-		Expires:  time.Now().Add(30 * time.Second).Unix(),
+		Expires:  localExpires,
 	}
 	sig, err := a.io.Sign(proof.Digest())
 	if err != nil || len(sig) != 64 {

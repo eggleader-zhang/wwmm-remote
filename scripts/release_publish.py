@@ -1,4 +1,4 @@
-"""Publish the two installers at the exact workflow commit."""
+"""Publish the Windows, macOS, and Android installers at the exact workflow commit."""
 
 import hashlib
 import json
@@ -13,13 +13,17 @@ def gh(*args):
 
 root = Path("packages")
 tag, sha, repository = (os.environ[k] for k in ("TAG", "GITHUB_SHA", "GITHUB_REPOSITORY"))
-names = ["WWMM-Remote-Setup.exe", "WWMM-Remote.dmg"]
+names = ["WWMM-Remote-Setup.exe", "WWMM-Remote.dmg", "WWMM-Remote.apk"]
 notes = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
 link = f"https://github.com/{repository}/releases/download/{tag}/"
-text = f"[下载 Windows 安装程序]({link}{names[0]}) · [下载 macOS 安装包]({link}{names[1]})\n\n"
+text = (
+    f"[下载 Windows 安装程序]({link}{names[0]}) · "
+    f"[下载 macOS 安装包]({link}{names[1]}) · "
+    f"[下载 Android 安装包]({link}{names[2]})\n\n"
+)
 text += Path(f"docs/releases/{tag}.md").read_text()
 text += "\n## 发布签名\n\n" + "".join(
-    "- " + (root / f"{p}.txt").read_text().strip() + "\n" for p in ("darwin", "windows")
+    "- " + (root / f"{p}.txt").read_text().strip() + "\n" for p in ("darwin", "windows", "android")
 )
 notes.write_text(text)
 

@@ -1043,21 +1043,22 @@ func (s *mockHub) authResponseLocked(user *mockUser, sess *mockSession, dev *moc
 	}
 }
 
-// verifyBindProof 校验并一次性消耗账号绑定 challenge。
-func (s *mockHub) verifyBindProof(email string, proof p.Message) bool {
-	if proof.Op != "bind" || !bytes.Equal(proof.Peer, p.Hash([]byte(email))) {
-		return false
-	}
+// verifyBindProof 校验并一次性消耗账号绑定 challenge，区分签名失败与时钟偏差。
+func (s *mockHub) verifyBindProof(email string, proof p.Message) (string, string) {
 	s.mu.Lock()
 	expires, ok := s.challenges[proof.Nonce]
 	if ok {
 		delete(s.challenges, proof.Nonce)
 	}
 	s.mu.Unlock()
-	if !ok || time.Now().After(expires) {
-		return false
+	if proof.Op != "bind" || !ok || time.Now().After(expires) ||
+		!bytes.Equal(proof.Peer, p.Hash([]byte(email))) || !proof.ValidSignature(s.id) {
+		return "invalid_proof", "设备签名校验失败"
 	}
-	return proof.Valid(s.id)
+	if !proof.ValidWindow(time.Now().Unix()) {
+		return "clock_skew", "设备系统时间与服务器偏差过大，请同步本机系统时间后重试"
+	}
+	return "", ""
 }
 
 func (s *mockHub) emailCodeKey(email, purpose string) string {
@@ -1225,8 +1226,8 @@ func (s *mockHub) authRegister(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}
-	if !s.verifyBindProof(email, req.Device.Proof) {
-		mockWriteError(w, http.StatusForbidden, "invalid_proof", "设备签名校验失败")
+	if code, msg := s.verifyBindProof(email, req.Device.Proof); code != "" {
+		mockWriteError(w, http.StatusForbidden, code, msg)
 		return
 	}
 	s.mu.Lock()
@@ -1289,8 +1290,8 @@ func (s *mockHub) authLogin(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}
-	if !s.verifyBindProof(email, req.Device.Proof) {
-		mockWriteError(w, http.StatusForbidden, "invalid_proof", "设备签名校验失败")
+	if code, msg := s.verifyBindProof(email, req.Device.Proof); code != "" {
+		mockWriteError(w, http.StatusForbidden, code, msg)
 		return
 	}
 	s.mu.Lock()

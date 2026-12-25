@@ -1,0 +1,883 @@
+package com.wwmm.remote.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wwmm.remote.AppContainer
+import com.wwmm.remote.BuildConfig
+import com.wwmm.remote.core.AccountDevice
+import com.wwmm.remote.core.AccountPhase
+import com.wwmm.remote.core.ApiResult
+import com.wwmm.remote.core.DesktopOs
+import com.wwmm.remote.core.TouchMode
+import com.wwmm.remote.core.VideoQuality
+import com.wwmm.remote.core.isValidDeviceName
+import com.wwmm.remote.ui.components.AccessModeBadge
+import com.wwmm.remote.ui.components.OutlineBox
+import com.wwmm.remote.ui.components.OsIcon
+import com.wwmm.remote.ui.components.SectionTitle
+import com.wwmm.remote.ui.components.SegmentedOptions
+import com.wwmm.remote.ui.components.SettingRow
+import com.wwmm.remote.ui.components.SmallActionButton
+import com.wwmm.remote.ui.components.StatusDot
+import com.wwmm.remote.ui.components.WwmmBadge
+import com.wwmm.remote.ui.components.WwmmCard
+import com.wwmm.remote.ui.dialogs.LanPairingDialog
+import com.wwmm.remote.ui.theme.LocalWwmmColors
+import kotlinx.coroutines.launch
+
+/**
+ * 账号与设置页：账号状态、同账号设备管理、连接策略、局域网与配对、远控默认偏好与关于。
+ * 直板机模式下作为底部 Tab 完整页面展示；折叠屏展开模式下嵌入左侧导航栏。
+ */
+@Composable
+fun AccountSettingsScreen(
+    container: AppContainer,
+    modifier: Modifier = Modifier,
+    onOpenAuth: () -> Unit
+) {
+    val colors = LocalWwmmColors.current
+    val scope = rememberCoroutineScope()
+    val identity by container.identityStore.state.collectAsStateWithLifecycle()
+    val accountState by container.networkBridge.accountState.collectAsStateWithLifecycle()
+    val accountDevices by container.networkBridge.accountDevices.collectAsStateWithLifecycle()
+    val lanDevices by container.lanDiscovery.devices.collectAsStateWithLifecycle()
+    val prefs = identity.preferences
+    val account = identity.account
+    val hasAccount = identity.hasAccount
+
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackError by remember { mutableStateOf(false) }
+
+    var refreshBusy by remember { mutableStateOf(false) }
+    var logoutBusy by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var renameBusy by remember { mutableStateOf(false) }
+    var unbindTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    var removePeerHex by remember { mutableStateOf<String?>(null) }
+    var showAddressPairing by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        // ==================== 账号状态卡片 ====================
+        SectionTitle("账号状态")
+        Spacer(Modifier.height(8.dp))
+        WwmmCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (hasAccount && account != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(colors.surfaceSelected),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = initialOf(account.nickname, account.email),
+                                color = colors.primary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = account.nickname.ifBlank { "WWMM 用户" },
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = account.email,
+                                color = colors.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        AccountStateBadge(accountState.phase)
+                    }
+                    if (accountState.message.isNotBlank() &&
+                        (accountState.phase == AccountPhase.OFFLINE || accountState.phase == AccountPhase.ERROR)
+                    ) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = accountState.message,
+                            color = colors.relayBadgeFg,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (refreshBusy) return@OutlinedButton
+                                refreshBusy = true
+                                feedback = null
+                                scope.launch {
+                                    val result = container.networkBridge.fetchDevices()
+                                    refreshBusy = false
+                                    when (result) {
+                                        is ApiResult.Success -> {
+                                            feedback = "设备列表已刷新。"
+                                            feedbackError = false
+                                        }
+                                        is ApiResult.Failure -> {
+                                            feedback = result.message.ifBlank { "刷新设备失败。" }
+                                            feedbackError = true
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !refreshBusy,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(9.dp)
+                        ) {
+                            if (refreshBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.primary
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text("刷新设备", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                if (logoutBusy) return@Button
+                                logoutBusy = true
+                                scope.launch {
+                                    runCatching { container.networkBridge.logout() }
+                                    logoutBusy = false
+                                    feedback = "账号已退出登录。"
+                                    feedbackError = false
+                                }
+                            },
+                            enabled = !logoutBusy,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(9.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.dangerBg,
+                                contentColor = colors.dangerFg
+                            )
+                        ) {
+                            Text(
+                                if (logoutBusy) "退出中…" else "退出登录",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "尚未登录账号",
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "登录后可同步同账号远程设备，局域网直连仍可正常使用。",
+                                color = colors.textSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onOpenAuth,
+                        modifier = Modifier.fillMaxWidth().height(40.dp),
+                        shape = RoundedCornerShape(9.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary
+                        )
+                    ) {
+                        Text("登录或注册账号", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                val message = feedback
+                if (message != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = message,
+                        color = if (feedbackError) colors.dangerFg else colors.lanBadgeFg,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // ==================== 账号设备管理 ====================
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("账号设备管理")
+        Spacer(Modifier.height(8.dp))
+        if (hasAccount) {
+            if (accountDevices.isEmpty()) {
+                WwmmCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "暂无同账号设备，点击上方“刷新设备”获取最新列表。",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    accountDevices.forEach { device ->
+                        AccountDeviceRow(
+                            device = device,
+                            onRename = {
+                                renameTarget = device
+                                renameText = device.name
+                            },
+                            onUnbind = { unbindTarget = device }
+                        )
+                    }
+                }
+            }
+        } else {
+            WwmmCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "登录账号后可查看、重命名或解绑同账号设备。",
+                    color = colors.textSecondary,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        // ==================== 远程连接策略 ====================
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("远程连接策略")
+        Spacer(Modifier.height(8.dp))
+        WwmmCard(modifier = Modifier.fillMaxWidth(), contentPadding = 10.dp) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val relayOnly = account?.relayOnly ?: false
+                RouteStrategyOption(
+                    title = "优先 P2P 直连（推荐）",
+                    subtitle = "直连失败时自动切换加密中继，延迟更低。",
+                    selected = !relayOnly,
+                    enabled = hasAccount,
+                    onClick = {
+                        if (!hasAccount || relayOnly) return@RouteStrategyOption
+                        scope.launch {
+                            container.identityStore.setRelayOnly(false)
+                            feedback = "连接策略已更新：优先 P2P 直连。"
+                            feedbackError = false
+                        }
+                    }
+                )
+                RouteStrategyOption(
+                    title = "仅使用加密中继",
+                    subtitle = "始终通过加密中继转发，不尝试 P2P 直连。",
+                    selected = relayOnly,
+                    enabled = hasAccount,
+                    onClick = {
+                        if (!hasAccount || relayOnly) return@RouteStrategyOption
+                        scope.launch {
+                            container.identityStore.setRelayOnly(true)
+                            feedback = "连接策略已更新：仅使用加密中继。"
+                            feedbackError = false
+                        }
+                    }
+                )
+                if (!hasAccount) {
+                    Text(
+                        text = "登录账号后可修改远程连接策略。",
+                        color = colors.textMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        // ==================== 局域网与配对设置 ====================
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("局域网与配对设置")
+        Spacer(Modifier.height(8.dp))
+        WwmmCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SettingRow(
+                    title = "局域网自动发现",
+                    subtitle = if (prefs.lanDiscoveryEnabled) {
+                        "正在发现局域网设备（当前 ${lanDevices.size} 台）"
+                    } else {
+                        "已关闭，不会在局域网内发现或暴露本机。"
+                    },
+                    trailing = {
+                        Switch(
+                            checked = prefs.lanDiscoveryEnabled,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    container.updatePreferences { it.copy(lanDiscoveryEnabled = enabled) }
+                                }
+                            },
+                            colors = appSwitchColors()
+                        )
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { showAddressPairing = true },
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text("按局域网地址配对…", fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "已配对的局域网设备",
+                    color = colors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(6.dp))
+                if (identity.pairedPeers.isEmpty()) {
+                    Text(
+                        text = "暂无已配对的局域网设备。",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        identity.pairedPeers.forEach { (hex, peer) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(colors.surfaceElevated)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = peer.name,
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "已信任 · 局域网直连",
+                                        color = colors.textSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                SmallActionButton(
+                                    text = "移除信任",
+                                    danger = true,
+                                    onClick = { removePeerHex = hex }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== 远控默认偏好 ====================
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("远控默认偏好")
+        Spacer(Modifier.height(8.dp))
+        WwmmCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                PreferenceLabel("默认触控模式")
+                Spacer(Modifier.height(6.dp))
+                val touchOptions = listOf("虚拟触控板", "触屏直点")
+                SegmentedOptions(
+                    options = touchOptions,
+                    selectedIndex = if (prefs.defaultTouchMode == TouchMode.DIRECT_TOUCH) 1 else 0,
+                    onSelect = { index ->
+                        val mode = if (index == 1) TouchMode.DIRECT_TOUCH else TouchMode.TRACKPAD
+                        scope.launch {
+                            container.updatePreferences { it.copy(defaultTouchMode = mode) }
+                            container.remoteSessionController.setTouchMode(mode)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                PreferenceLabel("默认画质")
+                Spacer(Modifier.height(6.dp))
+                val qualityOptions = listOf("1080p", "1440p", "4K")
+                val qualityIndex = when (prefs.preferredQuality) {
+                    VideoQuality.QHD -> 1
+                    VideoQuality.UHD -> 2
+                    else -> 0
+                }
+                SegmentedOptions(
+                    options = qualityOptions,
+                    selectedIndex = qualityIndex,
+                    onSelect = { index ->
+                        val quality = when (index) {
+                            1 -> VideoQuality.QHD
+                            2 -> VideoQuality.UHD
+                            else -> VideoQuality.FULL_HD
+                        }
+                        scope.launch {
+                            container.updatePreferences { it.copy(preferredQuality = quality) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                PreferenceLabel("默认帧率")
+                Spacer(Modifier.height(6.dp))
+                val fpsOptions = listOf("30 fps", "60 fps", "120 fps")
+                val fpsIndex = when (prefs.preferredFps) {
+                    30 -> 0
+                    120 -> 2
+                    else -> 1
+                }
+                SegmentedOptions(
+                    options = fpsOptions,
+                    selectedIndex = fpsIndex,
+                    onSelect = { index ->
+                        val fps = when (index) {
+                            0 -> 30
+                            2 -> 120
+                            else -> 60
+                        }
+                        scope.launch {
+                            container.updatePreferences { it.copy(preferredFps = fps) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                SettingRow(
+                    title = "自动开启声音",
+                    subtitle = "建立会话后自动接收远端系统音频",
+                    trailing = {
+                        Switch(
+                            checked = prefs.autoAudio,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    container.updatePreferences { it.copy(autoAudio = enabled) }
+                                }
+                            },
+                            colors = appSwitchColors()
+                        )
+                    }
+                )
+                SettingRow(
+                    title = "自动同步剪贴板",
+                    subtitle = "会话就绪后自动启用文字剪贴板双向同步",
+                    trailing = {
+                        Switch(
+                            checked = prefs.autoClipboard,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    container.updatePreferences { it.copy(autoClipboard = enabled) }
+                                }
+                            },
+                            colors = appSwitchColors()
+                        )
+                    }
+                )
+            }
+        }
+
+        // ==================== 关于 ====================
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("关于")
+        Spacer(Modifier.height(8.dp))
+        WwmmCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "WWMM Remote",
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "版本 ${BuildConfig.WWMM_VERSION_NAME}",
+                    color = colors.textSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "端到端加密的局域网与互联网远程桌面客户端。",
+                    color = colors.textMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+
+    // 重命名设备弹窗
+    val rename = renameTarget
+    if (rename != null) {
+        var renameError by remember(rename.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!renameBusy) renameTarget = null },
+            containerColor = colors.surface,
+            title = { Text("重命名设备", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameText,
+                        onValueChange = {
+                            renameText = it
+                            renameError = null
+                        },
+                        label = { Text("设备名称") },
+                        singleLine = true,
+                        isError = renameError != null,
+                        supportingText = renameError?.let { { Text(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !renameBusy
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameBusy) return@TextButton
+                        val name = renameText.trim()
+                        if (!isValidDeviceName(name)) {
+                            renameError = "设备名称不能为空，且不超过 63 个字节。"
+                        } else {
+                            renameBusy = true
+                            scope.launch {
+                                val result = container.networkBridge.renameDevice(rename.id, name)
+                                renameBusy = false
+                                when (result) {
+                                    is ApiResult.Success -> {
+                                        feedback = "设备名称已更新。"
+                                        feedbackError = false
+                                        renameTarget = null
+                                    }
+                                    is ApiResult.Failure -> {
+                                        feedback = result.message.ifBlank { "重命名失败。" }
+                                        feedbackError = true
+                                        renameTarget = null
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !renameBusy
+                ) {
+                    Text(if (renameBusy) "保存中…" else "保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!renameBusy) renameTarget = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    // 解绑设备确认弹窗
+    val unbind = unbindTarget
+    if (unbind != null) {
+        AlertDialog(
+            onDismissRequest = { unbindTarget = null },
+            containerColor = colors.surface,
+            title = { Text("解绑设备", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("确定将“${unbind.name}”从当前账号解绑吗？解绑后该设备将不再出现在账号设备列表中。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    unbindTarget = null
+                    scope.launch {
+                        val result = container.networkBridge.unbindDevice(unbind.id)
+                        when (result) {
+                            is ApiResult.Success -> {
+                                feedback = "设备已解绑。"
+                                feedbackError = false
+                            }
+                            is ApiResult.Failure -> {
+                                feedback = result.message.ifBlank { "解绑失败。" }
+                                feedbackError = true
+                            }
+                        }
+                    }
+                }) {
+                    Text("解绑", color = colors.dangerFg)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { unbindTarget = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    // 移除信任确认弹窗
+    val removeHex = removePeerHex
+    if (removeHex != null) {
+        val peer = identity.pairedPeers[removeHex]
+        AlertDialog(
+            onDismissRequest = { removePeerHex = null },
+            containerColor = colors.surface,
+            title = { Text("移除信任", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("移除对“${peer?.name ?: "该设备"}”的局域网信任后，下次连接需要重新输入配对码。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    removePeerHex = null
+                    scope.launch {
+                        container.identityStore.removePairedPeer(removeHex)
+                        feedback = "已移除该局域网设备的信任。"
+                        feedbackError = false
+                    }
+                }) {
+                    Text("移除", color = colors.dangerFg)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removePeerHex = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showAddressPairing) {
+        LanPairingDialog(
+            container = container,
+            targetDevice = null,
+            onDismiss = { showAddressPairing = false },
+            onPaired = {
+                feedback = "局域网设备已配对并保存信任。"
+                feedbackError = false
+            }
+        )
+    }
+}
+
+/** 账号昵称或邮箱首字母（用于头像与列表）。 */
+private fun initialOf(nickname: String, email: String): String {
+    val source = nickname.trim().ifBlank { email.trim() }
+    if (source.isEmpty()) return "我"
+    return source.substring(0, 1).uppercase()
+}
+
+/** 账号在线状态小胶囊（不包含任何服务器端点信息）。 */
+@Composable
+private fun AccountStateBadge(phase: AccountPhase) {
+    val colors = LocalWwmmColors.current
+    when (phase) {
+        AccountPhase.ONLINE -> WwmmBadge(
+            text = "云端在线",
+            background = colors.lanBadgeBg,
+            foreground = colors.lanBadgeFg,
+            leadingDotColor = colors.lanBadgeFg
+        )
+        AccountPhase.CONNECTING -> WwmmBadge(
+            text = "连接中",
+            background = colors.p2pBadgeBg,
+            foreground = colors.p2pBadgeFg,
+            leadingDotColor = colors.p2pBadgeFg
+        )
+        AccountPhase.OFFLINE, AccountPhase.ERROR -> WwmmBadge(
+            text = "账号离线",
+            background = colors.relayBadgeBg,
+            foreground = colors.relayBadgeFg,
+            leadingDotColor = colors.relayBadgeFg
+        )
+        AccountPhase.LOGGED_OUT -> WwmmBadge(
+            text = "未登录",
+            background = colors.surfaceElevated,
+            foreground = colors.textSecondary
+        )
+    }
+}
+
+@Composable
+private fun PreferenceLabel(text: String) {
+    val colors = LocalWwmmColors.current
+    Text(
+        text = text,
+        color = colors.textPrimary,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium
+    )
+}
+
+@Composable
+private fun appSwitchColors() = SwitchDefaults.colors(
+    checkedThumbColor = LocalWwmmColors.current.onPrimary,
+    checkedTrackColor = LocalWwmmColors.current.primary,
+    uncheckedThumbColor = LocalWwmmColors.current.textSecondary,
+    uncheckedTrackColor = LocalWwmmColors.current.border,
+    uncheckedBorderColor = LocalWwmmColors.current.border
+)
+
+/** 同账号设备行：展示系统、在线状态、访问模式与重命名/解绑操作。 */
+@Composable
+private fun AccountDeviceRow(
+    device: AccountDevice,
+    onRename: () -> Unit,
+    onUnbind: () -> Unit
+) {
+    val colors = LocalWwmmColors.current
+    WwmmCard(modifier = Modifier.fillMaxWidth(), contentPadding = 10.dp) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OsIcon(os = DesktopOs.name(device.os), size = 34.dp, iconSize = 18.dp)
+                Spacer(Modifier.width(9.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        StatusDot(online = device.online, size = 8.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = device.name,
+                            color = colors.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (device.self) {
+                            Spacer(Modifier.width(6.dp))
+                            WwmmBadge(
+                                text = "本机",
+                                background = colors.surfaceSelected,
+                                foreground = colors.primary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AccessModeBadge(device.accessMode)
+                        Text(
+                            text = if (device.online) "在线" else "离线",
+                            color = if (device.online) colors.lanBadgeFg else colors.textMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SmallActionButton(
+                    text = "重命名",
+                    onClick = onRename,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!device.self) {
+                    SmallActionButton(
+                        text = "解绑",
+                        onClick = onUnbind,
+                        danger = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 连接策略单选行。 */
+@Composable
+private fun RouteStrategyOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = LocalWwmmColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(
+            selected = selected,
+            onClick = onClick,
+            enabled = enabled,
+            colors = RadioButtonDefaults.colors(
+                selectedColor = colors.primary,
+                unselectedColor = colors.borderSelected,
+                disabledSelectedColor = colors.primary.copy(alpha = 0.5f),
+                disabledUnselectedColor = colors.border
+            )
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = if (enabled) colors.textPrimary else colors.textMuted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = subtitle,
+                color = colors.textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
+        }
+    }
+}

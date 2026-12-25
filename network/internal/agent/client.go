@@ -64,6 +64,15 @@ type Client struct {
 	// 仅由同包单元测试与测试夹具注入，生产进程命令无法设置这些字段。
 	testEndpoint string
 	testCAB64    string
+	now          func() time.Time // 仅由同包单元测试注入，用于模拟本机时钟偏差。
+}
+
+// nowTime 返回当前时间，测试注入 now 时优先使用注入值。
+func (a *Client) nowTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func New(h IO) *Client {
@@ -508,6 +517,14 @@ func (a *Client) connect() {
 		a.disconnect(errors.New("实例已改变"))
 		return
 	}
+	// 建连前先比对本机时间与服务器 challenge 过期时间，避免时钟偏差被误报为签名失败。
+	if ch.Expires > 0 {
+		if diff := a.nowTime().Add(30*time.Second).Unix() - ch.Expires; diff < -maxClockSkewSeconds || diff > maxClockSkewSeconds {
+			ws.CloseNow()
+			a.disconnect(errClockSkew)
+			return
+		}
+	}
 	proof := p.Message{Op: "auth", Nonce: ch.Nonce}
 	if a.accountMode || account {
 		proof.Body = token
@@ -553,7 +570,9 @@ func (a *Client) disconnect(err error) {
 	var unknown x509.UnknownAuthorityError
 	var invalid x509.CertificateInvalidError
 	var mismatch x509.HostnameError
-	if errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &mismatch) {
+	if errors.Is(err, errClockSkew) {
+		code = "clock_skew"
+	} else if errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &mismatch) {
 		code = "certificate"
 	} else if a.config.ID == "" && !a.accountMode {
 		code = "enroll"

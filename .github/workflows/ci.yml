@@ -70,3 +70,45 @@ jobs:
           call "%vs%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           python scripts\release_package.py "${{ matrix.target }}" --ci
+  android:
+    name: Android · Debug & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: network/go.sum
+      - name: Configure Android SDK
+        run: |
+          set -euo pipefail
+          java_home="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
+          if [[ -z "$java_home" ]]; then
+            echo "未找到 runner 预装的 Java 17" >&2
+            exit 1
+          fi
+          export JAVA_HOME="$java_home"
+          export PATH="$java_home/bin:$PATH"
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
+          android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$android_home" ]]; then
+            echo "未找到 Android SDK 目录" >&2
+            exit 1
+          fi
+          export ANDROID_HOME="$android_home"
+          export ANDROID_SDK_ROOT="$android_home"
+          echo "ANDROID_HOME=$android_home" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$android_home" >> "$GITHUB_ENV"
+          yes | "$android_home/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$android_home/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.31.6"
+      - name: Build and test Android
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug :app:testDebugUnitTest --no-daemon --stacktrace

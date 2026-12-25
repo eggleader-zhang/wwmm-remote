@@ -1219,7 +1219,8 @@ void InternetAccess::eventMessage(const QJsonObject &m)
                 emit notice(tr("账号服务请求失败，请检查网络。"));
                 return;
             }
-            emit notice(reason == "certificate" ? tr("无法验证服务器证书。请检查网络或联系管理员更新证书。")
+            emit notice(reason == "clock_skew" ? tr("设备系统时间与服务器偏差过大，请同步本机系统时间后重试。")
+                        : reason == "certificate" ? tr("无法验证服务器证书。请检查网络或联系管理员更新证书。")
                         : tr("账号服务连接失败，请检查网络。"));
             emit changed();
             return;
@@ -1229,7 +1230,8 @@ void InternetAccess::eventMessage(const QJsonObject &m)
         clearOffer();
         if (op == "error" || !enabled() || pairing())
             shutdown();
-        emit notice(reason == "certificate" ? tr("无法验证服务器证书。请检查地址或联系管理员更新证书。")
+        emit notice(reason == "clock_skew" ? tr("设备系统时间与服务器偏差过大，请同步本机系统时间后重试。")
+                    : reason == "certificate" ? tr("无法验证服务器证书。请检查地址或联系管理员更新证书。")
                     : reason == "enroll" ? tr("无法接入服务器，请检查一次性接入码。")
                     : reason == "revoked" ? tr("服务器已撤销本机的接入权限。")
                                           : tr("公网服务连接失败，请检查服务器地址和网络。"));

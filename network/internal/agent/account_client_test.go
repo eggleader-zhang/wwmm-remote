@@ -735,3 +735,152 @@ func TestPipeSignConcurrent(t *testing.T) {
 	_ = outR.Close()
 	_ = inR.Close()
 }
+
+// fetchAuthChallenge 直接请求 mockHub 的账号 challenge，供绕过客户端的伪造请求用例使用。
+func fetchAuthChallenge(t *testing.T, srv *accountTestServer) p.Message {
+	t.Helper()
+	resp, err := srv.httpClient.Get(srv.server.URL + "/v1/auth/challenge")
+	if err != nil {
+		t.Fatalf("获取 challenge 失败：%v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("获取 challenge 状态异常：%d", resp.StatusCode)
+	}
+	var ch p.Message
+	if err := json.NewDecoder(resp.Body).Decode(&ch); err != nil {
+		t.Fatal(err)
+	}
+	return ch
+}
+
+// postBindRequest 直接向 mockHub 提交携带绑定证明的注册或登录请求，返回状态码与错误体。
+func postBindRequest(t *testing.T, srv *accountTestServer, path, email string, proof p.Message) (int, cloudErrorBody) {
+	t.Helper()
+	body := map[string]any{
+		"email":    email,
+		"password": "secret-pass-123",
+		"device": map[string]any{
+			"name":  "时钟测试设备",
+			"os":    1,
+			"proof": proof,
+		},
+	}
+	if path == "/v1/auth/register" {
+		body["code"] = "123456"
+		body["nickname"] = "测试用户"
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.httpClient.Post(srv.server.URL+path, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("提交绑定请求失败：%v", err)
+	}
+	defer resp.Body.Close()
+	var apiErr cloudErrorBody
+	if err := json.NewDecoder(resp.Body).Decode(&apiErr); err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, apiErr
+}
+
+// TestAccountClockSkewDetection 验证本机时间比服务端慢或快 45 秒时，注册与登录均返回时钟偏差提示。
+func TestAccountClockSkewDetection(t *testing.T) {
+	srv := startAccountServer(t)
+	const password = "secret-pass-123"
+	cases := []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"本机时间慢 45 秒", -45 * time.Second},
+		{"本机时间快 45 秒", 45 * time.Second},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, priv := newTestKey(t)
+			peer := newAccountPeer(t, priv)
+			useServerTLS(peer, srv)
+			email := fmt.Sprintf("clock-skew-%d@example.com", i)
+
+			sendCode(t, peer, email, "register")
+			code := srv.latestCode(t, email)
+			register := Command{
+				Op: "account.register", Email: email, Password: password, Code: code,
+				Nickname: "测试用户", Name: "时钟测试设备", Platform: 1, Key: pub,
+			}
+
+			// 注入本机时钟偏差：注册请求应在客户端被提前拦截，不依赖服务端签名校验。
+			peer.now = func() time.Time { return time.Now().Add(tc.offset) }
+			ev := peer.call(t, register)
+			if ev.OK || ev.Code != "clock_skew" || ev.Message != clockSkewMessage {
+				t.Fatalf("时钟偏差注册响应异常：%+v", ev)
+			}
+
+			// 恢复本机时钟后注册成功，供后续登录用例使用。
+			peer.now = nil
+			ev = peer.call(t, register)
+			if !ev.OK {
+				t.Fatalf("恢复时间后注册失败：%s %s", ev.Code, ev.Message)
+			}
+
+			login := Command{
+				Op: "account.login", Email: email, Password: password,
+				Name: "时钟测试设备", Platform: 1, Key: pub,
+			}
+			peer.now = func() time.Time { return time.Now().Add(tc.offset) }
+			ev = peer.call(t, login)
+			if ev.OK || ev.Code != "clock_skew" || ev.Message != clockSkewMessage {
+				t.Fatalf("时钟偏差登录响应异常：%+v", ev)
+			}
+
+			// 恢复本机时钟后登录成功。
+			peer.now = nil
+			ev = peer.call(t, login)
+			if !ev.OK {
+				t.Fatalf("恢复时间后登录失败：%s %s", ev.Code, ev.Message)
+			}
+		})
+	}
+}
+
+// TestMockHubRejectsOutOfWindowProof 验证签名合法但 Expires 超出有效窗口时，注册与登录返回 403 与 clock_skew。
+func TestMockHubRejectsOutOfWindowProof(t *testing.T) {
+	srv := startAccountServer(t)
+	const email = "out-of-window@example.com"
+	pub, priv := newTestKey(t)
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"注册", "/v1/auth/register"},
+		{"登录", "/v1/auth/login"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := fetchAuthChallenge(t, srv)
+			if ch.Op != "challenge" || ch.Hub != srv.hub.id || len(ch.Nonce) != 48 || ch.Expires <= 0 {
+				t.Fatalf("challenge 响应异常：%+v", ch)
+			}
+			// 使用真实时间之外的过期值，签名本身仍然合法。
+			proof := p.Message{
+				Op:       "bind",
+				Hub:      ch.Hub,
+				Key:      pub,
+				Peer:     p.Hash([]byte(email)),
+				Platform: 1,
+				Nonce:    ch.Nonce,
+				Expires:  time.Now().Add(5 * time.Minute).Unix(),
+			}
+			proof.Signature = ed25519.Sign(priv, append([]byte(p.Domain), proof.Digest()...))
+
+			status, apiErr := postBindRequest(t, srv, tc.path, email, proof)
+			if status != http.StatusForbidden {
+				t.Fatalf("超窗证明应返回 403，实际为 %d", status)
+			}
+			if apiErr.Code != "clock_skew" || apiErr.Error != clockSkewMessage {
+				t.Fatalf("超窗证明错误响应异常：%+v", apiErr)
+			}
+		})
+	}
+}

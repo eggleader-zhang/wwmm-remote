@@ -1,4 +1,4 @@
-name: Release desktop packages
+name: Release packages
 
 on:
   workflow_dispatch:
@@ -15,6 +15,7 @@ on:
       - 'network/**'
       - 'platform/**'
       - 'installer/**'
+      - 'android/**'
 
 concurrency:
   group: desktop-releases
@@ -174,8 +175,78 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  android:
+    needs: version
+    if: needs.version.outputs.pending == 'true'
+    name: Build ${{ needs.version.outputs.tag }} · android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: network/go.sum
+      - name: Configure Android SDK
+        run: |
+          set -euo pipefail
+          java_home="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
+          if [[ -z "$java_home" ]]; then
+            echo "未找到 runner 预装的 Java 17" >&2
+            exit 1
+          fi
+          export JAVA_HOME="$java_home"
+          export PATH="$java_home/bin:$PATH"
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
+          android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$android_home" ]]; then
+            echo "未找到 Android SDK 目录" >&2
+            exit 1
+          fi
+          export ANDROID_HOME="$android_home"
+          export ANDROID_SDK_ROOT="$android_home"
+          echo "ANDROID_HOME=$android_home" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$android_home" >> "$GITHUB_ENV"
+          yes | "$android_home/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$android_home/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.31.6"
+      - name: Build Android release
+        env:
+          WWMM_CLOUD_ENDPOINT: ${{ secrets.WWMM_CLOUD_ENDPOINT }}
+          WWMM_CLOUD_CA_B64: ${{ secrets.WWMM_CLOUD_CA_B64 }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
+      - name: Stage Android installer
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          mkdir -p dist/installers
+          cp android/app/build/outputs/apk/release/app-release.apk dist/installers/WWMM-Remote.apk
+          if [[ -n "${ANDROID_KEYSTORE_B64:-}" ]]; then
+            echo "Android APK 已使用项目发布密钥签名（支持 arm64-v8a，内置云端接入配置）" > dist/installers/android.txt
+          else
+            echo "Android APK 使用测试签名构建（未配置发布签名密钥）" > dist/installers/android.txt
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-android
+          path: dist/installers/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   publish:
-    needs: [version, installers]
+    needs: [version, installers, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

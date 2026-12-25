@@ -1,0 +1,17 @@
+# Gradle 与 Android 构建产物
+.gradle/
+.kotlin/
+.gradle-home/
+build/
+app/build/
+.cxx/
+app/.cxx/
+captures/
+# 本地 SDK 与 IDE 配置
+local.properties
+.idea/
+*.iml
+.DS_Store
+# 打包产物
+*.apk
+*.aab

@@ -61,10 +61,18 @@ func (m Message) Digest() []byte {
 	return Hash(b)
 }
 func (m Message) Hash() string { return hex.EncodeToString(m.Digest()) }
-func (m Message) Valid(hub string) bool {
-	now := time.Now().Unix()
-	return m.Hub == hub && m.Expires >= now && m.Expires <= now+60 && len(m.Key) == ed25519.PublicKeySize &&
+// ValidWindow 校验消息过期时间是否落在以 now 为基准的 60 秒有效窗口内。
+func (m Message) ValidWindow(now int64) bool {
+	return m.Expires >= now && m.Expires <= now+60
+}
+// ValidSignature 校验消息所属 Hub 与 ed25519 签名是否合法。
+func (m Message) ValidSignature(hub string) bool {
+	return m.Hub == hub && len(m.Key) == ed25519.PublicKeySize &&
 		ed25519.Verify(m.Key, append([]byte(Domain), m.Digest()...), m.Signature)
+}
+// Valid 校验消息在服务端当前时间窗口内的签名与有效期。
+func (m Message) Valid(hub string) bool {
+	return m.ValidWindow(time.Now().Unix()) && m.ValidSignature(hub)
 }
 func ValidID(s string) bool {
 	if len(s) != 12 {
