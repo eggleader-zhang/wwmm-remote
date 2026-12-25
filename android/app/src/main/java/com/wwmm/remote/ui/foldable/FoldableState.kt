@@ -6,11 +6,13 @@ import android.content.ContextWrapper
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -57,12 +59,56 @@ sealed interface DevicePosture {
     data class TabletopFoldable(
         val hingeBoundsPx: HingeRect,
         val hingeTopFraction: Float,
-        val isSeparating: Boolean
+        val isSeparating: Boolean,
+        // 阔折叠宽屏矮高态：宽高比 >= 1.28 或下半屏高度 < 310dp 时为 true。
+        val isWideFoldable: Boolean = false,
+        // 下半屏可用高度（dp），用于紧凑键盘/触控板布局判定。
+        val lowerHeightDp: Float = 0f
     ) : DevicePosture
 }
 
 /** 展开态 / 平板的宽度阈值（dp）。 */
 const val EXPANDED_WIDTH_DP = 600f
+
+/** 阔折叠宽屏比例阈值：宽度 / 高度 >= 1.28 视为宽屏矮高形态。 */
+const val WIDE_FOLDABLE_ASPECT_RATIO = 1.28f
+
+/** 阔折叠矮高下限阈值（dp）：下半屏高度低于该值时启用紧凑布局。 */
+const val WIDE_FOLDABLE_LOWER_HEIGHT_DP = 310f
+
+/**
+ * 通过 CompositionLocal 向远程桌面页面暴露“任意方向铰链是否处于半开态”。
+ * 即使竖折呈 VERTICAL 铰链，只要物理铰链半开即返回 true。
+ */
+val LocalIsHalfOpenedAny = staticCompositionLocalOf { false }
+
+/**
+ * 纯函数：列表中只要存在半开（HALF_OPENED）状态的铰链即返回 true，
+ * 不区分 VERTICAL / HORIZONTAL 方向，便于折叠屏自动横屏与掌上笔记本判定。
+ */
+fun isAnyHalfOpened(hinges: List<HingeInfo>): Boolean =
+    hinges.any { it.state == HingeState.HALF_OPENED }
+
+/**
+ * 纯函数：判定是否进入阔折叠宽屏矮高状态。
+ * - 传入有效 [heightDp] 时，宽度 / 高度 >= 1.28 判定为宽屏；
+ * - 下半屏高度 [lowerHeightDp] 位于 (0, 310) dp 区间判定为矮高；
+ * - 其余普通折叠屏/直板机返回 false。
+ *
+ * @param widthDp 当前窗口宽度（dp）
+ * @param lowerHeightDp 下半屏可用高度（dp）；未知或非正数时不参与判定
+ * @param heightDp 当前窗口高度（dp）；<= 0 时退化为仅按下半屏高度判定
+ */
+fun computeWideFoldableCompact(
+    widthDp: Float,
+    lowerHeightDp: Float = 0f,
+    heightDp: Float = 0f
+): Boolean {
+    val wideAspect = heightDp > 0f && widthDp > 0f &&
+        widthDp / heightDp >= WIDE_FOLDABLE_ASPECT_RATIO
+    val shortLower = lowerHeightDp > 0f && lowerHeightDp < WIDE_FOLDABLE_LOWER_HEIGHT_DP
+    return wideAspect || shortLower
+}
 
 /**
  * 纯函数姿态判定，供界面与 JVM 单元测试共用。
@@ -92,10 +138,19 @@ fun computePosture(
         } else {
             0.5f
         }
+        // 下半屏可用高度按铰链上沿以下区域估算，并结合宽高比判定阔折叠矮高态。
+        val lowerHeightDp = (heightDp * (1f - fraction)).coerceAtLeast(0f)
+        val wideCompact = computeWideFoldableCompact(
+            widthDp = widthDp,
+            lowerHeightDp = lowerHeightDp,
+            heightDp = heightDp
+        )
         return DevicePosture.TabletopFoldable(
             hingeBoundsPx = tabletop.bounds,
             hingeTopFraction = fraction,
-            isSeparating = tabletop.isSeparating
+            isSeparating = tabletop.isSeparating,
+            isWideFoldable = wideCompact,
+            lowerHeightDp = lowerHeightDp
         )
     }
     // 垂直书本态半折与完全展开态均保持双栏 Master-Detail，不打断会话交互。
@@ -174,6 +229,10 @@ fun DevicePostureProvider(
             hinges = hinges,
             windowHeightPx = windowHeightPx
         )
-        content(posture)
+        // 只要任意方向铰链处于半开态即对外暴露 true，供自动横屏与底部面板联动使用。
+        val isHalfOpenedAny = isAnyHalfOpened(hinges)
+        CompositionLocalProvider(LocalIsHalfOpenedAny provides isHalfOpenedAny) {
+            content(posture)
+        }
     }
 }

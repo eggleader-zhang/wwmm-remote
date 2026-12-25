@@ -113,6 +113,17 @@ class RemotePointerState(private val controller: RemoteSessionController) {
         controller.sendPointerWheel(px, py, dx, dy, pixels = true)
     }
 
+    /** 带修饰键的滚轮事件（用于触控板双指捏合缩放：Cmd/Ctrl + 垂直滚轮）。 */
+    suspend fun wheelWithMods(dx: Int, dy: Int, mods: Int, point: NormalizedPoint? = null) {
+        val px = point?.x ?: x
+        val py = point?.y ?: y
+        if (point != null) {
+            x = px
+            y = py
+        }
+        controller.sendPointerWheel(px, py, dx, dy, pixels = true, mods = mods)
+    }
+
     /** 切换粘滞修饰键（Ctrl/Alt/Shift/Meta 的位掩码）。 */
     fun toggleStickyModifier(mask: Int) {
         stickyMods = stickyMods xor mask
@@ -152,6 +163,35 @@ class RemotePointerState(private val controller: RemoteSessionController) {
             controller.sendKey(false, 224 + bit, null, held)
         }
         if (stickyMods != 0) stickyMods = 0
+    }
+
+    /**
+     * 显式按指定修饰位发送单键组合（不读写粘滞修饰键状态）：
+     * 供新全尺寸键盘面板的独立修饰键锁存逻辑与跨平台快捷键面板调用。
+     */
+    suspend fun pressKeyWithMods(usage: Int, letter: Char? = null, mods: Int = 0) {
+        if (mods == 0) {
+            controller.sendKey(true, usage, letter, 0)
+            controller.sendKey(false, usage, letter, 0)
+            return
+        }
+        var held = 0
+        val pressed = mutableListOf<Int>()
+        for (bit in 0 until 8) {
+            val mask = 1 shl bit
+            if (mods and mask != 0) {
+                held = held or mask
+                controller.sendKey(true, 224 + bit, null, held)
+                pressed += bit
+            }
+        }
+        controller.sendKey(true, usage, letter, mods)
+        controller.sendKey(false, usage, letter, mods)
+        for (bit in pressed.asReversed()) {
+            val mask = 1 shl bit
+            held = held and mask.inv()
+            controller.sendKey(false, 224 + bit, null, held)
+        }
     }
 
     /** 发送预设组合快捷键（Esc/Tab/Ctrl+C/Ctrl+V/Alt+Tab 等），并清除粘滞修饰键。 */

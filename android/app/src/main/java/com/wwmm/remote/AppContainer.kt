@@ -1,6 +1,7 @@
 package com.wwmm.remote
 
 import android.content.Context
+import com.wwmm.remote.core.AppUpdater
 import com.wwmm.remote.core.DeviceIdentityStore
 import com.wwmm.remote.core.DeviceRepository
 import com.wwmm.remote.core.LanDiscovery
@@ -62,6 +63,8 @@ class AppContainer private constructor(context: Context) {
     )
     val remoteSessionController: RemoteSessionController =
         RemoteSessionController(identityStore, networkBridge)
+    // 在线更新引擎单例：启动后静默检查一次，失败不弹窗打扰用户。
+    val appUpdater: AppUpdater = AppUpdater(appContext)
 
     /** 云端账号服务是否已配置；未配置时不展示任何错误端点信息。 */
     private val _cloudConfigured = MutableStateFlow(false)
@@ -99,6 +102,8 @@ class AppContainer private constructor(context: Context) {
                 .distinctUntilChanged()
                 .collect { enabled -> applyLanDiscovery(enabled) }
         }
+        // 应用启动后静默检查一次 GitHub Releases 更新（失败保持静默）。
+        runCatching { appUpdater.checkSilently() }
     }
 
     /** 更新用户偏好并持久化到加密身份仓库。 */

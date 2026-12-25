@@ -15,7 +15,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wwmm.remote.ui.components.SafetyAlertHost
+import com.wwmm.remote.ui.dialogs.UpdateDialog
 import com.wwmm.remote.ui.foldable.DevicePostureProvider
 import com.wwmm.remote.ui.screens.AuthScreen
 import com.wwmm.remote.ui.screens.HomeScreen
@@ -62,6 +64,8 @@ private fun Configuration.isNightMode(): Boolean =
 private fun MainNavigation(container: AppContainer) {
     val context = LocalContext.current
     var route by rememberSaveable { mutableStateOf("home") }
+    val updateState by container.appUpdater.state.collectAsStateWithLifecycle()
+    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
     DevicePostureProvider { posture ->
         when (route) {
             "auth" -> AuthScreen(
@@ -72,11 +76,29 @@ private fun MainNavigation(container: AppContainer) {
             else -> HomeScreen(
                 container = container,
                 posture = posture,
+                updateState = updateState,
+                onOpenUpdateDialog = { showUpdateDialog = true },
                 onOpenAuth = { route = "auth" },
                 onConnect = { device, viewOnly ->
                     RemoteDesktopActivity.launch(context, device, viewOnly)
                 }
             )
         }
+    }
+    // 协调首页横幅与“关于与检查更新”入口，统一展示在线更新弹窗。
+    if (showUpdateDialog) {
+        UpdateDialog(
+            state = updateState,
+            onDismiss = { showUpdateDialog = false },
+            onCheckAgain = { container.appUpdater.checkForUpdates() },
+            onDownload = { info -> container.appUpdater.downloadUpdate(info) },
+            onCancelDownload = { container.appUpdater.cancelDownload() },
+            onInstall = { apkFile -> container.appUpdater.installApk(apkFile) },
+            onOpenBrowser = { info -> container.appUpdater.openInBrowser(info) },
+            onOpenInstallPermissionSettings = {
+                container.appUpdater.openInstallPermissionSettings()
+            },
+            canInstallProvider = { container.appUpdater.canRequestPackageInstalls() }
+        )
     }
 }

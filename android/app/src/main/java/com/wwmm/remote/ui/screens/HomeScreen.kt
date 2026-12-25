@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -48,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,7 +60,9 @@ import com.wwmm.remote.core.AccountPhase
 import com.wwmm.remote.core.ApiResult
 import com.wwmm.remote.core.DesktopAccess
 import com.wwmm.remote.core.MergedDevice
+import com.wwmm.remote.core.ReleaseInfo
 import com.wwmm.remote.core.TouchMode
+import com.wwmm.remote.core.UpdateState
 import com.wwmm.remote.core.VideoQuality
 import com.wwmm.remote.ui.components.AccessModeBadge
 import com.wwmm.remote.ui.components.OutlineBox
@@ -92,7 +96,9 @@ fun HomeScreen(
     container: AppContainer,
     posture: DevicePosture,
     onOpenAuth: () -> Unit,
-    onConnect: (MergedDevice, Boolean) -> Unit
+    onConnect: (MergedDevice, Boolean) -> Unit,
+    updateState: UpdateState = UpdateState.Idle,
+    onOpenUpdateDialog: () -> Unit = {}
 ) {
     val colors = LocalWwmmColors.current
     val scope = rememberCoroutineScope()
@@ -110,9 +116,12 @@ fun HomeScreen(
     var showAddressPairing by remember { mutableStateOf(false) }
     var refreshBusy by remember { mutableStateOf(false) }
     var refreshMessage by remember { mutableStateOf<String?>(null) }
+    // 记录用户在本机已关闭的新版本横幅版本号，关闭后对同一版本不再重复提示。
+    var dismissedUpdateTag by rememberSaveable { mutableStateOf<String?>(null) }
 
     val selectedDevice = devices.firstOrNull { it.publicKeyHex == selectedDeviceKey }
         ?: devices.firstOrNull()
+    val availableRelease = updateState.availableReleaseInfo()
 
     fun refreshAccountDevices() {
         if (refreshBusy) return
@@ -224,6 +233,45 @@ fun HomeScreen(
                 .background(colors.border)
         )
 
+        // ==================== 首页顶部轻量新版本横幅 ====================
+        if (availableRelease != null && dismissedUpdateTag != availableRelease.tagName) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSelected)
+                    .clickable { onOpenUpdateDialog() }
+                    .padding(start = 16.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "发现新版本 v${availableRelease.version} · 查看更新",
+                    color = colors.primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = { dismissedUpdateTag = availableRelease.tagName },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭新版本提示",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(colors.border)
+            )
+        }
+
         // ==================== 主内容区 ====================
         if (expanded) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -263,7 +311,9 @@ fun HomeScreen(
                         AccountSettingsScreen(
                             container = container,
                             modifier = Modifier.weight(1f),
-                            onOpenAuth = onOpenAuth
+                            onOpenAuth = onOpenAuth,
+                            updateState = updateState,
+                            onOpenUpdateDialog = onOpenUpdateDialog
                         )
                     }
                 }
@@ -311,7 +361,9 @@ fun HomeScreen(
                     AccountSettingsScreen(
                         container = container,
                         modifier = Modifier.fillMaxSize(),
-                        onOpenAuth = onOpenAuth
+                        onOpenAuth = onOpenAuth,
+                        updateState = updateState,
+                        onOpenUpdateDialog = onOpenUpdateDialog
                     )
                 }
             }
@@ -338,7 +390,20 @@ fun HomeScreen(
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Filled.Settings, contentDescription = "账号与设置") },
+                    icon = {
+                        Box {
+                            Icon(Icons.Filled.Settings, contentDescription = "账号与设置")
+                            if (availableRelease != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFE5484D))
+                                )
+                            }
+                        }
+                    },
                     label = { Text("账号与设置", fontSize = 11.sp) },
                     colors = itemColors
                 )
@@ -370,6 +435,14 @@ fun HomeScreen(
             }
         )
     }
+}
+
+/** 提取当前更新状态中可用于首页横幅提示的发布信息。 */
+private fun UpdateState.availableReleaseInfo(): ReleaseInfo? = when (this) {
+    is UpdateState.Available -> info
+    is UpdateState.Downloading -> info
+    is UpdateState.ReadyToInstall -> info
+    else -> null
 }
 
 /** 账号昵称/邮箱首字母。 */

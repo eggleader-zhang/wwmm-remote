@@ -12,21 +12,18 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,38 +61,47 @@ import com.wwmm.remote.core.SessionNotice
 import com.wwmm.remote.core.SessionPhase
 import com.wwmm.remote.ui.dialogs.AccessPasswordDialog
 import com.wwmm.remote.ui.foldable.DevicePosture
-import com.wwmm.remote.ui.foldable.tabletopHingeBottomFraction
+import com.wwmm.remote.ui.foldable.LocalIsHalfOpenedAny
+import com.wwmm.remote.ui.foldable.computeWideFoldableCompact
 import com.wwmm.remote.ui.input.AndroidKeyMapper
 import com.wwmm.remote.ui.input.RemotePointerState
 import com.wwmm.remote.ui.input.RemoteZoomState
 import com.wwmm.remote.ui.input.computeVideoViewport
 import com.wwmm.remote.ui.input.detectRemoteViewerGestures
 import com.wwmm.remote.ui.input.zoomedViewport
-import com.wwmm.remote.ui.remote.FloatingControlBall
+import com.wwmm.remote.ui.remote.BottomConsoleMode
+import com.wwmm.remote.ui.remote.BottomConsoleTopBar
+import com.wwmm.remote.ui.remote.MacKeyboardPanel
+import com.wwmm.remote.ui.remote.MultiTouchTrackpadPanel
+import com.wwmm.remote.ui.remote.OppoConsolePalette
+import com.wwmm.remote.ui.remote.OppoFloatingDock
+import com.wwmm.remote.ui.remote.PhoneImePanel
 import com.wwmm.remote.ui.remote.RemoteConnectingOverlay
 import com.wwmm.remote.ui.remote.RemoteControlCenterContent
 import com.wwmm.remote.ui.remote.RemoteInterruptedView
-import com.wwmm.remote.ui.remote.RemoteShortcutBar
 import com.wwmm.remote.ui.remote.RouteMonitorPill
-import com.wwmm.remote.ui.remote.TabletopHingeBar
-import com.wwmm.remote.ui.remote.TabletopLowerConsole
-import com.wwmm.remote.ui.remote.TextInputPanel
+import com.wwmm.remote.ui.remote.ShortcutGridPanel
+import com.wwmm.remote.ui.remote.VirtualMouseOverlay
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
  * 沉浸式远程桌面页面：
  * - 绑定共享 [RemoteSessionController]，SurfaceView 通过 SurfaceHolder.Callback 热切换输出面；
- * - 直板/展开态：全屏画面 + 手势输入 + 路径监控胶囊 + 悬浮球 + 控制中心抽屉 + 办公快捷键条；
- * - 半折悬停态（TabletopFoldable）：上半屏无遮挡画面，铰链安全带快捷条，下半屏“掌上笔记本”操控台；
+ * - 无论直板机横/竖屏、折叠屏展开态还是弯折悬停态，统一采用 OPPO 风格全屏交互：
+ *   全屏画面 + 左上角路径监控胶囊 + 右下角可拖动悬浮胶囊 Dock + 可选拟物鼠标 + 右侧控制中心抽屉；
+ *   打开底部面板时上方画面自适应缩小，使用同一布局树动态调整高度，零断连重建 SurfaceView；
+ * - 折叠屏弯折稳定约 300ms 后自动弹出下半屏面板（默认电脑键盘，记住上次模式）；
  * - 覆盖 Connecting / WaitingApproval / PasswordRequired / Viewing / Interrupted 全状态。
  */
 @Composable
 fun RemoteDesktopScreen(
     container: AppContainer,
     posture: DevicePosture,
-    onExit: () -> Unit
+    onExit: () -> Unit,
+    foldHalfOpened: Boolean = false
 ) {
     val colors = LocalWwmmColors.current
     val context = LocalContext.current
@@ -110,12 +116,27 @@ fun RemoteDesktopScreen(
     val clipboardManager = remember(context) {
         context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     }
+    val localHalfOpened = LocalIsHalfOpenedAny.current
+    val isHalfOpened = foldHalfOpened || localHalfOpened
 
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var monitorExpanded by rememberSaveable { mutableStateOf(false) }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
-    var imeInputVisible by rememberSaveable { mutableStateOf(false) }
+    var bottomPanelOpen by rememberSaveable { mutableStateOf(false) }
+    // 记住用户上次选择的底部面板模式，默认“电脑键盘”。
+    var bottomModeName by rememberSaveable {
+        mutableStateOf(BottomConsoleMode.COMPUTER_KEYBOARD.name)
+    }
+    val bottomMode = remember(bottomModeName) {
+        runCatching { BottomConsoleMode.valueOf(bottomModeName) }
+            .getOrDefault(BottomConsoleMode.COMPUTER_KEYBOARD)
+    }
+    var mouseEnabled by rememberSaveable { mutableStateOf(false) }
+    // 本次弯折持续期间用户是否已手动收起面板；收起后不再自动强制弹出，展开后重置。
+    var collapsedDuringBend by rememberSaveable { mutableStateOf(false) }
     var sawActivePhase by remember { mutableStateOf(false) }
+
+    val phoneKeyboardActive = bottomPanelOpen && bottomMode == BottomConsoleMode.PHONE_KEYBOARD
 
     fun showMessage(message: String) {
         if (message.isBlank()) return
@@ -128,6 +149,44 @@ fun RemoteDesktopScreen(
     fun disconnectAndExit() {
         controller.disconnect()
         onExit()
+    }
+
+    /** 切换底部面板模式：切换到触控板时强制关闭并隐藏悬浮拟物鼠标。 */
+    fun selectBottomMode(mode: BottomConsoleMode) {
+        bottomModeName = mode.name
+        if (mode == BottomConsoleMode.TRACKPAD) {
+            mouseEnabled = false
+        }
+    }
+
+    /** 打开底部面板并按需切换模式。 */
+    fun openBottomPanel(mode: BottomConsoleMode? = null) {
+        if (mode != null) selectBottomMode(mode)
+        bottomPanelOpen = true
+        if (bottomMode == BottomConsoleMode.TRACKPAD) mouseEnabled = false
+    }
+
+    /** 收起底部面板；弯折期间记录手动收起以抑制反复自动弹出。 */
+    fun collapseBottomPanel(manual: Boolean = true) {
+        bottomPanelOpen = false
+        if (manual && isHalfOpened) collapsedDuringBend = true
+    }
+
+    /** 胶囊按钮语义：同模式已打开则收起，否则打开并切到该模式。 */
+    fun toggleBottomPanelForMode(mode: BottomConsoleMode) {
+        if (bottomPanelOpen && bottomMode == mode) {
+            collapseBottomPanel(manual = true)
+        } else {
+            openBottomPanel(mode)
+        }
+    }
+
+    /** 鼠标开关：触控板模式强制关闭拟物鼠标；开启鼠标时退出触控板模式确保鼠标可见。 */
+    fun toggleMouseOverlay() {
+        if (!mouseEnabled && bottomMode == BottomConsoleMode.TRACKPAD) {
+            selectBottomMode(BottomConsoleMode.COMPUTER_KEYBOARD)
+        }
+        mouseEnabled = !mouseEnabled
     }
 
     // 收到远端剪贴板文本时安全写入 Android 系统剪贴板。
@@ -159,23 +218,39 @@ fun RemoteDesktopScreen(
             onExit()
         }
     }
-    // 重新获取根焦点以接收外接硬件键盘事件；输入法输入面板打开时让出焦点。
-    LaunchedEffect(uiState.phase, imeInputVisible) {
-        if (uiState.phase == SessionPhase.Viewing && !imeInputVisible) {
+    // 折叠屏弯折保持稳定约 300ms 后自动弹出下半屏面板；展开后重置手动收起标记。
+    LaunchedEffect(isHalfOpened, uiState.phase) {
+        if (isHalfOpened) {
+            if (uiState.phase == SessionPhase.Viewing) {
+                delay(300)
+                if (isHalfOpened && uiState.phase == SessionPhase.Viewing && !collapsedDuringBend) {
+                    bottomPanelOpen = true
+                    if (bottomMode == BottomConsoleMode.TRACKPAD) mouseEnabled = false
+                }
+            }
+        } else {
+            collapsedDuringBend = false
+        }
+    }
+    // 重新获取根焦点以接收外接硬件键盘事件；系统输入法面板打开时让出焦点。
+    LaunchedEffect(uiState.phase, phoneKeyboardActive) {
+        if (uiState.phase == SessionPhase.Viewing && !phoneKeyboardActive) {
             runCatching { rootFocusRequester.requestFocus() }
         }
     }
 
     BackHandler {
-        if (drawerOpen) {
-            drawerOpen = false
-        } else {
-            when (uiState.phase) {
-                is SessionPhase.Viewing,
-                is SessionPhase.Connecting,
-                is SessionPhase.WaitingApproval,
-                is SessionPhase.PasswordRequired -> disconnectAndExit()
-                else -> onExit()
+        when {
+            drawerOpen -> drawerOpen = false
+            bottomPanelOpen -> collapseBottomPanel(manual = true)
+            else -> {
+                when (uiState.phase) {
+                    is SessionPhase.Viewing,
+                    is SessionPhase.Connecting,
+                    is SessionPhase.WaitingApproval,
+                    is SessionPhase.PasswordRequired -> disconnectAndExit()
+                    else -> onExit()
+                }
             }
         }
     }
@@ -207,7 +282,9 @@ fun RemoteDesktopScreen(
             .focusRequester(rootFocusRequester)
             .focusable()
             .onKeyEvent { event ->
-                if (uiState.phase != SessionPhase.Viewing || imeInputVisible) return@onKeyEvent false
+                if (uiState.phase != SessionPhase.Viewing || phoneKeyboardActive) {
+                    return@onKeyEvent false
+                }
                 val native = event.nativeKeyEvent
                 val action = native.action
                 if (action != android.view.KeyEvent.ACTION_DOWN &&
@@ -281,8 +358,14 @@ fun RemoteDesktopScreen(
                     drawerOpen = drawerOpen,
                     onOpenDrawer = { drawerOpen = true },
                     onCloseDrawer = { drawerOpen = false },
-                    imeInputVisible = imeInputVisible,
-                    onToggleImeInput = { imeInputVisible = !imeInputVisible },
+                    bottomPanelOpen = bottomPanelOpen,
+                    bottomMode = bottomMode,
+                    onSelectBottomMode = { selectBottomMode(it) },
+                    onCollapseBottomPanel = { collapseBottomPanel(manual = true) },
+                    onToggleKeyboardDock = { toggleBottomPanelForMode(BottomConsoleMode.COMPUTER_KEYBOARD) },
+                    onToggleTrackpadDock = { toggleBottomPanelForMode(BottomConsoleMode.TRACKPAD) },
+                    mouseEnabled = mouseEnabled,
+                    onToggleMouse = { toggleMouseOverlay() },
                     onDisconnect = { disconnectAndExit() },
                     onPushClipboard = { pushLocalClipboard() },
                     rootSize = rootSize,
@@ -310,15 +393,20 @@ fun RemoteDesktopScreen(
                 .padding(
                     start = 16.dp,
                     end = 16.dp,
-                    bottom = if (posture is DevicePosture.TabletopFoldable) 10.dp else 104.dp
+                    bottom = when {
+                        bottomPanelOpen -> 300.dp
+                        posture is DevicePosture.TabletopFoldable -> 10.dp
+                        else -> 104.dp
+                    }
                 )
         )
     }
 }
 
 /**
- * 画面观看态内容：始终保持同一个 SurfaceView 节点（仅调整布局矩形），
- * 在直板 / 展开 / 半折悬停切换时避免销毁重建输出 Surface。
+ * 画面观看态内容：
+ * 始终保持同一个顶部画面容器与 SurfaceView 节点，仅通过 Column 动态调整底部面板可见性/高度，
+ * 在直板、展开、弯折悬停与底部面板开关切换时避免销毁重建输出 Surface（零断连）。
  */
 @Composable
 private fun DesktopViewingContent(
@@ -334,8 +422,14 @@ private fun DesktopViewingContent(
     drawerOpen: Boolean,
     onOpenDrawer: () -> Unit,
     onCloseDrawer: () -> Unit,
-    imeInputVisible: Boolean,
-    onToggleImeInput: () -> Unit,
+    bottomPanelOpen: Boolean,
+    bottomMode: BottomConsoleMode,
+    onSelectBottomMode: (BottomConsoleMode) -> Unit,
+    onCollapseBottomPanel: () -> Unit,
+    onToggleKeyboardDock: () -> Unit,
+    onToggleTrackpadDock: () -> Unit,
+    mouseEnabled: Boolean,
+    onToggleMouse: () -> Unit,
     onDisconnect: () -> Unit,
     onPushClipboard: () -> Unit,
     rootSize: IntSize,
@@ -343,39 +437,45 @@ private fun DesktopViewingContent(
 ) {
     val colors = LocalWwmmColors.current
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val tabletop = posture as? DevicePosture.TabletopFoldable
-    val isTabletop = tabletop != null
-    var videoContainerSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoAreaSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val totalHeightDp: Dp = with(density) { rootSize.height.toDp() }
-    val safeTotalHeight = if (totalHeightDp > 1.dp) totalHeightDp else 800.dp
-    val upperHeight = if (tabletop != null) {
-        safeTotalHeight * tabletop.hingeTopFraction
-    } else null
-    val creaseHeight: Dp = if (tabletop != null) {
-        val bottomFraction = tabletopHingeBottomFraction(tabletop)
-        val diff = (bottomFraction - tabletop.hingeTopFraction).coerceAtLeast(0.008f)
-        (safeTotalHeight * diff).coerceAtLeast(4.dp)
-    } else 0.dp
+    val rootWidthDp = if (rootSize.width > 0) with(density) { rootSize.width.toDp() } else 360.dp
+    val rootHeightDp = if (rootSize.height > 0) with(density) { rootSize.height.toDp() } else 800.dp
+    val tabletopLowerHeight = tabletop?.lowerHeightDp ?: 0f
+    val wideCompact = computeWideFoldableCompact(
+        widthDp = rootWidthDp.value,
+        lowerHeightDp = tabletopLowerHeight,
+        heightDp = rootHeightDp.value
+    )
+    // 底部面板高度：手机键盘模式收紧为顶栏 + 精简输入代理条，避免系统输入法弹出后挤压远控画面；
+    // 弯折态贴合下半屏可用高度；宽屏矮高/横屏自动收窄；普通竖屏约占 42%。
+    val panelHeight: Dp = when {
+        bottomMode == BottomConsoleMode.PHONE_KEYBOARD -> 152.dp
+        tabletop != null && tabletop.lowerHeightDp > 0f ->
+            tabletop.lowerHeightDp.dp.coerceIn(170.dp, 340.dp)
+        wideCompact || rootHeightDp < 480.dp ->
+            (rootHeightDp * 0.5f).coerceIn(190.dp, 320.dp)
+        else ->
+            (rootHeightDp * 0.42f).coerceIn(260.dp, 340.dp)
+    }
+    val panelCompact = panelHeight < 300.dp
 
     val baseViewport = computeVideoViewport(
-        containerWidth = videoContainerSize.width.toFloat(),
-        containerHeight = videoContainerSize.height.toFloat(),
+        containerWidth = videoAreaSize.width.toFloat(),
+        containerHeight = videoAreaSize.height.toFloat(),
         videoWidth = uiState.videoWidth,
         videoHeight = uiState.videoHeight
     )
-    val effectiveViewport = if (isTabletop) {
-        baseViewport
-    } else {
-        zoomedViewport(
-            base = baseViewport,
-            containerWidth = videoContainerSize.width.toFloat(),
-            containerHeight = videoContainerSize.height.toFloat(),
-            zoom = zoomState.zoom,
-            panX = zoomState.pan.x,
-            panY = zoomState.pan.y
-        )
-    }
+    val effectiveViewport = zoomedViewport(
+        base = baseViewport,
+        containerWidth = videoAreaSize.width.toFloat(),
+        containerHeight = videoAreaSize.height.toFloat(),
+        zoom = zoomState.zoom,
+        panX = zoomState.pan.x,
+        panY = zoomState.pan.y
+    )
     val viewportState = rememberUpdatedState(effectiveViewport)
     val drawerWidthPx = if (rootSize.width > 0) {
         (rootSize.width * 0.86f).coerceAtMost(with(density) { 340.dp.toPx() })
@@ -385,81 +485,169 @@ private fun DesktopViewingContent(
     val drawerWidthDp = with(density) { drawerWidthPx.toDp() }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // ==================== 远程画面区域（始终保持同一 SurfaceView 节点） ====================
-        Box(
+        Column(
             modifier = Modifier
-                .then(
-                    if (upperHeight != null) {
-                        Modifier
-                            .fillMaxWidth()
-                            .height(upperHeight)
-                            .align(Alignment.TopCenter)
-                    } else {
-                        Modifier.fillMaxSize()
-                    }
-                )
-                .clipToBounds()
-                .background(Color.Black)
-                .onSizeChanged { videoContainerSize = it }
+                .fillMaxSize()
+                .imePadding()
         ) {
-            if (effectiveViewport.width > 0f && effectiveViewport.height > 0f) {
-                val widthDp = with(density) { effectiveViewport.width.toDp() }
-                val heightDp = with(density) { effectiveViewport.height.toDp() }
+            // ==================== 顶部画面区域（始终保持同一 SurfaceView 节点） ====================
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .background(Color.Black)
+                    .onSizeChanged { videoAreaSize = it }
+            ) {
+                if (effectiveViewport.width > 0f && effectiveViewport.height > 0f) {
+                    val widthDp = with(density) { effectiveViewport.width.toDp() }
+                    val heightDp = with(density) { effectiveViewport.height.toDp() }
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    effectiveViewport.left.roundToInt(),
+                                    effectiveViewport.top.roundToInt()
+                                )
+                            }
+                            .width(widthDp)
+                            .height(heightDp)
+                    ) {
+                        RemoteVideoSurface(
+                            controller = controller,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                // 全屏手势输入层（直板/展开/弯折统一可用）。
                 Box(
                     modifier = Modifier
-                        .offset {
-                            IntOffset(
-                                effectiveViewport.left.roundToInt(),
-                                effectiveViewport.top.roundToInt()
+                        .fillMaxSize()
+                        .pointerInput(uiState.touchMode) {
+                            detectRemoteViewerGestures(
+                                touchMode = uiState.touchMode,
+                                pointerState = pointerState,
+                                viewportState = viewportState,
+                                zoomState = zoomState,
+                                allowPinch = true
                             )
                         }
-                        .width(widthDp)
-                        .height(heightDp)
-                ) {
-                    RemoteVideoSurface(
-                        controller = controller,
+                )
+
+                // 左上角路径监控胶囊。
+                RouteMonitorPill(
+                    stats = uiState.stats,
+                    expanded = monitorExpanded,
+                    onToggle = onToggleMonitor,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .padding(start = 12.dp, top = 10.dp)
+                )
+
+                // 可选半透明拟物鼠标：仅鼠标开关开启且非触控板模式显示。
+                if (mouseEnabled && bottomMode != BottomConsoleMode.TRACKPAD) {
+                    VirtualMouseOverlay(
+                        containerSize = videoAreaSize,
+                        pointerState = pointerState,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                // 右下角可拖动毛玻璃悬浮胶囊 Dock（控制中心抽屉展开时隐藏，由抽屉自身关闭按钮/返回键收起）。
+                if (!drawerOpen) {
+                    OppoFloatingDock(
+                        containerSize = videoAreaSize,
+                        mouseEnabled = mouseEnabled,
+                        keyboardActive = bottomPanelOpen && bottomMode == BottomConsoleMode.COMPUTER_KEYBOARD,
+                        trackpadActive = bottomPanelOpen && bottomMode == BottomConsoleMode.TRACKPAD,
+                        drawerOpen = drawerOpen,
+                        onToggleMouse = onToggleMouse,
+                        onToggleKeyboard = onToggleKeyboardDock,
+                        onToggleTrackpad = onToggleTrackpadDock,
+                        onToggleMore = { if (drawerOpen) onCloseDrawer() else onOpenDrawer() },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
             }
-        }
 
-        // ==================== 普通模式：全屏手势输入层 ====================
-        if (!isTabletop) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(uiState.touchMode) {
-                        detectRemoteViewerGestures(
-                            touchMode = uiState.touchMode,
-                            pointerState = pointerState,
-                            viewportState = viewportState,
-                            zoomState = zoomState,
-                            allowPinch = true
-                        )
-                    }
-            )
-        }
-
-        // ==================== 半折悬停模式：铰链安全带 + 下半屏操控台 ====================
-        if (tabletop != null && upperHeight != null) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Spacer(Modifier.height(upperHeight))
-                // 折痕避让安全带：不放置可交互控件，避免误触与遮挡。
+            // ==================== 底部统一控制台面板 ====================
+            if (bottomPanelOpen) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(creaseHeight)
-                        .background(colors.surfaceElevated.copy(alpha = 0.55f))
-                )
-                TabletopHingeBar(
-                    controller = controller,
-                    uiState = uiState,
-                    monitorExpanded = monitorExpanded,
-                    onToggleMonitor = onToggleMonitor,
-                    onDisconnect = onDisconnect
-                )
-                TabletopLowerConsole(
+                        .height(panelHeight)
+                        .background(OppoConsolePalette.PanelBg)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding()
+                    ) {
+                        BottomConsoleTopBar(
+                            mode = bottomMode,
+                            onSelectMode = onSelectBottomMode,
+                            onArrowPress = { usage ->
+                                scope.launch {
+                                    pointerState.pressKeyWithMods(usage, null, 0)
+                                }
+                            },
+                            onCollapse = onCollapseBottomPanel,
+                            compact = panelCompact
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            when (bottomMode) {
+                                BottomConsoleMode.COMPUTER_KEYBOARD -> MacKeyboardPanel(
+                                    pointerState = pointerState,
+                                    peerOs = uiState.peerOs,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                BottomConsoleMode.PHONE_KEYBOARD -> PhoneImePanel(
+                                    pointerState = pointerState,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                BottomConsoleMode.TRACKPAD -> MultiTouchTrackpadPanel(
+                                    pointerState = pointerState,
+                                    peerOs = uiState.peerOs,
+                                    onOpenShortcuts = {
+                                        onSelectBottomMode(BottomConsoleMode.SHORTCUTS)
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                BottomConsoleMode.SHORTCUTS -> ShortcutGridPanel(
+                                    pointerState = pointerState,
+                                    peerOs = uiState.peerOs,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== 右侧远程控制中心侧边栏抽屉（完整保留原有功能） ====================
+        AnimatedVisibility(
+            visible = drawerOpen,
+            enter = slideInHorizontally(initialOffsetX = { it }),
+            exit = slideOutHorizontally(targetOffsetX = { it }),
+            modifier = Modifier.align(Alignment.CenterEnd)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(drawerWidthDp)
+                    .background(colors.surface)
+                    .border(1.dp, colors.border)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                RemoteControlCenterContent(
                     controller = controller,
                     pointerState = pointerState,
                     uiState = uiState,
@@ -467,96 +655,14 @@ private fun DesktopViewingContent(
                     onResetView = {
                         zoomState.reset()
                         pointerState.resetVirtualPointer()
+                        onShowMessage("已复位画面缩放。")
                     },
                     onPushClipboard = onPushClipboard,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
+                    showDisconnect = true,
+                    onDisconnect = onDisconnect,
+                    onCloseHeader = onCloseDrawer,
+                    modifier = Modifier.fillMaxSize()
                 )
-            }
-        }
-
-        // ==================== 左上角三类路径监控胶囊 ====================
-        RouteMonitorPill(
-            stats = uiState.stats,
-            expanded = monitorExpanded,
-            onToggle = onToggleMonitor,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(start = 12.dp, top = 10.dp)
-        )
-
-        // ==================== 普通模式悬浮球 / 快捷条 / 控制中心抽屉 ====================
-        if (!isTabletop) {
-            FloatingControlBall(
-                containerSize = rootSize,
-                onClick = {
-                    if (drawerOpen) onCloseDrawer() else onOpenDrawer()
-                },
-                modifier = Modifier.fillMaxSize(),
-                rightInsetPx = if (drawerOpen) drawerWidthPx else 0f
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                if (imeInputVisible) {
-                    TextInputPanel(
-                        pointerState = pointerState,
-                        onClose = onToggleImeInput,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 640.dp)
-                    )
-                    Spacer(Modifier.height(6.dp))
-                }
-                RemoteShortcutBar(
-                    pointerState = pointerState,
-                    keyboardInputVisible = imeInputVisible,
-                    onToggleKeyboardInput = onToggleImeInput,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 720.dp)
-                )
-            }
-            AnimatedVisibility(
-                visible = drawerOpen,
-                enter = slideInHorizontally(initialOffsetX = { it }),
-                exit = slideOutHorizontally(targetOffsetX = { it }),
-                modifier = Modifier.align(Alignment.CenterEnd)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .width(drawerWidthDp)
-                        .background(colors.surface)
-                        .border(1.dp, colors.border)
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                ) {
-                    RemoteControlCenterContent(
-                        controller = controller,
-                        pointerState = pointerState,
-                        uiState = uiState,
-                        fileStatus = fileStatus,
-                        onResetView = {
-                            zoomState.reset()
-                            pointerState.resetVirtualPointer()
-                            onShowMessage("已复位画面缩放。")
-                        },
-                        onPushClipboard = onPushClipboard,
-                        showDisconnect = true,
-                        onDisconnect = onDisconnect,
-                        onCloseHeader = onCloseDrawer,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
             }
         }
     }

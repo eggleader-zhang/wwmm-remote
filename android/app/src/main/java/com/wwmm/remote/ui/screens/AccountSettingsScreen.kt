@@ -37,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,7 +49,9 @@ import com.wwmm.remote.core.AccountDevice
 import com.wwmm.remote.core.AccountPhase
 import com.wwmm.remote.core.ApiResult
 import com.wwmm.remote.core.DesktopOs
+import com.wwmm.remote.core.ReleaseInfo
 import com.wwmm.remote.core.TouchMode
+import com.wwmm.remote.core.UpdateState
 import com.wwmm.remote.core.VideoQuality
 import com.wwmm.remote.core.isValidDeviceName
 import com.wwmm.remote.ui.components.AccessModeBadge
@@ -73,7 +76,9 @@ import kotlinx.coroutines.launch
 fun AccountSettingsScreen(
     container: AppContainer,
     modifier: Modifier = Modifier,
-    onOpenAuth: () -> Unit
+    onOpenAuth: () -> Unit,
+    updateState: UpdateState = UpdateState.Idle,
+    onOpenUpdateDialog: () -> Unit = {}
 ) {
     val colors = LocalWwmmColors.current
     val scope = rememberCoroutineScope()
@@ -96,6 +101,8 @@ fun AccountSettingsScreen(
     var unbindTarget by remember { mutableStateOf<AccountDevice?>(null) }
     var removePeerHex by remember { mutableStateOf<String?>(null) }
     var showAddressPairing by remember { mutableStateOf(false) }
+    val availableInfo = updateState.availableReleaseInfo()
+    val hasNewVersion = availableInfo != null
 
     Column(
         modifier = modifier
@@ -532,23 +539,52 @@ fun AccountSettingsScreen(
             }
         }
 
-        // ==================== 关于 ====================
+        // ==================== 关于与检查更新 ====================
         Spacer(Modifier.height(16.dp))
-        SectionTitle("关于")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionTitle("关于与检查更新")
+            if (hasNewVersion) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFE5484D))
+                )
+            }
+        }
         Spacer(Modifier.height(8.dp))
         WwmmCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "WWMM Remote",
-                    color = colors.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "WWMM Remote",
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (hasNewVersion) {
+                        Spacer(Modifier.width(7.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE5484D))
+                        )
+                    }
+                }
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "版本 ${BuildConfig.WWMM_VERSION_NAME}",
+                    text = "当前版本 v${BuildConfig.VERSION_NAME}",
                     color = colors.textSecondary,
                     fontSize = 12.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = updateState.statusLabel(),
+                    color = if (hasNewVersion) colors.primary else colors.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (hasNewVersion) FontWeight.SemiBold else FontWeight.Normal
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -556,6 +592,25 @@ fun AccountSettingsScreen(
                     color = colors.textMuted,
                     fontSize = 11.sp
                 )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        // 已有新版本或正在下载时直接打开弹窗；其余状态先触发手动在线检查。
+                        when (updateState) {
+                            is UpdateState.Available,
+                            is UpdateState.Downloading,
+                            is UpdateState.ReadyToInstall -> onOpenUpdateDialog()
+                            else -> {
+                                container.appUpdater.checkForUpdates()
+                                onOpenUpdateDialog()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text("检查更新", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
         Spacer(Modifier.height(20.dp))
@@ -706,6 +761,25 @@ fun AccountSettingsScreen(
             }
         )
     }
+}
+
+/** 提取当前更新状态中可提示的新版本发布信息。 */
+private fun UpdateState.availableReleaseInfo(): ReleaseInfo? = when (this) {
+    is UpdateState.Available -> info
+    is UpdateState.Downloading -> info
+    is UpdateState.ReadyToInstall -> info
+    else -> null
+}
+
+/** 生成“关于与检查更新”卡片中的在线检查状态文案。 */
+private fun UpdateState.statusLabel(): String = when (this) {
+    UpdateState.Idle -> "尚未检查在线更新"
+    UpdateState.Checking -> "正在检查更新…"
+    UpdateState.UpToDate -> "已是最新版本"
+    is UpdateState.Available -> "发现新版本 v${info.version}"
+    is UpdateState.Downloading -> "正在下载 v${info.version} · ${(progress * 100f).toInt()}%"
+    is UpdateState.ReadyToInstall -> "新版本 v${info.version} 已下载，等待安装"
+    is UpdateState.Error -> "检查失败：${message}"
 }
 
 /** 账号昵称或邮箱首字母（用于头像与列表）。 */
