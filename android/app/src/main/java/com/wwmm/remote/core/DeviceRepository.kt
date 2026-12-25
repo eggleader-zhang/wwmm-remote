@@ -145,6 +145,8 @@ class DeviceRepository(
             val accountByKey = LinkedHashMap<String, AccountDevice>()
             for (device in accountDevices) {
                 if (device.publicKey.size != 32) continue
+                // Android 仅作为主控端，过滤同账号下的纯主控 Android 设备，不展示在首页「可控设备」列表中。
+                if (device.os == DesktopOs.ANDROID) continue
                 val key = device.publicKey.toHexLower()
                 if (key == selfHex || device.self) continue
                 val existing = accountByKey[key]

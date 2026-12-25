@@ -5,6 +5,7 @@
 #include "internet_dialogs.h"
 #include <QAbstractButton>
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QDialog>
 #include <QFrame>
@@ -23,6 +24,7 @@
 #include <QStackedWidget>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtTest>
@@ -344,6 +346,28 @@ private slots:
             if (!path.isEmpty())
                 QVERIFY(w.grab().save(path + (dark ? "/dark-" : "/light-") + name + ".png"));
         };
+        // 核对密码框内嵌切换按钮的尺寸、可访问名称与点击切换逻辑。
+        auto verifySecretToggle = [](QLineEdit *input, QPushButton *toggle, const char *name) {
+            QVERIFY2(input && toggle, name);
+            QVERIFY2(toggle->isVisible(), name);
+            QCOMPARE(toggle->parentWidget(), input);
+            QCOMPARE(toggle->height(), 26);
+            const QRect buttonRect(toggle->geometry());
+            QVERIFY2(input->rect().contains(buttonRect), name);
+            QVERIFY2(toggle->width() >= toggle->fontMetrics().horizontalAdvance(toggle->text()) + 2,
+                     qPrintable(QStringLiteral("%1 宽度不足").arg(QString::fromLatin1(name))));
+            QCOMPARE(toggle->accessibleName(), QStringLiteral("显示密码"));
+            QCOMPARE(input->echoMode(), QLineEdit::Password);
+            toggle->click();
+            QCOMPARE(input->echoMode(), QLineEdit::Normal);
+            QCOMPARE(toggle->text(), QStringLiteral("隐藏"));
+            QCOMPARE(toggle->accessibleName(), QStringLiteral("隐藏密码"));
+            QVERIFY(toggle->width() >= toggle->fontMetrics().horizontalAdvance(toggle->text()));
+            toggle->click();
+            QCOMPARE(input->echoMode(), QLineEdit::Password);
+            QCOMPARE(toggle->text(), QStringLiteral("显示"));
+            QCOMPARE(toggle->accessibleName(), QStringLiteral("显示密码"));
+        };
         Device a;
         a.links = loopbackLinks();
         InternetFakeDns *bus = nullptr;
@@ -393,6 +417,8 @@ private slots:
         QVERIFY(auth->findChild<QWidget *>("accountLoginTab")->isVisible());
         QVERIFY(auth->findChild<QLineEdit *>("accountEmailInput"));
         QVERIFY(auth->findChild<QLineEdit *>("accountPasswordInput"));
+        verifySecretToggle(auth->findChild<QLineEdit *>("accountPasswordInput"),
+                           auth->findChild<QPushButton *>("accountPasswordToggle"), "accountPasswordToggle");
         auto *toRegister = auth->findChild<QPushButton *>("accountToRegisterButton");
         QVERIFY(toRegister && toRegister->isVisible());
         toRegister->click();
@@ -401,6 +427,8 @@ private slots:
         QVERIFY(auth->findChild<QLineEdit *>("registerEmailInput"));
         QVERIFY(auth->findChild<QLineEdit *>("registerCodeInput"));
         QVERIFY(auth->findChild<QPushButton *>("registerSendCodeButton"));
+        verifySecretToggle(auth->findChild<QLineEdit *>("registerPasswordInput"),
+                           auth->findChild<QPushButton *>("registerPasswordToggle"), "registerPasswordToggle");
         preview(*auth, "auth-register");
         auto *toLogin = auth->findChild<QPushButton *>("accountToLoginButton");
         QVERIFY(toLogin && toLogin->isVisible());
@@ -415,6 +443,8 @@ private slots:
         QVERIFY(auth->findChild<QLineEdit *>("resetCodeInput"));
         QVERIFY(auth->findChild<QLineEdit *>("resetPasswordInput"));
         QVERIFY(auth->findChild<QLabel *>("accountResetWarningLabel")->isVisible());
+        verifySecretToggle(auth->findChild<QLineEdit *>("resetPasswordInput"),
+                           auth->findChild<QPushButton *>("resetPasswordToggle"), "resetPasswordToggle");
         preview(*auth, "auth-reset");
         // 认证弹窗只能包含邮箱、密码、验证码与昵称输入，不得出现服务器地址或 IP 字段。
         QVERIFY2(!containsAddressLike(*auth), "认证弹窗不应展示服务器地址或 IP 文案");
@@ -438,9 +468,11 @@ private slots:
         const QString remoteId = QStringLiteral("200000000003");
         const QString controlId = QStringLiteral("200000000004");
         const QString offlineId = QStringLiteral("200000000005");
+        const QString androidId = QStringLiteral("200000000006");
         const QByteArray remoteKey(32, 'r');
         const QByteArray controlKey(32, 'c');
         const QByteArray offlineKey(32, 'f');
+        const QByteArray androidKey(32, 'a');
         QString error;
         QJsonObject profile{
             {"loggedIn", true}, {"accessToken", QStringLiteral("ui-test-token")}, {"deviceId", localId},
@@ -466,7 +498,10 @@ private slots:
                         {"access_mode", QStringLiteral("fixed_password")}, {"last_seen", now}, {"self", false}},
             QJsonObject{{"id", offlineId}, {"pub", encodeKey(offlineKey)}, {"name", QStringLiteral("离线-Mac")},
                         {"os", int(localOS())}, {"online", false}, {"receiving", true},
-                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now - 3600}, {"self", false}}};
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now - 3600}, {"self", false}},
+            QJsonObject{{"id", androidId}, {"pub", encodeKey(androidKey)}, {"name", QStringLiteral("安卓手机")},
+                        {"os", int(DesktopOS::android)}, {"online", true}, {"receiving", false},
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", false}}};
         net->handleDevices(devices);
         net->accountOnline_ = true;
         emit net->changed();
@@ -478,6 +513,8 @@ private slots:
         QVERIFY(keys.contains(lanPeerKey) && keys.contains(remoteKey) && keys.contains(controlKey) &&
                 keys.contains(offlineKey));
         QVERIFY(!keys.contains(localKey));
+        // Android 手机仅主控，不得进入可控制电脑列表。
+        QVERIFY(!keys.contains(androidKey));
         auto itemFor = [&](const QByteArray &key) -> QListWidgetItem * {
             for (int i = 0; i < list->count(); ++i)
                 if (list->item(i)->data(Qt::UserRole).toByteArray() == key)
@@ -598,6 +635,11 @@ private slots:
         fixedRadio->click();
         QTRY_VERIFY(fixedFields->isVisible());
         QVERIFY(!oneTimeFields->isVisible());
+        verifySecretToggle(modeDialog->findChild<QLineEdit *>("fixedPasswordInput"),
+                           modeDialog->findChild<QPushButton *>("fixedPasswordToggle"), "fixedPasswordToggle");
+        verifySecretToggle(modeDialog->findChild<QLineEdit *>("fixedPasswordConfirmInput"),
+                           modeDialog->findChild<QPushButton *>("fixedPasswordConfirmToggle"),
+                           "fixedPasswordConfirmToggle");
         directRadio->click();
         QTRY_VERIFY(!fixedFields->isVisible());
         QVERIFY(!oneTimeFields->isVisible());
@@ -609,13 +651,24 @@ private slots:
         QTRY_VERIFY(!modeDialog->isVisible());
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
-        // 账号设备管理弹窗列表渲染（本机与四台同账号设备）。
+        // 账号设备管理弹窗列表渲染（本机、四台同账号电脑与一台 Android 手机）。
         net->helper_ = networkTestHelper();
         openAccountDevicesDialog(&panel, *net);
         auto *devicesDialog = panel.findChild<QDialog *>("accountDevicesDialog");
         QVERIFY(devicesDialog);
         QTRY_VERIFY(devicesDialog->isVisible());
-        QTRY_VERIFY(devicesDialog->findChildren<QFrame *>("accountDeviceCard").size() == 5);
+        QTRY_VERIFY(devicesDialog->findChildren<QFrame *>("accountDeviceCard").size() == 6);
+        QFrame *androidCard = nullptr;
+        for (auto *card : devicesDialog->findChildren<QFrame *>("accountDeviceCard"))
+            if (card->property("deviceId").toString() == androidId)
+                androidCard = card;
+        QVERIFY(androidCard);
+        auto *androidOsBadge = androidCard->findChild<QLabel *>("accountDeviceOsBadge");
+        auto *androidModeBadge = androidCard->findChild<QLabel *>("accountDeviceAccessModeBadge");
+        QVERIFY(androidOsBadge && androidModeBadge);
+        QCOMPARE(androidOsBadge->text(), QStringLiteral("Android"));
+        QCOMPARE(androidOsBadge->accessibleName(), QStringLiteral("Android 设备"));
+        QCOMPARE(androidModeBadge->text(), QStringLiteral("仅主控"));
         QVERIFY2(!containsAddressLike(*devicesDialog), "账号设备管理弹窗不应展示服务器地址或 IP");
         preview(*devicesDialog, "account-devices");
         devicesDialog->findChild<QPushButton *>("closeAccountDevicesDialog")->click();
@@ -647,6 +700,66 @@ private slots:
         QCOMPARE(cancel.size(), 1);
         viewer.showInternetInterrupted("已取消重连", "再次连接需要对方重新确认。", false, true);
         QVERIFY(viewer.findChild<QPushButton *>("retryInternet")->isVisible());
+    }
+
+    // 验证访问密码弹窗的切换按钮内嵌于输入框且宽度足以显示完整文案。
+    void accessPasswordToggleEmbedded()
+    {
+        QCOMPARE(osName(DesktopOS::android), QStringLiteral("Android"));
+        bool found = false, embedded = false, widthOk = false, heightOk = false;
+        bool toggled = false, restored = false;
+        QString accessible, afterAccessible;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            QDialog *dialog = nullptr;
+            for (auto *widget : QApplication::topLevelWidgets()) {
+                auto *candidate = qobject_cast<QDialog *>(widget);
+                if (candidate && candidate->objectName() == QStringLiteral("accessPasswordDialog") &&
+                    candidate->isVisible()) {
+                    dialog = candidate;
+                    break;
+                }
+            }
+            if (!dialog)
+                return;
+            timer.stop();
+            found = true;
+            auto *input = dialog->findChild<QLineEdit *>("accessPasswordInput");
+            auto *toggle = dialog->findChild<QPushButton *>("accessPasswordToggle");
+            if (input && toggle) {
+                embedded = toggle->isVisible() && toggle->parentWidget() == input &&
+                           input->rect().contains(toggle->geometry());
+                widthOk = toggle->width() >= toggle->fontMetrics().horizontalAdvance(toggle->text()) &&
+                          toggle->width() >= toggle->fontMetrics().horizontalAdvance(QStringLiteral("隐藏"));
+                heightOk = toggle->height() == 26;
+                accessible = toggle->accessibleName();
+                toggle->click();
+                toggled = input->echoMode() == QLineEdit::Normal;
+                afterAccessible = toggle->accessibleName();
+                toggle->click();
+                restored = input->echoMode() == QLineEdit::Password;
+            }
+            if (auto *cancel = dialog->findChild<QPushButton *>("accessPasswordCancel"))
+                cancel->click();
+            else
+                dialog->reject();
+        });
+        timer.start(10);
+        // 兜底定时器防止弹窗在异常情况下阻塞测试进程。
+        QTimer::singleShot(5000, [&] {
+            for (auto *widget : QApplication::topLevelWidgets()) {
+                auto *dialog = qobject_cast<QDialog *>(widget);
+                if (dialog && dialog->objectName() == QStringLiteral("accessPasswordDialog") && dialog->isVisible())
+                    dialog->reject();
+            }
+        });
+        const auto result = promptAccountAccessPassword(QByteArray(32, 'k'), QStringLiteral("测试设备"),
+                                                        QStringLiteral("fixed_password"), false, nullptr);
+        QVERIFY(!result);
+        QVERIFY(found);
+        QVERIFY(embedded && widthOk && heightOk && toggled && restored);
+        QCOMPARE(accessible, QStringLiteral("显示密码"));
+        QCOMPARE(afterAccessible, QStringLiteral("隐藏密码"));
     }
 
     void endToEnd_data()

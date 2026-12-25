@@ -331,9 +331,10 @@ fun RemoteControlCenterContent(
     val scope = rememberCoroutineScope()
     val safeStats = uiState.stats.sanitized()
     val selectedQualityIndex = when (safeStats.quality) {
-        VideoQuality.QHD -> 1
-        VideoQuality.UHD -> 2
-        else -> 0
+        VideoQuality.HD -> 0
+        VideoQuality.FULL_HD -> 1
+        VideoQuality.QHD -> 2
+        VideoQuality.UHD -> 3
     }
     val selectedFpsIndex = when (safeStats.frameRate) {
         30 -> 0
@@ -378,13 +379,14 @@ fun RemoteControlCenterContent(
         }
         ControlSection("画质") {
             SegmentedOptions(
-                options = listOf("1080p", "1440p", "4K"),
+                options = listOf("720p", "1080p", "1440p", "4K"),
                 selectedIndex = selectedQualityIndex,
                 onSelect = { index ->
                     val quality = when (index) {
-                        1 -> VideoQuality.QHD
-                        2 -> VideoQuality.UHD
-                        else -> VideoQuality.FULL_HD
+                        0 -> VideoQuality.HD
+                        1 -> VideoQuality.FULL_HD
+                        2 -> VideoQuality.QHD
+                        else -> VideoQuality.UHD
                     }
                     scope.launch { controller.chooseQuality(quality) }
                 },

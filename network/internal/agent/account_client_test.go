@@ -483,6 +483,62 @@ func TestAccountFlowAndConcurrentCommands(t *testing.T) {
 	}
 }
 
+// TestAccountAndroidPlatform 验证平台号 3（Android）可以正常注册、登录并启动信令连接。
+func TestAccountAndroidPlatform(t *testing.T) {
+	srv := startAccountServer(t)
+	const email = "android-platform@example.com"
+	const password = "android-pass-123"
+	pub, priv := newTestKey(t)
+	peer := newAccountPeer(t, priv)
+	useServerTLS(peer, srv)
+
+	sendCode(t, peer, email, "register")
+	code := srv.latestCode(t, email)
+	ev := peer.call(t, Command{
+		Op: "account.register", Email: email, Password: password, Code: code,
+		Nickname: "安卓用户", Name: "Android 手机", Platform: 3, Key: pub,
+	})
+	if !ev.OK {
+		t.Fatalf("Android 平台注册失败：%s %s", ev.Code, ev.Message)
+	}
+	var auth p.AuthResponse
+	if err := json.Unmarshal(ev.Data, &auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Device.OS != 3 {
+		t.Fatalf("注册响应平台号异常：%d", auth.Device.OS)
+	}
+
+	ev = peer.call(t, Command{
+		Op: "account.login", Email: email, Password: password,
+		Name: "Android 手机", Platform: 3, Key: pub,
+	})
+	if !ev.OK {
+		t.Fatalf("Android 平台登录失败：%s %s", ev.Code, ev.Message)
+	}
+	var login p.AuthResponse
+	if err := json.Unmarshal(ev.Data, &login); err != nil {
+		t.Fatal(err)
+	}
+	if login.Device.OS != 3 || login.Device.ID != auth.Device.ID {
+		t.Fatalf("登录响应平台号或设备身份异常：%+v", login.Device)
+	}
+
+	// start 校验同样应接受 Android 平台号并正常返回在线事件。
+	if !peer.Submit(Command{
+		Op: "start", Key: pub, Platform: 3, ID: login.Device.ID, Hub: login.Hub,
+		AccessToken: login.AccessToken, Receive: true, Relay: false,
+	}) {
+		t.Fatal("提交 Android 平台 start 命令失败")
+	}
+	online := peer.waitWhere(t, "Android 平台设备上线", 12*time.Second, func(e Event) bool {
+		return e.Op == "online" && e.ID == login.Device.ID
+	})
+	if online.Hub != login.Hub {
+		t.Fatalf("online 事件 Hub 不匹配：%+v", online)
+	}
+}
+
 func setupTwoAccountPeers(t *testing.T, srv *accountTestServer, email, password, nameA, nameB string, start, relay bool) (*accountPeer, *accountPeer, ed25519.PublicKey, ed25519.PublicKey, p.AuthResponse, p.AuthResponse) {
 	t.Helper()
 	pubA, privA := newTestKey(t)

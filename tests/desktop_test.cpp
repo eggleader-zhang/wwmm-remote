@@ -413,6 +413,7 @@ struct DesktopTransportTest final : VideoLink {
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
     static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
+    static bool macKeyboardProtocol(const DesktopSession &s) { return s.macKeyboardProtocol_; }
     static bool signInDisplay(const DesktopSession &s) { return s.signInDisplay_; }
     static QElapsedTimer &screenTransition(DesktopSession &s) { return s.screenTransition_; }
     static VideoQuality hardwareLimit(const DesktopSession &s) { return s.hardwareLimit_; }
@@ -3641,6 +3642,7 @@ class DesktopTest final : public QObject
         QTest::addColumn<int>("requestedFps");
         QTest::newRow("v23-control") << 23 << true << VideoQuality::QHD << 120;
         QTest::newRow("v23-view-only") << 23 << false << VideoQuality::UHD << 30;
+        QTest::newRow("v23-control-720p") << 23 << true << VideoQuality::HD << 120;
         QTest::newRow("v22-control") << 22 << true << VideoQuality::QHD << 120;
         QTest::newRow("v22-view-only") << 22 << false << VideoQuality::UHD << 30;
         QTest::newRow("v22-explicit-defaults") << 22 << true << VideoQuality::FullHD << videoFps;
@@ -3688,7 +3690,8 @@ class DesktopTest final : public QObject
             view.chooseQuality(requestedQuality);
             view.chooseFrameRate(requestedFps);
         }
-        view.chooseQuality(VideoQuality::HD);
+        // 低于 720p 与高于 4K 的档位都应在建连前被忽略。
+        view.chooseQuality(VideoQuality(qint8(-2)));
         view.chooseQuality(VideoQuality(3));
         view.chooseFrameRate(90);
 
@@ -3751,6 +3754,68 @@ class DesktopTest final : public QObject
         QVERIFY(!share.supportsInitialMediaPrefs() && !view.supportsInitialMediaPrefs());
     }
 
+    // 验证查看端可在运行期手动切换到 720p（HD）并由共享端同步画质上限。
+    void manual720pQualitySwitch()
+    {
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node viewer(links, capabilities), host(links, capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.initialMediaPrefs = true;
+        auto &view = viewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 22, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        share.updateHostDisplays({{1, "Main", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_COMPARE(view.displayId(), 1u);
+        QCOMPARE(view.quality(), VideoQuality::FullHD);
+
+        view.chooseQuality(VideoQuality::HD);
+        QTRY_COMPARE(view.quality(), VideoQuality::HD);
+        QTRY_COMPARE(view.qualityLimit(), VideoQuality::HD);
+        QTRY_COMPARE(share.quality(), VideoQuality::HD);
+        QTRY_COMPARE(share.qualityLimit(), VideoQuality::HD);
+        QVERIFY(!view.connectionStats().adaptiveReduced);
+        QVERIFY(!share.connectionStats().adaptiveReduced);
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
+    // 验证共享端握手接受 Android（平台号 3）作为控制端，并在 macOS 上启用 Mac 键位映射。
+    void androidControllerHandshake()
+    {
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node androidViewer(links, capabilities, DesktopOS::android), host(links, capabilities);
+        androidViewer.trust(host);
+        host.trust(androidViewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3511});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.desktop = DesktopAccess::Control;
+        peer.initialMediaPrefs = true;
+        auto &view = androidViewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(androidViewer, host, peer, 22, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QCOMPARE(share.peerOS(), DesktopOS::android);
+        if (localOS() == DesktopOS::macOS)
+            QVERIFY(DesktopTransportTest::macKeyboardProtocol(share));
+        share.accept();
+        QTRY_COMPARE(share.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QCOMPARE(share.peerOS(), DesktopOS::android);
+        QCOMPARE(view.peerOS(), localOS());
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
     void stopReasonPropagatesToViewer_data()
     {
         QTest::addColumn<int>("version");
@@ -3810,7 +3875,7 @@ class DesktopTest final : public QObject
         const auto invalid = QStringLiteral("对方发送了无效的桌面消息。");
         const auto unnegotiated = QStringLiteral("对方确认了未协商的画质或帧率。");
         QTest::newRow("missing-fps") << QByteArray::fromHex("1601000001") << invalid;
-        QTest::newRow("720p") << QByteArray::fromHex("16010000ff78") << invalid;
+        QTest::newRow("below-720p") << QByteArray::fromHex("16010000fe78") << invalid;
         QTest::newRow("over-4k") << QByteArray::fromHex("160100000378") << invalid;
         QTest::newRow("invalid-fps") << QByteArray::fromHex("16010000015a") << invalid;
         QTest::newRow("invalid-format") << QByteArray::fromHex("160100010178") << invalid;

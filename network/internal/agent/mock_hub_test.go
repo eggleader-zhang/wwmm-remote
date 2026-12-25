@@ -1222,7 +1222,7 @@ func (s *mockHub) authRegister(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_name", "设备名长度需为 1~64 个字符")
 		return
 	}
-	if req.Device.OS != 1 && req.Device.OS != 2 {
+	if req.Device.OS != 1 && req.Device.OS != 2 && req.Device.OS != 3 {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}
@@ -1286,7 +1286,7 @@ func (s *mockHub) authLogin(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_name", "设备名长度需为 1~64 个字符")
 		return
 	}
-	if req.Device.OS != 1 && req.Device.OS != 2 {
+	if req.Device.OS != 1 && req.Device.OS != 2 && req.Device.OS != 3 {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}

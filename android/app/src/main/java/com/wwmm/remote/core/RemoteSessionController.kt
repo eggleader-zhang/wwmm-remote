@@ -497,9 +497,9 @@ class RemoteSessionController(
         }
     }
 
-    /** 切换画质（FullHD/QHD/UHD）。 */
+    /** 切换画质（HD/FullHD/QHD/UHD）。 */
     suspend fun chooseQuality(quality: VideoQuality) {
-        if (quality < VideoQuality.FULL_HD || quality > VideoQuality.UHD) return
+        if (quality < VideoQuality.HD || quality > VideoQuality.UHD) return
         val state = uiState.value
         if (state.phase != SessionPhase.Viewing || state.viewOnly || !richMedia) return
         if (quality == negotiatedQualityLimit) return
@@ -853,7 +853,7 @@ class RemoteSessionController(
                 clipboardSyncEnabled = prefs.autoClipboard,
                 stats = SessionMetrics.safe(
                     routeKind = ConnectionRouteKind.LAN_DIRECT,
-                    quality = if (prefs.preferredQuality >= VideoQuality.FULL_HD) prefs.preferredQuality else VideoQuality.FULL_HD,
+                    quality = if (prefs.preferredQuality >= VideoQuality.HD) prefs.preferredQuality else VideoQuality.HD,
                     frameRate = if (prefs.preferredFps in listOf(30, 60, 120)) prefs.preferredFps else 60
                 ),
                 remoteDisplays = emptyList(),
@@ -1592,7 +1592,7 @@ class RemoteSessionController(
                 if (frame.size == 2 || (adaptiveVideo && frame.size == 3)) {
                     val quality = VideoQuality.fromWire(frame[1]) ?: return
                     val limit = if (frame.size == 3) VideoQuality.fromWire(frame[2]) ?: return else quality
-                    if (limit < VideoQuality.FULL_HD || limit > VideoQuality.UHD || quality > limit) return
+                    if (limit < VideoQuality.HD || limit > VideoQuality.UHD || quality > limit) return
                     negotiatedQualityLimit = limit
                     updateMetrics { it.copy(quality = quality, routeKind = routeKind).sanitized() }
                 }
@@ -2463,7 +2463,7 @@ class RemoteSessionController(
     }
 
     private fun selectedQualityLimit(prefs: UserPreferences): VideoQuality =
-        if (prefs.preferredQuality >= VideoQuality.FULL_HD) prefs.preferredQuality else VideoQuality.FULL_HD
+        if (prefs.preferredQuality >= VideoQuality.HD) prefs.preferredQuality else VideoQuality.HD
 
     private fun selectedFrameRateLimit(prefs: UserPreferences): Int =
         if (prefs.preferredFps in listOf(30, 60, 120)) prefs.preferredFps else 60

@@ -1122,7 +1122,7 @@ class ControlCenterPopup final : public QWidget {
         qualitySection_ = qualityLayout->parentWidget();
         auto *qualities = addSegments(qualityLayout);
         const auto qualityActions = quality_->actions();
-        constexpr const char *qualityNames[]{"quality1080p", "quality1440p", "quality4K"};
+        constexpr const char *qualityNames[]{"quality720p", "quality1080p", "quality1440p", "quality4K"};
         for (int i = 0; i < int(qualityActions.size()); ++i) {
             auto *action = qualityActions.at(i);
             auto *button = addButton(qualities->parentWidget(), qualityNames[i]);
@@ -2109,11 +2109,12 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     quality_->setObjectName("qualityMenu");
     quality_->setToolTipsVisible(true);
     auto *qualities = new QActionGroup(quality_);
-    for (int i = 0; i < 3; ++i) {
+    // 画质档位依次包含 720p、1080p、1440p 与 4K，与控制中心浮窗按钮一一对应。
+    for (const auto q : {VideoQuality::HD, VideoQuality::FullHD, VideoQuality::QHD, VideoQuality::UHD}) {
         auto *action = quality_->addAction(QString{});
         action->setCheckable(true);
-        action->setData(i);
-        if (VideoQuality(i) == VideoQuality::UHD)
+        action->setData(int(q));
+        if (q == VideoQuality::UHD)
             action->setToolTip(tr("原画（最高 4K）"));
         qualities->addAction(action);
     }
@@ -2763,7 +2764,9 @@ void DesktopViewer::showQuality(VideoQuality limit, VideoQuality active)
     for (auto *action : quality_->actions()) {
         const auto quality = VideoQuality(action->data().toInt());
         const bool chosen = quality == limit;
-        const auto title = quality == VideoQuality::FullHD ? tr("1080p · 办公") : qualityText(quality);
+        const auto title = quality == VideoQuality::FullHD ? tr("1080p · 办公")
+                          : quality == VideoQuality::HD ? resolutionText(quality)
+                                                         : qualityText(quality);
         action->setText(chosen && active != limit ? tr("%1（当前 %2）").arg(title, qualityText(active)) : title);
         action->setChecked(chosen);
     }

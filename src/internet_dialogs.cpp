@@ -8,6 +8,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QEvent>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -232,30 +233,54 @@ QLineEdit *addLabeledInput(QVBoxLayout *layout, QWidget *parent, const QString &
     return input;
 }
 
-QLineEdit *addSecretInput(QVBoxLayout *layout, QWidget *parent, const QString &title, const char *name,
-                          const char *toggleName, QPushButton **toggleOut)
+// 应用密码输入框与内嵌显示/隐藏按钮的浅/深色令牌，保留焦点蓝框与圆角。
+void applySecretFieldStyle(QLineEdit *input, QPushButton *toggle)
 {
-    auto *label = Dialog::makeLabel(parent, title, Text::Primary);
-    auto *row = new QHBoxLayout;
-    row->setSpacing(6);
-    auto *input = Dialog::makeInput(parent);
-    input->setObjectName(QString::fromLatin1(name));
-    input->setAccessibleName(title);
-    input->setEchoMode(QLineEdit::Password);
-    input->setMaxLength(128);
-    label->setBuddy(input);
-    auto *toggle = new QPushButton(parent);
+    const auto &c = tokens(dark(input));
+    input->setProperty("secretInput", true);
+    input->setStyleSheet(QStringLiteral(
+        "QLineEdit[secretInput=\"true\"]{background:%1;color:%2;placeholder-text-color:%3;"
+        "border:1px solid %4;border-radius:7px;padding:0 54px 0 10px;"
+        "selection-background-color:%5;selection-color:white;}"
+        "QLineEdit[secretInput=\"true\"]:focus{border-color:%6;}")
+        .arg(color(c.input), color(c.text), color(c.disabledText), color(c.inputBorder),
+             color(c.primary), color(c.focus)));
+    toggle->setStyleSheet(QStringLiteral(
+        "QPushButton{background:transparent;border:none;border-radius:0;padding:0 2px;"
+        "color:%1;font-size:12px;font-weight:400;}"
+        "QPushButton:hover,QPushButton:pressed{color:%2;}")
+        .arg(color(c.secondary), color(c.accent)));
+}
+
+// 创建内嵌在输入框右侧的紧凑文字切换按钮，供所有密码输入框复用。
+QPushButton *makeSecretToggle(QLineEdit *input, QWidget *context, const char *toggleName)
+{
+    auto *toggle = new QPushButton(context);
     toggle->setObjectName(QString::fromLatin1(toggleName));
-    toggle->setProperty("dialogButton", "secondary");
     toggle->setAutoDefault(false);
     toggle->setCursor(Qt::PointingHandCursor);
-    toggle->setFixedHeight(34);
-    toggle->setFixedWidth(52);
+    // 按钮只负责切换可见性，避免抢走输入框的键盘焦点。
+    toggle->setFocusPolicy(Qt::NoFocus);
+    toggle->setFixedHeight(26);
+    toggle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto font = toggle->font();
     font.setPixelSize(12);
     toggle->setFont(font);
-    toggle->setText(QObject::tr("显示"));
+    const auto showText = QObject::tr("显示");
+    const auto hideText = QObject::tr("隐藏");
+    toggle->setText(showText);
     toggle->setAccessibleName(QObject::tr("显示密码"));
+    const QFontMetrics metrics(toggle->font());
+    // 预留两侧文字宽度，切换为「隐藏」时按钮宽度不会变化或被裁切。
+    toggle->setMinimumWidth(qMax(38, qMax(metrics.horizontalAdvance(showText),
+                                          metrics.horizontalAdvance(hideText)) + 12));
+
+    toggle->setParent(input);
+    auto *overlay = new QHBoxLayout(input);
+    overlay->setContentsMargins(0, 0, 6, 0);
+    overlay->setSpacing(0);
+    overlay->addStretch(1);
+    overlay->addWidget(toggle, 0, Qt::AlignVCenter);
     QObject::connect(toggle, &QPushButton::clicked, input, [input, toggle] {
         const bool hidden = input->echoMode() == QLineEdit::Password;
         input->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
@@ -263,10 +288,28 @@ QLineEdit *addSecretInput(QVBoxLayout *layout, QWidget *parent, const QString &t
         toggle->setAccessibleName(hidden ? QObject::tr("隐藏密码") : QObject::tr("显示密码"));
         input->setFocus();
     });
-    row->addWidget(input, 1);
-    row->addWidget(toggle);
+    applySecretFieldStyle(input, toggle);
+    if (auto *dialog = qobject_cast<UnifiedDialog *>(context->window())) {
+        QObject::connect(dialog, &UnifiedDialog::themeChanged, toggle, [input, toggle] {
+            applySecretFieldStyle(input, toggle);
+        });
+    }
+    return toggle;
+}
+
+QLineEdit *addSecretInput(QVBoxLayout *layout, QWidget *parent, const QString &title, const char *name,
+                          const char *toggleName, QPushButton **toggleOut)
+{
+    auto *label = Dialog::makeLabel(parent, title, Text::Primary);
+    auto *input = Dialog::makeInput(parent);
+    input->setObjectName(QString::fromLatin1(name));
+    input->setAccessibleName(title);
+    input->setEchoMode(QLineEdit::Password);
+    input->setMaxLength(128);
+    label->setBuddy(input);
+    auto *toggle = makeSecretToggle(input, parent, toggleName);
     layout->addWidget(label);
-    layout->addLayout(row);
+    layout->addWidget(input);
     if (toggleOut)
         *toggleOut = toggle;
     return input;
@@ -1295,10 +1338,16 @@ private:
         row->setSpacing(8);
 
         const bool windows = device.os == DesktopOS::windows;
-        auto *osBadge = Dialog::makeBadge(card, windows ? QStringLiteral("Windows") : QStringLiteral("macOS"),
-                                          Tone::Info);
+        const bool android = device.os == DesktopOS::android;
+        const QString osBadgeText = android ? QStringLiteral("Android")
+                                            : windows ? QStringLiteral("Windows") : QStringLiteral("macOS");
+        const QString osBadgeAccessible = android ? tr("Android 设备")
+                                                  : windows ? tr("Windows 设备") : tr("macOS 设备");
+        // Android 仅作为主控端出现在账号设备目录中，使用绿色成功徽标区分。
+        auto *osBadge = Dialog::makeBadge(card, osBadgeText,
+                                          android ? Tone::Success : Tone::Info);
         osBadge->setObjectName("accountDeviceOsBadge");
-        osBadge->setAccessibleName(windows ? tr("Windows 设备") : tr("macOS 设备"));
+        osBadge->setAccessibleName(osBadgeAccessible);
         row->addWidget(osBadge, 0, Qt::AlignVCenter);
 
         auto *info = new QVBoxLayout;
@@ -1331,7 +1380,9 @@ private:
         auto *statusBadge = Dialog::makeBadge(card, statusText, statusTone);
         statusBadge->setObjectName("accountDeviceStatusBadge");
         badges->addWidget(statusBadge);
-        auto *modeBadge = Dialog::makeBadge(card, shortModeText(device.accessMode), Tone::Info);
+        // 手机主控端不接收远程桌面，因此不再展示无意义的被控密码模式。
+        auto *modeBadge = Dialog::makeBadge(card, android ? tr("仅主控") : shortModeText(device.accessMode),
+                                            Tone::Info);
         modeBadge->setObjectName("accountDeviceAccessModeBadge");
         badges->addWidget(modeBadge);
         badges->addStretch(1);
@@ -1993,36 +2044,15 @@ std::optional<DesktopControls::AccessPasswordResult> promptAccountAccessPassword
         form->addWidget(inputLabel);
         form->addWidget(input);
     } else {
-        auto *row = new QHBoxLayout;
-        row->setSpacing(6);
         input = Dialog::makeInput(surface);
         input->setObjectName("accessPasswordInput");
         input->setAccessibleName(QObject::tr("访问密码"));
         input->setEchoMode(QLineEdit::Password);
         input->setMaxLength(128);
         inputLabel->setBuddy(input);
-        auto *toggle = new QPushButton(surface);
-        toggle->setObjectName("accessPasswordToggle");
-        toggle->setProperty("dialogButton", "secondary");
-        toggle->setAutoDefault(false);
-        toggle->setFixedHeight(34);
-        toggle->setFixedWidth(52);
-        auto font = toggle->font();
-        font.setPixelSize(12);
-        toggle->setFont(font);
-        toggle->setText(QObject::tr("显示"));
-        toggle->setAccessibleName(QObject::tr("显示密码"));
-        QObject::connect(toggle, &QPushButton::clicked, input, [input, toggle] {
-            const bool hidden = input->echoMode() == QLineEdit::Password;
-            input->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
-            toggle->setText(hidden ? QObject::tr("隐藏") : QObject::tr("显示"));
-            toggle->setAccessibleName(hidden ? QObject::tr("隐藏密码") : QObject::tr("显示密码"));
-            input->setFocus();
-        });
-        row->addWidget(input, 1);
-        row->addWidget(toggle);
+        makeSecretToggle(input, surface, "accessPasswordToggle");
         form->addWidget(inputLabel);
-        form->addLayout(row);
+        form->addWidget(input);
         remember = Dialog::makeCheckBox(surface, QObject::tr("在本机钥匙串中记住该设备的访问密码"));
         remember->setObjectName("rememberPasswordCheck");
         remember->setAccessibleName(QObject::tr("在本机钥匙串中记住该设备的访问密码"));

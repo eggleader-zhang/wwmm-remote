@@ -6,7 +6,8 @@
 
 namespace wwmm {
 
-enum class DesktopOS : quint8 { macOS = 1, windows = 2 };
+// 平台号与网络协议、账号设备目录保持一致：1=macOS、2=Windows、3=Android。
+enum class DesktopOS : quint8 { macOS = 1, windows = 2, android = 3 };
 inline constexpr int probeNonceSize = 16;
 inline constexpr int probeMessageSize = 8 + probeNonceSize;
 

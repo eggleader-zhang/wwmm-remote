@@ -146,7 +146,8 @@ class LockConnection {
     {
         HeadlessWorkspace workspace;
         if (hello.size() != 8 || hello[0] != 'H' ||
-            (quint8(hello[1]) != quint8(DesktopOS::macOS) && quint8(hello[1]) != quint8(DesktopOS::windows)) ||
+            (quint8(hello[1]) != quint8(DesktopOS::macOS) && quint8(hello[1]) != quint8(DesktopOS::windows) &&
+             quint8(hello[1]) != quint8(DesktopOS::android)) ||
             quint8(hello[2]) > 1 || quint8(hello[3]) > quint8(VirtualDisplayMode::AlwaysOnShare)) return;
         if (!active()) {
             // Windows may still be creating its physical sign-in desktop after RDP disconnects.
@@ -189,7 +190,9 @@ class LockConnection {
         std::unique_ptr<HostInput> keys;
         if (hello[2]) {
             sink = createConsoleLockInput(monitor.id, [this] { return active(); }, &lastInputError);
-            keys = std::make_unique<HostInput>(DesktopOS(hello[1]), DesktopOS::windows, *sink);
+            // Android 主控端按非 macOS 的通用 Windows 键位源处理。
+            const auto source = quint8(hello[1]) == quint8(DesktopOS::macOS) ? DesktopOS::macOS : DesktopOS::windows;
+            keys = std::make_unique<HostInput>(source, DesktopOS::windows, *sink);
         }
         std::unique_ptr<DesktopCapture> capture;
         while (!failed_ && active()) {

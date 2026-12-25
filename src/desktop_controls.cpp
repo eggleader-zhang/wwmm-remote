@@ -77,6 +77,7 @@ struct QualityPreference {
 };
 
 constexpr QualityPreference qualityPreferences[] = {
+    {VideoQuality::HD, "720p"},
     {VideoQuality::FullHD, "1080p"},
     {VideoQuality::QHD, "1440p"},
     {VideoQuality::UHD, "4k"},

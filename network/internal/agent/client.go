@@ -220,7 +220,7 @@ func (a *Client) command(m Command) {
 			strings.TrimRight(endpoint, "/") == strings.TrimRight(strings.TrimSpace(a.testEndpoint), "/") {
 			schemeOK = true
 		}
-		if !schemeOK || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 2 {
+		if !schemeOK || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 3 {
 			a.io.Notify(Event{Op: "error", Message: "address"})
 			return
 		}
@@ -667,7 +667,7 @@ func (a *Client) handle(e p.Envelope) {
 		}
 		return
 	}
-	if !m.Valid(a.config.Hub) || m.To != a.config.ID || !p.ValidSID(m.SID) || !p.ValidID(m.From) || m.From == m.To || m.Platform < 1 || m.Platform > 2 {
+	if !m.Valid(a.config.Hub) || m.To != a.config.ID || !p.ValidSID(m.SID) || !p.ValidID(m.From) || m.From == m.To || m.Platform < 1 || m.Platform > 3 {
 		return
 	}
 	if m.Op == "invite" {

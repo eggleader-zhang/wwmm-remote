@@ -19,7 +19,12 @@ DesktopOS localOS()
 
 QString osName(DesktopOS os)
 {
-    return os == DesktopOS::macOS ? QStringLiteral("macOS") : QStringLiteral("Windows");
+    switch (os) {
+    case DesktopOS::macOS: return QStringLiteral("macOS");
+    case DesktopOS::windows: return QStringLiteral("Windows");
+    case DesktopOS::android: return QStringLiteral("Android");
+    }
+    return QStringLiteral("Windows");
 }
 
 QByteArray probeRequest(const QByteArray &nonce)

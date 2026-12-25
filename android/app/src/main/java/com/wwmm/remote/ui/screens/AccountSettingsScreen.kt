@@ -451,20 +451,22 @@ fun AccountSettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 PreferenceLabel("默认画质")
                 Spacer(Modifier.height(6.dp))
-                val qualityOptions = listOf("1080p", "1440p", "4K")
+                val qualityOptions = listOf("720p", "1080p", "1440p", "4K")
                 val qualityIndex = when (prefs.preferredQuality) {
-                    VideoQuality.QHD -> 1
-                    VideoQuality.UHD -> 2
-                    else -> 0
+                    VideoQuality.HD -> 0
+                    VideoQuality.FULL_HD -> 1
+                    VideoQuality.QHD -> 2
+                    VideoQuality.UHD -> 3
                 }
                 SegmentedOptions(
                     options = qualityOptions,
                     selectedIndex = qualityIndex,
                     onSelect = { index ->
                         val quality = when (index) {
-                            1 -> VideoQuality.QHD
-                            2 -> VideoQuality.UHD
-                            else -> VideoQuality.FULL_HD
+                            0 -> VideoQuality.HD
+                            1 -> VideoQuality.FULL_HD
+                            2 -> VideoQuality.QHD
+                            else -> VideoQuality.UHD
                         }
                         scope.launch {
                             container.updatePreferences { it.copy(preferredQuality = quality) }
@@ -764,7 +766,7 @@ private fun appSwitchColors() = SwitchDefaults.colors(
     uncheckedBorderColor = LocalWwmmColors.current.border
 )
 
-/** 同账号设备行：展示系统、在线状态、访问模式与重命名/解绑操作。 */
+/** 同账号设备行：展示系统、在线状态、访问模式（Android 仅主控）与重命名/解绑操作。 */
 @Composable
 private fun AccountDeviceRow(
     device: AccountDevice,
@@ -804,7 +806,16 @@ private fun AccountDeviceRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        AccessModeBadge(device.accessMode)
+                        if (device.os == DesktopOs.ANDROID) {
+                            // Android 仅作为主控端，不展示无意义的被控密码模式。
+                            WwmmBadge(
+                                text = "仅主控",
+                                background = colors.p2pBadgeBg,
+                                foreground = colors.p2pBadgeFg
+                            )
+                        } else {
+                            AccessModeBadge(device.accessMode)
+                        }
                         Text(
                             text = if (device.online) "在线" else "离线",
                             color = if (device.online) colors.lanBadgeFg else colors.textMuted,

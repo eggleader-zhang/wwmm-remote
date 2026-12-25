@@ -123,9 +123,8 @@ interface NetworkListener {
  * 长度字段包含类型字节、SID 与负载，不包含自身 4 字节。
  *
  * 账号长连约定：
- * - Go 侧 `client.go` 校验 `m.Platform < 1 || m.Platform > 2`，桌面端 macOS=1、Windows=2；
- *   Android 无独立平台枚举值，统一约定使用 [ANDROID_AGENT_PLATFORM] = 2（Windows 语义）接入，
- *   与桌面请求中的平台字节以及账号绑定请求保持完全一致；
+ * - 账号与桌面协议平台编号约定：桌面端 macOS=1、Windows=2，Android 使用独立平台号 3；
+ *   Android 客户端注册、登录、WSS `start` 上报与桌面请求统一使用 [ANDROID_AGENT_PLATFORM] = 3；
  * - 登录/注册成功后立即落盘双 Token 并发送 `start`；
  * - 定时检查 Token 剩余有效期（小于 10 分钟）或收到 `revoked` 自动刷新并发送 `token.update`，
  *   失败则清理登录态并发出登出通知；
@@ -727,7 +726,7 @@ class NetworkBridge(
         if (publicKey.size != 32) return
         _accountState.value = AccountConnectionState(AccountPhase.CONNECTING)
         notifyAccountState()
-        // Go client.go 要求 Platform 必须为 1..2；Android 统一约定使用 2（Windows 语义）。
+        // 账号协议平台号：桌面端 macOS=1、Windows=2，Android 使用独立平台号 3。
         val sent = sendJson(buildJsonObject {
             put("Op", "start")
             put("ID", profile.deviceId)

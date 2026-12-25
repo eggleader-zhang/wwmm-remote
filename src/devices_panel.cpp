@@ -2129,6 +2129,9 @@ void DevicesPanel::refreshList()
     // 3. 同账号绑定设备：防御性排除本机公钥，按 32 字节公钥与上述来源去重。
     const auto localKey = store_.publicKey();
     for (const auto &device : internet_->accountDevices()) {
+        // Android 手机仅作为主控端，不展示在可控制电脑列表中。
+        if (device.os == DesktopOS::android)
+            continue;
         if (device.key.size() != 32 || device.key.isEmpty() || device.key == localKey || device.self)
             continue;
         auto &row = ensure(device.key);

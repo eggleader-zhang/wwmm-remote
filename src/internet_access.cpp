@@ -51,7 +51,11 @@ QString sixDigitCode()
 }
 DesktopOS deviceOs(int os)
 {
-    return os == int(DesktopOS::windows) ? DesktopOS::windows : DesktopOS::macOS;
+    if (os == int(DesktopOS::windows))
+        return DesktopOS::windows;
+    if (os == int(DesktopOS::android))
+        return DesktopOS::android;
+    return DesktopOS::macOS;
 }
 QJsonArray deviceArray(const QJsonValue &value)
 {
@@ -1297,7 +1301,8 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
             info.account = true;
             info.peerName = device->name;
             info.service = QStringLiteral("account");
-            if (info.platform != int(DesktopOS::macOS) && info.platform != int(DesktopOS::windows))
+            if (info.platform != int(DesktopOS::macOS) && info.platform != int(DesktopOS::windows) &&
+                info.platform != int(DesktopOS::android))
                 info.platform = int(device->os);
         } else if (store_.peers().contains(key) && peerId(key) == remote) {
             info.peerName = store_.peers().value(key);

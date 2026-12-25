@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.LaptopMac
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -122,7 +123,7 @@ fun StatusDot(online: Boolean, size: Dp = 9.dp, modifier: Modifier = Modifier) {
     )
 }
 
-/** 桌面操作系统图标（macOS / Windows / 未知）。 */
+/** 设备系统图标（macOS / Windows / Android / 未知）。 */
 @Composable
 fun OsIcon(
     os: String?,
@@ -131,22 +132,24 @@ fun OsIcon(
     iconSize: Dp = 22.dp
 ) {
     val colors = LocalWwmmColors.current
+    val isAndroid = os == DesktopOs.name(DesktopOs.ANDROID)
     val vector: ImageVector = when (os) {
         DesktopOs.name(DesktopOs.MACOS) -> Icons.Filled.LaptopMac
         DesktopOs.name(DesktopOs.WINDOWS) -> Icons.Filled.DesktopWindows
+        DesktopOs.name(DesktopOs.ANDROID) -> Icons.Filled.PhoneAndroid
         else -> Icons.Filled.Computer
     }
     Box(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(11.dp))
-            .background(colors.surfaceSelected),
+            .background(if (isAndroid) colors.lanBadgeBg else colors.surfaceSelected),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = vector,
             contentDescription = os ?: "桌面设备",
-            tint = colors.primary,
+            tint = if (isAndroid) colors.lanBadgeFg else colors.primary,
             modifier = Modifier.size(iconSize)
         )
     }

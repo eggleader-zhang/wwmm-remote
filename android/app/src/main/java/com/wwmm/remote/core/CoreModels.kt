@@ -15,23 +15,26 @@ import java.util.Locale
  * - 账号访问模式沿用 protocol.Access* 常量字符串。
  */
 
-/** Android 客户端接入桌面/Go 信令时使用的平台编号约定。 */
-const val ANDROID_AGENT_PLATFORM = 2
+/** Android 客户端接入桌面/Go 信令时使用的独立平台编号（Android = 3）。 */
+const val ANDROID_AGENT_PLATFORM = 3
 
-/** 桌面端 DesktopOS 枚举值（src/probe_message.h）：macOS = 1，Windows = 2。 */
+/** 桌面端 DesktopOS 枚举值（src/probe_message.h）：macOS = 1，Windows = 2，Android = 3。 */
 object DesktopOs {
     const val MACOS = 1
     const val WINDOWS = 2
+    const val ANDROID = 3
 
     fun name(os: Int): String = when (os) {
         MACOS -> "macOS"
         WINDOWS -> "Windows"
+        ANDROID -> "Android"
         else -> ""
     }
 
     fun fromName(name: String): Int = when (name) {
         "macOS" -> MACOS
         "Windows" -> WINDOWS
+        "Android" -> ANDROID
         else -> 0
     }
 }

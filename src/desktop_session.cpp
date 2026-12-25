@@ -556,7 +556,8 @@ bool DesktopSession::attachInternet(SessionTransport *transport)
     const auto &info = transport->info();
     if (info.sessionId != route_.sessionId || info.peerKey != selected_ || info.control != interactive_ ||
         info.host != host_ || info.peerId != route_.peerId || info.service != route_.service ||
-        (info.platform != 1 && info.platform != 2) || info.binding.size() != 32 ||
+        (info.platform < int(DesktopOS::macOS) || info.platform > int(DesktopOS::android)) ||
+        info.binding.size() != 32 ||
         (info.route != ConnectionRoute::Direct && info.route != ConnectionRoute::Relay))
         return false;
     auto *stream = transport->openControl();
@@ -917,18 +918,22 @@ void DesktopSession::handle(const QByteArray &data)
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
     const bool v15 = modern && data.size() == baseSize + 1 && data.back() == 15;
+    // macOS 共享端遇到 Android 主控端时同样启用 Mac 键位映射协议。
     const bool macKeysOffer = (cursorOffer || v15) && controlOffer &&
-        ((host_ && platform_ == DesktopOS::macOS && quint8(data[osOffset]) == quint8(DesktopOS::windows)) ||
+        ((host_ && platform_ == DesktopOS::macOS &&
+          (quint8(data[osOffset]) == quint8(DesktopOS::windows) ||
+           quint8(data[osOffset]) == quint8(DesktopOS::android))) ||
          (!host_ && platform_ == DesktopOS::windows && quint8(data[osOffset]) == quint8(DesktopOS::macOS)));
     const bool adaptiveOffer = cursorOffer || macKeysOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 14);
     const bool richOffer = adaptiveOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 13);
     const auto requestedQuality = initialMediaPrefsOffer ? VideoQuality(qint8(data[baseSize + 4])) : VideoQuality::FullHD;
     const int requestedFps = initialMediaPrefsOffer ? quint8(data[baseSize + 5]) : videoFps;
     if (data.size() < baseSize || (!richOffer && data.size() != baseSize) ||
-        (initialMediaPrefsOffer && (requestedQuality < VideoQuality::FullHD || requestedQuality > VideoQuality::UHD ||
+        (initialMediaPrefsOffer && (requestedQuality < VideoQuality::HD || requestedQuality > VideoQuality::UHD ||
                                    !validFrameRate(requestedFps))) ||
         (controlOffer && quint8(data[osOffset]) != quint8(DesktopOS::macOS) &&
-         quint8(data[osOffset]) != quint8(DesktopOS::windows)))
+         quint8(data[osOffset]) != quint8(DesktopOS::windows) &&
+         quint8(data[osOffset]) != quint8(DesktopOS::android)))
         return stop(tr("对方发送了无效的桌面消息。"));
     if (!isTrustedPeer(selected_))
         return stop(tr("设备信任已撤销。"));

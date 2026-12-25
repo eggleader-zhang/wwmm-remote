@@ -2,6 +2,7 @@ package com.wwmm.remote
 
 import com.wwmm.remote.core.AccountDevice
 import com.wwmm.remote.core.DesktopAccess
+import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.core.DeviceRepository
 import com.wwmm.remote.core.LanDevice
 import com.wwmm.remote.core.PairedPeer
@@ -54,12 +55,13 @@ class DeviceRepositoryTest {
         online: Boolean,
         lastSeen: Long = 1_000L,
         self: Boolean = false,
-        accessMode: String = "direct"
+        accessMode: String = "direct",
+        os: Int = DesktopOs.MACOS
     ): AccountDevice = AccountDevice(
         id = id,
         publicKey = pk,
         name = name,
-        os = 1,
+        os = os,
         online = online,
         receiving = true,
         requirePassword = accessMode != "direct",
@@ -237,5 +239,34 @@ class DeviceRepositoryTest {
             selfPublicKeyHex = null
         )
         assertTrue(merged.isEmpty())
+    }
+
+    @Test
+    fun filtersAndroidControllerOnlyAccountDevicesFromMergedList() {
+        val androidKey = key(60)
+        val macKey = key(61)
+        val merged = DeviceRepository.merge(
+            accountDevices = listOf(
+                account(
+                    "000000000060",
+                    androidKey,
+                    "Android Phone",
+                    online = true,
+                    os = DesktopOs.ANDROID
+                ),
+                account(
+                    "000000000061",
+                    macKey,
+                    "Office Mac",
+                    online = true,
+                    os = DesktopOs.MACOS
+                )
+            ),
+            selfPublicKeyHex = key(0).toHexLower()
+        )
+        // Android 仅做主控端，不应出现在首页可控设备列表中。
+        assertEquals(1, merged.size)
+        assertEquals(macKey.toHexLower(), merged.single().publicKeyHex)
+        assertFalse(merged.any { it.os == DesktopOs.name(DesktopOs.ANDROID) })
     }
 }

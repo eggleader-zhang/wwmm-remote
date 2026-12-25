@@ -2,6 +2,7 @@ package com.wwmm.remote
 
 import com.wwmm.remote.core.AccessModes
 import com.wwmm.remote.core.AccountProfile
+import com.wwmm.remote.core.ANDROID_AGENT_PLATFORM
 import com.wwmm.remote.core.ConnectionRouteKind
 import com.wwmm.remote.core.CryptoBox
 import com.wwmm.remote.core.DeviceIdentityStore
@@ -14,6 +15,7 @@ import com.wwmm.remote.core.RemoteProtocol
 import com.wwmm.remote.core.SessionMetrics
 import com.wwmm.remote.core.TofuResult
 import com.wwmm.remote.core.TouchMode
+import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.core.VideoFormat
 import com.wwmm.remote.core.VideoQuality
 import com.wwmm.remote.core.decodeUtf8Strict
@@ -319,14 +321,14 @@ class RemoteRouteStateTest {
                 interactive = true,
                 internet = false,
                 localUdpPort = 0x1234,
-                platform = 2,
+                platform = ANDROID_AGENT_PLATFORM,
                 version = 23,
                 qualityLimit = VideoQuality.FULL_HD,
                 frameRateLimit = 60
             )
         )
         assertArrayEquals(
-            byteArrayOf(0x63, 0x12, 0x34, 0x02, 23, 0x01, 0x00, 0x00, 0x00, 60),
+            byteArrayOf(0x63, 0x12, 0x34, 0x03, 23, 0x01, 0x00, 0x00, 0x00, 60),
             lanControl
         )
         assertEquals(10, lanControl.size)
@@ -352,14 +354,14 @@ class RemoteRouteStateTest {
                 interactive = true,
                 internet = true,
                 localUdpPort = 0,
-                platform = 2,
+                platform = ANDROID_AGENT_PLATFORM,
                 version = 23,
                 qualityLimit = VideoQuality.FULL_HD,
                 frameRateLimit = 60
             )
         )
         assertArrayEquals(
-            byteArrayOf(0x63, 0x02, 23, 0x01, 0x00, 0x00, 0x00, 60),
+            byteArrayOf(0x63, 0x03, 23, 0x01, 0x00, 0x00, 0x00, 60),
             wanControl
         )
         assertEquals(8, wanControl.size)
@@ -500,5 +502,55 @@ class RemoteRouteStateTest {
         val longStop = RemoteProtocol.buildStopMessage("测".repeat(200))
         assertTrue(longStop.size <= 255)
         assertNotNull(decodeUtf8Strict(longStop.copyOfRange(1, longStop.size)))
+    }
+
+    @Test
+    fun hdQualityNegotiationAndMacKeyboardOnAndroidPlatform() {
+        // 默认平台号应为 Android 独立编号 3，且 720p（HD = -1）可作为初始画质上限协商。
+        val options = RemoteProtocol.ViewerRequestOptions(
+            interactive = true,
+            internet = false,
+            localUdpPort = 0x1234,
+            qualityLimit = VideoQuality.HD,
+            frameRateLimit = 60
+        )
+        assertEquals(DesktopOs.ANDROID, options.platform)
+        val request = RemoteProtocol.buildViewerRequest(options)
+        assertEquals(ANDROID_AGENT_PLATFORM.toByte(), request[3])
+        assertEquals(VideoQuality.HD.wireValue, request[8])
+
+        // 控制 macOS（os=1）时，平台号为 3 的 Android 查看端应启用 macOS 键盘映射能力。
+        val macReply = byteArrayOf(
+            0x61, 0x45, 0x67, 0x01, 23, 0x01, 0x00, 0x00, 0xff.toByte(), 60
+        )
+        val macReady = RemoteProtocol.parseHostReply(
+            macReply,
+            internet = false,
+            interactive = true,
+            expectedFormatLimit = VideoFormat.AVC_420,
+            expectedQualityLimit = VideoQuality.HD,
+            expectedFrameRateLimit = 60
+        ) as RemoteProtocol.HostReply.Ready
+        assertEquals(VideoQuality.HD, macReady.quality)
+        assertEquals(VideoQuality.HD, macReady.qualityLimit)
+        assertEquals(DesktopOs.MACOS, macReady.peerOs)
+        assertTrue(macReady.macKeyboard)
+        assertTrue(macReady.initialMediaPrefsProtocol)
+
+        // 控制 Windows（os=2）时不启用 macOS 键盘映射。
+        val winReply = byteArrayOf(
+            0x61, 0x45, 0x67, 0x02, 23, 0x01, 0x00, 0x00, 0xff.toByte(), 60
+        )
+        val winReady = RemoteProtocol.parseHostReply(
+            winReply,
+            internet = false,
+            interactive = true,
+            expectedFormatLimit = VideoFormat.AVC_420,
+            expectedQualityLimit = VideoQuality.HD,
+            expectedFrameRateLimit = 60
+        ) as RemoteProtocol.HostReply.Ready
+        assertEquals(VideoQuality.HD, winReady.quality)
+        assertEquals(DesktopOs.WINDOWS, winReady.peerOs)
+        assertFalse(winReady.macKeyboard)
     }
 }

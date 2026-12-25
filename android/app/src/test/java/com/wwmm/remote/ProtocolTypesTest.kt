@@ -1,6 +1,9 @@
 package com.wwmm.remote
 
+import com.wwmm.remote.core.ANDROID_AGENT_PLATFORM
+import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.core.ProtocolConstants
+import com.wwmm.remote.core.VideoQuality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -91,5 +94,20 @@ class ProtocolTypesTest {
         assertFalse(ProtocolConstants.isValidPairCode("012345678"))
         assertFalse(ProtocolConstants.isValidPairCode("0123456a"))
         assertFalse(ProtocolConstants.isValidPairCode(" 1234567"))
+    }
+
+    @Test
+    fun androidUsesIndependentPlatformNumberAndDesktopOsMapping() {
+        assertEquals(3, DesktopOs.ANDROID)
+        assertEquals(3, ANDROID_AGENT_PLATFORM)
+        assertEquals("Android", DesktopOs.name(DesktopOs.ANDROID))
+        assertEquals(DesktopOs.ANDROID, DesktopOs.fromName("Android"))
+        assertEquals("macOS", DesktopOs.name(DesktopOs.MACOS))
+        assertEquals(DesktopOs.MACOS, DesktopOs.fromName("macOS"))
+        assertEquals("Windows", DesktopOs.name(DesktopOs.WINDOWS))
+        assertEquals(DesktopOs.WINDOWS, DesktopOs.fromName("Windows"))
+        assertEquals("", DesktopOs.name(0))
+        assertEquals(0, DesktopOs.fromName("Unknown"))
+        assertEquals("720p", VideoQuality.HD.label)
     }
 }

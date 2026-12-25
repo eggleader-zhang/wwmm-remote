@@ -331,9 +331,9 @@ object RemoteProtocol {
         val rttOffer = frameRateOffer || (cursorOptions && (data[baseSize].toInt() and 0xff) == 17)
         val cursorOffer = rttOffer || (cursorOptions && (data[baseSize].toInt() and 0xff) == 16)
         val v15 = data.size == baseSize + 1 && (data[data.size - 1].toInt() and 0xff) == 15
-        // 查看端固定以 Android 约定的 Windows 语义平台接入，仅当对端为 macOS 时启用 macOS 键盘映射能力。
+        // 查看端以 Android 独立平台号（3）接入；自身平台非 macOS 且对端为 macOS 时启用 macOS 键盘映射能力。
         val macKeysOffer = (cursorOffer || v15) && controlOffer &&
-            ANDROID_AGENT_PLATFORM == DesktopOs.WINDOWS &&
+            ANDROID_AGENT_PLATFORM != DesktopOs.MACOS &&
             (data[osOffset].toInt() and 0xff) == DesktopOs.MACOS
         val adaptiveOffer = cursorOffer || macKeysOffer ||
             (data.size == baseSize + 1 && (data[baseSize].toInt() and 0xff) == 14)
@@ -346,7 +346,7 @@ object RemoteProtocol {
         val requestedQualityEnum = VideoQuality.fromWire(requestedQuality)
         if (data.size < baseSize || (!richOffer && data.size != baseSize) ||
             (initialMediaPrefsOffer && (requestedQualityEnum == null ||
-                requestedQualityEnum < VideoQuality.FULL_HD || requestedQualityEnum > VideoQuality.UHD ||
+                requestedQualityEnum < VideoQuality.HD || requestedQualityEnum > VideoQuality.UHD ||
                 requestedFps !in listOf(30, 60, 120))) ||
             (controlOffer && (data[osOffset].toInt() and 0xff) != DesktopOs.MACOS &&
                 (data[osOffset].toInt() and 0xff) != DesktopOs.WINDOWS)

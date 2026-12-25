@@ -205,7 +205,7 @@ void DesktopSession::resetCursorShapes()
 
 void DesktopSession::chooseQuality(VideoQuality quality)
 {
-    if (quality < VideoQuality::FullHD || quality > VideoQuality::UHD)
+    if (quality < VideoQuality::HD || quality > VideoQuality::UHD)
         return;
     if (state_ == Idle || state_ == Interrupted || state_ == Connecting) {
         initialQuality_ = quality;
@@ -448,7 +448,8 @@ bool DesktopSession::mediaMessage(const QByteArray &data)
             stop(tr("远端硬件无法显示最低画质。"));
         return true;
     }
-    if (state_ == Sharing && data.size() == 2 && data[0] == 'Q' && display_ && quality >= VideoQuality::FullHD) {
+    if (state_ == Sharing && data.size() == 2 && data[0] == 'Q' && display_ &&
+        quality >= (adaptive_ ? VideoQuality::HD : VideoQuality::FullHD)) {
         qualityLimit_ = quality;
         hardwareLimit_ = VideoQuality::UHD;
         resolution_ = {};
@@ -457,7 +458,8 @@ bool DesktopSession::mediaMessage(const QByteArray &data)
     }
     if (state_ == Viewing && data[0] == 'q' && data.size() == (adaptive_ ? 3 : 2)) {
         auto limit = adaptive_ ? VideoQuality(qint8(data[2])) : quality;
-        if (limit < VideoQuality::FullHD || limit > VideoQuality::UHD || quality > limit)
+        if (limit < (adaptive_ ? VideoQuality::HD : VideoQuality::FullHD) ||
+            limit > VideoQuality::UHD || quality > limit)
             return false;
         qualityLimit_ = limit;
         quality_ = quality;

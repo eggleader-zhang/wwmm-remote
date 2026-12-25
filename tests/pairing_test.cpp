@@ -3670,12 +3670,12 @@ class PairTest : public QObject
         QVERIFY(dynamicSwitch->isHidden());
 
         QSignalSpy qualityRequests(&dialog, &DesktopViewer::qualityRequested);
-        quality->actions().at(2)->trigger();
+        quality->actions().at(3)->trigger();
         QVERIFY(fourK->isChecked() && !fullHd->isChecked());
         QTest::mouseClick(quadHd, Qt::LeftButton);
         QCOMPARE(qualityRequests.size(), 2);
         QCOMPARE(qualityRequests.last().first().value<VideoQuality>(), VideoQuality::QHD);
-        QVERIFY(quality->actions().at(1)->isChecked() && !fourK->isChecked());
+        QVERIFY(quality->actions().at(2)->isChecked() && !fourK->isChecked());
         dialog.showQuality(VideoQuality::QHD, VideoQuality::HD);
         QVERIFY(adaptive->isVisible());
         QCOMPARE(adaptive->text(), QStringLiteral("当前自适应 720p"));
@@ -4520,7 +4520,7 @@ class PairTest : public QObject
                 auto *rates = dialog->sessionMenu()->findChild<QMenu *>("frameRateMenu");
                 auto *formats = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
                 QVERIFY(qualities && rates && formats);
-                qualities->actions().at(int(quality))->trigger();
+                qualities->actions().at(int(quality) - int(VideoQuality::HD))->trigger();
                 rates->actions().at(firstPeer ? 2 : 0)->trigger();
                 formats->actions().at(firstPeer ? 0 : 2)->trigger();
                 dialog->resize(firstPeer ? QSize(600, 420) : QSize(560, 390));
@@ -4597,6 +4597,62 @@ class PairTest : public QObject
         QTRY_COMPARE(shareFirst.state(), DesktopSession::Idle);
     }
 
+    // 验证控制中心浮窗的 720p 按钮能请求 HD 档位并保存每设备偏好。
+    void viewerQuality720pPreference()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node viewer("查看端"), host("共享端");
+        QVERIFY(!host.links.isEmpty());
+        QString error;
+        QVERIFY(viewer.store.open(error) && host.store.open(error));
+        host.probe.setReceiving(true);
+        const auto peer = host.store.publicKey();
+        QVERIFY(viewer.store.remember(peer, host.name, error));
+        QVERIFY(host.store.remember(viewer.store.publicKey(), viewer.name, error));
+        const auto codecs = [] { return VideoCodecCapabilities{true, true, true, true}; };
+        DesktopSession view(viewer.probe, viewer.store, {}, nullptr, codecs);
+        DesktopSession share(host.probe, host.store, [](QString &) { return true; }, nullptr, codecs);
+        Discovery discovery(viewer.probe, viewer.store.publicKey(), viewer.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(view, discovery, &menu, &window);
+        const DesktopDisplay display{1, "主屏", {1920, 1080}, true, "main"};
+        DesktopTransportTest::startUiSession(view, share, host.links.first(), peer, true, 22);
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        share.updateHostDisplays({display});
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_COMPARE(view.displayId(), display.id);
+
+        auto *dialog = controls.viewer();
+        QVERIFY(dialog && dialog->isVisible());
+        auto *popup = dialog->findChild<QWidget *>("controlCenterPopup");
+        auto *center = dialog->findChild<QPushButton *>("controlCenterButton");
+        auto *quality720p = popup ? popup->findChild<QPushButton *>("quality720p") : nullptr;
+        auto *adaptive = popup ? popup->findChild<QLabel *>("adaptiveQualityNotice") : nullptr;
+        QVERIFY(popup && center && quality720p && adaptive);
+        dialog->show();
+        QTest::mouseClick(center, Qt::LeftButton);
+        QTRY_VERIFY(popup->isVisible());
+        QVERIFY(quality720p->isVisible());
+
+        QSignalSpy requests(dialog, &DesktopViewer::qualityRequested);
+        QTest::mouseClick(quality720p, Qt::LeftButton);
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first().first().value<VideoQuality>(), VideoQuality::HD);
+        QTRY_COMPARE(view.quality(), VideoQuality::HD);
+        QTRY_COMPARE(view.qualityLimit(), VideoQuality::HD);
+        QTRY_VERIFY(quality720p->isChecked());
+        QVERIFY(adaptive->isHidden());
+        const auto key = QStringLiteral("viewer/peers/%1/quality").arg(QString::fromLatin1(peer.toHex()));
+        QCOMPARE(QSettings().value(key).toString(), QStringLiteral("720p"));
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
     void viewerInitialMediaPrefsReconnect()
     {
         const IsolatedViewerSettings settings;
@@ -4640,7 +4696,7 @@ class PairTest : public QObject
         auto *formats = dialog->sessionMenu()->findChild<QMenu *>("videoFormatMenu");
         QVERIFY(qualities && rates && formats);
         formats->actions().first()->trigger();
-        qualities->actions().at(1)->trigger();
+        qualities->actions().at(2)->trigger();
         rates->actions().last()->trigger();
         QTRY_COMPARE(view.codec(), VideoCodec::H264);
         QTRY_COMPARE(view.quality(), VideoQuality::QHD);
@@ -4679,7 +4735,7 @@ class PairTest : public QObject
         QCOMPARE(view.frameRate(), 120);
         QCOMPARE(view.frameRateLimit(), 120);
         QCOMPARE(view.codec(), VideoCodec::H264);
-        QVERIFY(qualities->actions().at(1)->isChecked() && rates->actions().last()->isChecked() &&
+        QVERIFY(qualities->actions().at(2)->isChecked() && rates->actions().last()->isChecked() &&
                 formats->actions().first()->isChecked());
 
         // 确认同一 TLS 通道前面的媒体请求都已处理。
