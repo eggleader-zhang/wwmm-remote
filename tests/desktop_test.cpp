@@ -737,6 +737,45 @@ class DesktopTest final : public QObject
         QCOMPARE(DesktopSession::heartbeatTimeoutMs(interactive, NetworkScope(scope), screenTransition), expectedMs);
     }
 
+    void internetDirectPortRoute()
+    {
+        // DirectPort 与 Direct 都属于直连路径，供超时检测与中断恢复统一使用。
+        ConnectionInfo directInfo;
+        directInfo.route = ConnectionRoute::Direct;
+        ConnectionInfo directPortInfo;
+        directPortInfo.route = ConnectionRoute::DirectPort;
+        ConnectionInfo relayInfo;
+        relayInfo.route = ConnectionRoute::Relay;
+        QVERIFY(directInfo.isDirect());
+        QVERIFY(directPortInfo.isDirect());
+        QVERIFY(!relayInfo.isDirect());
+        QVERIFY(!ConnectionInfo{}.isDirect());
+
+        Node viewer, host;
+        viewer.trust(host);
+        ConnectionInfo info;
+        info.route = ConnectionRoute::Negotiating;
+        info.service = QStringLiteral("test");
+        info.peerId = QStringLiteral("100000000001");
+        info.peerKey = host.store.publicKey();
+        info.sessionId = QByteArray(16, 's');
+        info.control = false;
+        QVERIFY(viewer.session.beginInternet(info));
+
+        ConnectionInfo attached = info;
+        attached.route = ConnectionRoute::DirectPort;
+        attached.binding = QByteArray(32, 'b');
+        attached.platform = int(localOS());
+        auto *transport = new SessionTransport(
+            attached, [](quint8, const QByteArray &) { return true; }, &viewer.session);
+        QVERIFY(viewer.session.attachInternet(transport));
+        QCOMPARE(viewer.session.route().route, ConnectionRoute::DirectPort);
+        QVERIFY(viewer.session.route().isDirect());
+        QVERIFY(viewer.session.internet());
+        viewer.session.stop();
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Idle);
+    }
+
     void trustedChannelHandshakeDisconnect_data()
     {
         QTest::addColumn<bool>("closeNotify");

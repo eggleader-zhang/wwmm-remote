@@ -175,6 +175,7 @@ class HostPrivacyBar final : public QWidget {
         const auto &route = session.route();
         const QString routeText = !route.internet()
             ? tr("局域网直连")
+            : route.route == ConnectionRoute::DirectPort ? tr("固定端口直连")
             : route.route == ConnectionRoute::Direct ? tr("互联网 P2P") : tr("互联网中继");
         route_ = new QLabel(routeText, content_);
         route_->setObjectName("hostPrivacyRoute");
@@ -1524,10 +1525,18 @@ void DesktopControls::updateState()
     row->removeWidget(stop_);
     if (publicHost) {
         row->insertWidget(row->indexOf(yes_), stop_);
-        const bool direct = session_.route().route == ConnectionRoute::Direct;
+        const auto route = session_.route().route;
         const bool dark = qGray(palette().window().color().rgb()) < 128;
-        internetPath_->setText(direct ? tr("●  互联网 · P2P 直连") : tr("●  互联网 · 加密中继"));
-        internetPath_->setStyleSheet(networkBadgeStyle(dark, direct ? NetworkTone::Route : NetworkTone::Pending));
+        if (route == ConnectionRoute::DirectPort) {
+            internetPath_->setText(tr("●  互联网 · 固定端口直连"));
+            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route));
+        } else if (route == ConnectionRoute::Direct) {
+            internetPath_->setText(tr("●  互联网 · P2P 直连"));
+            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route));
+        } else {
+            internetPath_->setText(tr("●  互联网 · 加密中继"));
+            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Pending));
+        }
         const auto name = session_.peerName();
         const auto title = s == DesktopSession::Requested ?
             (control ? tr("%1 请求控制本机") : tr("%1 请求查看本机")) :

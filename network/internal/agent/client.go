@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -104,6 +105,28 @@ func New(h IO) *Client {
 		seen:          map[string]time.Time{},
 		accountPeers:  map[string][]byte{},
 	}
+}
+
+// cleanPort 清洗固定端口配置：合法范围为 1024..65535，其余值一律视为未启用。
+func cleanPort(port int) int {
+	if port < 1024 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
+// cleanPublicHost 清洗自定义公网主机名：仅去除首尾空白，超长或含空白/控制字符时清空。
+func cleanPublicHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" || len(host) > 253 {
+		return ""
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return host
 }
 func (a *Client) Submit(c Command) bool {
 	select {
@@ -232,6 +255,10 @@ func (a *Client) command(m Command) {
 		if m.Peers == nil {
 			m.Peers = map[string][]byte{}
 		}
+		// 固定公网端口配置先清洗再保存，非法端口与主机名统一退化为未启用。
+		m.PublicPort = cleanPort(m.PublicPort)
+		m.LocalPort = cleanPort(m.LocalPort)
+		m.PublicHost = cleanPublicHost(m.PublicHost)
 		a.accountMode = m.AccessToken != ""
 		a.accountPeers = map[string][]byte{}
 		a.setConnectionState(m.URL, a.accountMode, m.AccessToken)
@@ -262,6 +289,10 @@ func (a *Client) command(m Command) {
 		a.config.Peers = peers
 		a.config.Receive = m.Receive
 		a.config.Relay = m.Relay
+		// settings 同样接收并覆盖固定端口配置；Relay 模式下由 directPortConfig 忽略这些配置。
+		a.config.PublicPort = cleanPort(m.PublicPort)
+		a.config.LocalPort = cleanPort(m.LocalPort)
+		a.config.PublicHost = cleanPublicHost(m.PublicHost)
 		if c := a.current.Load(); c != nil && (c.host && !m.Receive || c.invite.Kind != "pair" && !bytes.Equal(checkPeers[c.other], c.key)) {
 			a.finish("revoked", true)
 		}
@@ -715,6 +746,10 @@ func (a *Client) finish(reason string, notify bool) {
 		a.send(c.message("stop", reason))
 	}
 	c.cancel()
+	if c.link != nil {
+		// 结束会话时同步关闭直连资源，确保固定 UDP 端口在上报 ended 前已经释放。
+		c.link.close()
+	}
 	a.io.Notify(Event{Op: "ended", SID: c.invite.SID, Kind: c.invite.Kind, Host: c.host, Message: reason})
 }
 func (a *Client) dial(m Command) {

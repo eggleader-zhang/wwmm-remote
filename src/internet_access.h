@@ -28,6 +28,15 @@ struct AccountDevice {
     bool self = false;
 };
 
+// 本机固定公网 UDP 端口配置；仅保存在本机，绝不上传服务器。
+struct DirectPortConfig {
+    bool enabled = false;
+    quint16 publicPort = 0;
+    quint16 localPort = 0;
+    QString publicHost;
+    bool operator==(const DirectPortConfig &) const = default;
+};
+
 // 每个设备身份只对应一个公网服务。辅助进程管理连接，配对、信任与授权由本进程决定。
 class InternetAccess final : public QObject {
     Q_OBJECT
@@ -92,6 +101,10 @@ class InternetAccess final : public QObject {
     void setAccountAccessPolicy(bool receiving, AccessMode mode,
                                 const std::optional<QString> &newFixedPassword = std::nullopt);
     void setAccountRelayOnly(bool relayOnly);
+    // 本机固定公网直连端口配置读写与本地端口可用性探测。
+    DirectPortConfig directPortConfig() const;
+    bool setDirectPortConfig(const DirectPortConfig &config);
+    static bool testLocalUdpPort(quint16 port, QString *errorMessage = nullptr);
 
   signals:
     void changed();

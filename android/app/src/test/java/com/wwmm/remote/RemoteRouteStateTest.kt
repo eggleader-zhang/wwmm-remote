@@ -4,14 +4,17 @@ import com.wwmm.remote.core.AccessModes
 import com.wwmm.remote.core.AccountProfile
 import com.wwmm.remote.core.ANDROID_AGENT_PLATFORM
 import com.wwmm.remote.core.ConnectionRouteKind
+import com.wwmm.remote.core.ConnectedCall
 import com.wwmm.remote.core.CryptoBox
 import com.wwmm.remote.core.DeviceIdentityStore
 import com.wwmm.remote.core.IdentityKeyProvider
 import com.wwmm.remote.core.InputEncoder
+import com.wwmm.remote.core.NetworkBridge
 import com.wwmm.remote.core.PairedPeer
 import com.wwmm.remote.core.ProtocolConstants
 import com.wwmm.remote.core.RemoteDisplay
 import com.wwmm.remote.core.RemoteProtocol
+import com.wwmm.remote.core.RemoteSessionController
 import com.wwmm.remote.core.SessionMetrics
 import com.wwmm.remote.core.TofuResult
 import com.wwmm.remote.core.TouchMode
@@ -56,8 +59,48 @@ class RemoteRouteStateTest {
     @Test
     fun routeLabelsMatchRequirement() {
         assertEquals("局域网直连", ConnectionRouteKind.LAN_DIRECT.label)
+        assertEquals("互联网 · 固定端口直连", ConnectionRouteKind.INTERNET_DIRECT_PORT.label)
         assertEquals("互联网 · P2P 直连", ConnectionRouteKind.INTERNET_P2P.label)
         assertEquals("互联网 · 加密中继", ConnectionRouteKind.INTERNET_RELAY.label)
+    }
+
+    @Test
+    fun directPortRouteParsesAndMapsToDedicatedKind() {
+        // Go 白名单必须同时接受三种路由，拒绝未知取值。
+        assertTrue(NetworkBridge.isValidRoute("direct"))
+        assertTrue(NetworkBridge.isValidRoute("direct_port"))
+        assertTrue(NetworkBridge.isValidRoute("relay"))
+        assertFalse(NetworkBridge.isValidRoute(""))
+        assertFalse(NetworkBridge.isValidRoute("unknown"))
+
+        fun callOf(route: String) = ConnectedCall(
+            sid = "0123456789abcdef0123456789abcdef",
+            route = route,
+            host = false,
+            peerId = "000000000001",
+            peerKey = ByteArray(32) { 0x11 },
+            platform = DesktopOs.MACOS,
+            kind = "control",
+            binding = ByteArray(32) { 0x22 }
+        )
+
+        val directPort = callOf("direct_port")
+        assertTrue(directPort.isDirectPort)
+        assertFalse(directPort.isRelay)
+        assertEquals(
+            ConnectionRouteKind.INTERNET_DIRECT_PORT,
+            RemoteSessionController.routeKindForCall(directPort)
+        )
+
+        val direct = callOf("direct")
+        assertFalse(direct.isDirectPort)
+        assertFalse(direct.isRelay)
+        assertEquals(ConnectionRouteKind.INTERNET_P2P, RemoteSessionController.routeKindForCall(direct))
+
+        val relay = callOf("relay")
+        assertFalse(relay.isDirectPort)
+        assertTrue(relay.isRelay)
+        assertEquals(ConnectionRouteKind.INTERNET_RELAY, RemoteSessionController.routeKindForCall(relay))
     }
 
     @Test
@@ -140,6 +183,11 @@ class RemoteRouteStateTest {
         val relay = SessionMetrics.safe(routeKind = ConnectionRouteKind.INTERNET_RELAY)
         assertEquals("互联网 · 加密中继", relay.routeLabel)
         assertFalse(relay.hasEndpointLeak())
+        val directPort = SessionMetrics.safe(routeKind = ConnectionRouteKind.INTERNET_DIRECT_PORT)
+        assertEquals("互联网 · 固定端口直连", directPort.routeLabel)
+        assertFalse(directPort.hasEndpointLeak())
+        // 固定端口直连文案不得包含任何端点分隔符或 IP/端口信息。
+        assertFalse(directPort.formatSummary().contains(":"))
     }
 
     // ============================ 身份仓库读写往返 ============================

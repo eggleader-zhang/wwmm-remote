@@ -15,9 +15,10 @@ void openInternetSettings(QWidget *owner, InternetAccess &access);
 void openInternetPairing(QWidget *owner, InternetAccess &access);
 void showInternetWaiting(QWidget *owner, DesktopSession &session);
 
-// 新版账号体系弹窗与菜单入口，全程不展示服务器地址、IP 或端口。
+// 新版账号体系弹窗与菜单入口，全程不展示服务器地址、IP 或服务器端口。
 void openAccountAuthDialog(QWidget *parent, InternetAccess &access, int initialTab = 0);
 void openAccountAccessModeDialog(QWidget *parent, InternetAccess &access);
+void openAccountDirectPortDialog(QWidget *parent, InternetAccess &access);
 std::optional<DesktopControls::AccessPasswordResult> promptAccountAccessPassword(
     const QByteArray &peerKey, const QString &peerName, const QString &mode,
     bool retryAfterError, QWidget *parent);

@@ -27,7 +27,8 @@ private:
     qint64 pending_ = 0;
 };
 
-enum class ConnectionRoute { Local, Negotiating, Direct, Relay };
+// 连接路径：DirectPort 表示通过本机固定公网 UDP 端口建立的直连。
+enum class ConnectionRoute { Local, Negotiating, DirectPort, Direct, Relay };
 struct ConnectionInfo {
     ConnectionRoute route = ConnectionRoute::Local;
     QString service, peerId;
@@ -37,6 +38,8 @@ struct ConnectionInfo {
     bool account = false;
     QString peerName;
     bool internet() const { return route != ConnectionRoute::Local; }
+    // 固定端口直连与普通 P2P 直连都属于直连，用于超时检测与中断恢复回退。
+    bool isDirect() const { return route == ConnectionRoute::Direct || route == ConnectionRoute::DirectPort; }
 };
 
 class SessionTransport final : public QObject {

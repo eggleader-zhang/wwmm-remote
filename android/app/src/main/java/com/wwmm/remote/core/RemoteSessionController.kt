@@ -72,6 +72,13 @@ class RemoteSessionController(
         private const val MAINTENANCE_TICK_MS = 200L
         private const val DISPLAY_LIMIT = 32
         private const val MAX_FRAMES = 4096
+
+        /** 将 Go connected 事件路由映射为界面路径类型；固定端口直连按互联网直连展示。 */
+        internal fun routeKindForCall(call: ConnectedCall): ConnectionRouteKind = when {
+            call.isRelay -> ConnectionRouteKind.INTERNET_RELAY
+            call.isDirectPort -> ConnectionRouteKind.INTERNET_DIRECT_PORT
+            else -> ConnectionRouteKind.INTERNET_P2P
+        }
     }
 
     /** 会话结束原因（内部传递）。 */
@@ -1247,7 +1254,7 @@ class RemoteSessionController(
         ) {
             throw SessionAbort(SessionEnd("公网会话身份校验失败。", false, false, false))
         }
-        routeKind = if (call.isRelay) ConnectionRouteKind.INTERNET_RELAY else ConnectionRouteKind.INTERNET_P2P
+        routeKind = routeKindForCall(call)
         updateRouteState(routeKind)
         wanBinding = call.binding.copyOf()
 

@@ -2,11 +2,13 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QUdpSocket>
 #include <QUrl>
 #include <QUuid>
 #include <QtConcurrentRun>
@@ -80,6 +82,36 @@ QJsonArray deviceArray(const QJsonValue &value)
 qint64 jsonInt64(const QJsonValue &value)
 {
     return value.toVariant().toLongLong();
+}
+
+// 从 profile 的 directPort 对象解析固定端口配置；缺失字段按未配置处理。
+DirectPortConfig directPortFromProfile(const QJsonObject &profile)
+{
+    DirectPortConfig config;
+    const auto object = profile.value("directPort").toObject();
+    config.enabled = object.value("enabled").toBool();
+    const int publicPort = object.value("publicPort").toInt();
+    const int localPort = object.value("localPort").toInt();
+    config.publicPort = (publicPort >= 0 && publicPort <= 65535) ? quint16(publicPort) : 0;
+    config.localPort = (localPort >= 0 && localPort <= 65535) ? quint16(localPort) : 0;
+    config.publicHost = object.value("publicHost").toString().trimmed();
+    return config;
+}
+
+// 将固定端口配置写入管道命令；未启用或仅用中继时显式清零，确保 Go 侧 settings 可清除旧值。
+void applyDirectPortFields(QJsonObject &command, const DirectPortConfig &config, bool relay)
+{
+    if (!relay && config.enabled && config.publicPort >= 1024) {
+        command["PublicPort"] = int(config.publicPort);
+        if (config.localPort != 0)
+            command["LocalPort"] = int(config.localPort);
+        if (!config.publicHost.isEmpty())
+            command["PublicHost"] = config.publicHost;
+        return;
+    }
+    command["PublicPort"] = 0;
+    command["LocalPort"] = 0;
+    command["PublicHost"] = QString();
 }
 } // namespace
 
@@ -575,6 +607,103 @@ void InternetAccess::setAccountRelayOnly(bool relay)
     emit changed();
 }
 
+DirectPortConfig InternetAccess::directPortConfig() const
+{
+    const auto &account = store_.accountProfile();
+    const auto &internet = store_.internetProfile();
+    const auto hasConfig = [](const QJsonObject &profile) {
+        const auto it = profile.constFind("directPort");
+        return it != profile.constEnd() && it->isObject();
+    };
+    const bool accountHas = hasConfig(account);
+    const bool internetHas = hasConfig(internet);
+    // 旧版自建公网模式（internet 已启用）沿用 internet profile；
+    // 若迁移过程中仅账号 profile 保存过配置，则仍可回退读取，避免配置丢失。
+    const bool legacySelfHosted = internet.value("enabled").toBool();
+    if (legacySelfHosted && internetHas)
+        return directPortFromProfile(internet);
+    if (accountHas)
+        return directPortFromProfile(account);
+    if (internetHas)
+        return directPortFromProfile(internet);
+    return {};
+}
+
+bool InternetAccess::setDirectPortConfig(const DirectPortConfig &config)
+{
+    DirectPortConfig cleaned = config;
+    cleaned.publicHost = config.publicHost.trimmed();
+    const auto reject = [this](const QString &message) {
+        emit notice(message);
+        return false;
+    };
+    if (cleaned.enabled && (cleaned.publicPort < 1024))
+        return reject(tr("启用本机固定公网直连端口时，公网 UDP 端口需在 1024–65535 之间。"));
+    if (cleaned.publicPort != 0 && cleaned.publicPort < 1024)
+        return reject(tr("公网 UDP 端口需在 1024–65535 之间。"));
+    if (cleaned.localPort != 0 && cleaned.localPort < 1024)
+        return reject(tr("本地监听 UDP 端口需在 1024–65535 之间。"));
+    if (!cleaned.publicHost.isEmpty()) {
+        if (cleaned.publicHost.size() > 253 || cleaned.publicHost.toUtf8().size() > 253)
+            return reject(tr("自定义公网地址过长（最多 253 个字符）。"));
+        for (const QChar c : cleaned.publicHost) {
+            if (c.isSpace() || c.unicode() < 0x20 || c.unicode() == 0x7f)
+                return reject(tr("自定义公网地址不能包含空白或控制字符。"));
+        }
+    }
+    const QJsonObject directPort{{"enabled", cleaned.enabled},
+                                 {"publicPort", int(cleaned.publicPort)},
+                                 {"localPort", int(cleaned.localPort)},
+                                 {"publicHost", cleaned.publicHost}};
+    const bool logged = loggedIn();
+    const bool accountExists = !store_.accountProfile().isEmpty();
+    const bool legacyEnabled = enabled();
+    const bool internetExists = !store_.internetProfile().isEmpty();
+    // 已登录或账号 profile 存在时写入账号 profile；自建公网启用或 internet profile 存在时同步写入。
+    // 两者都为空（如未登录的单元测试）时写入 account profile，保证后续读取路径一致。
+    if (logged || accountExists || (!legacyEnabled && !internetExists)) {
+        auto profile = store_.accountProfile();
+        profile["directPort"] = directPort;
+        if (!saveAccount(profile))
+            return false;
+    }
+    if (legacyEnabled || internetExists) {
+        auto profile = store_.internetProfile();
+        profile["directPort"] = directPort;
+        if (!save(profile))
+            return false;
+    }
+    if (process_ && process_->state() != QProcess::NotRunning)
+        settings();
+    emit changed();
+    return true;
+}
+
+bool InternetAccess::testLocalUdpPort(quint16 port, QString *errorMessage)
+{
+    const auto fail = [errorMessage](const QString &message) {
+        if (errorMessage)
+            *errorMessage = message;
+        return false;
+    };
+    if (port < 1024) {
+        return fail(tr("端口需在 1024–65535 之间。"));
+    }
+    QUdpSocket socket;
+    if (!socket.bind(QHostAddress::Any, port, QAbstractSocket::DontShareAddress)) {
+        if (socket.error() == QAbstractSocket::AddressInUseError)
+            return fail(tr("本地 UDP 端口 %1 已被占用。").arg(port));
+        if (socket.error() == QAbstractSocket::SocketAccessError)
+            return fail(tr("权限不足，无法监听本地 UDP 端口 %1。").arg(port));
+        return fail(tr("无法监听本地 UDP 端口 %1：%2").arg(port).arg(socket.errorString()));
+    }
+    // 探测后立即释放，空闲时本机不常驻监听该端口。
+    socket.close();
+    if (errorMessage)
+        errorMessage->clear();
+    return true;
+}
+
 // ---- 辅助进程与启动 ----
 bool InternetAccess::ensureProcess()
 {
@@ -676,15 +805,16 @@ void InternetAccess::sendStartAccount(const QJsonObject &profile)
 {
     if (!ensureProcess())
         return;
-    const QJsonObject cmd{{"Op", "start"},
-                          {"ID", accountDeviceId()},
-                          {"Hub", profile["hub"]},
-                          {"Key", encoded(store_.publicKey())},
-                          {"Platform", int(localOS())},
-                          {"AccessToken", profile["accessToken"]},
-                          {"Receive", profile["receiving"].toBool()},
-                          {"Relay", profile["relay"].toBool()},
-                          {"AccessMode", accessModeToString(accessMode())}};
+    QJsonObject cmd{{"Op", "start"},
+                    {"ID", accountDeviceId()},
+                    {"Hub", profile["hub"]},
+                    {"Key", encoded(store_.publicKey())},
+                    {"Platform", int(localOS())},
+                    {"AccessToken", profile["accessToken"]},
+                    {"Receive", profile["receiving"].toBool()},
+                    {"Relay", profile["relay"].toBool()},
+                    {"AccessMode", accessModeToString(accessMode())}};
+    applyDirectPortFields(cmd, directPortConfig(), profile["relay"].toBool());
     loggingOut_ = false;
     accountActive_ = true;
     starting_ = true;
@@ -748,6 +878,7 @@ void InternetAccess::launch(const QString &url, const QString &code)
     } else {
         cmd["Code"] = code;
     }
+    applyDirectPortFields(cmd, directPortConfig(), relayOnly());
     if (!p || !send(cmd)) {
         if (p && p == process_) {
             shutdown();
@@ -825,10 +956,15 @@ void InternetAccess::settings()
     }
     const bool account = loggedIn() && (accountActive_ || accountOnline_);
     if (account) {
-        send({{"Op", "settings"}, {"Peers", peers}, {"Receive", accountReceiving()},
-              {"Relay", accountRelay()}, {"AccessMode", accessModeToString(accessMode())}});
+        QJsonObject cmd{{"Op", "settings"}, {"Peers", peers}, {"Receive", accountReceiving()},
+                        {"Relay", accountRelay()}, {"AccessMode", accessModeToString(accessMode())}};
+        applyDirectPortFields(cmd, directPortConfig(), accountRelay());
+        send(cmd);
     } else {
-        send({{"Op", "settings"}, {"Peers", peers}, {"Receive", receiving()}, {"Relay", relayOnly()}});
+        QJsonObject cmd{{"Op", "settings"}, {"Peers", peers}, {"Receive", receiving()},
+                        {"Relay", relayOnly()}};
+        applyDirectPortFields(cmd, directPortConfig(), relayOnly());
+        send(cmd);
     }
 }
 bool InternetAccess::send(const QJsonObject &cmd)
@@ -1324,10 +1460,12 @@ void InternetAccess::connected(const QJsonObject &m)
 {
     const auto key = decoded(m["Key"]), binding = decoded(m["Digest"]);
     const auto path = m["Route"].toString();
+    const bool routeAllowed = path == "relay" ||
+                              ((path == "direct" || path == "direct_port") && !pairing());
     if (transport_ || binding.size() != 32 || key.size() != 32 || m["ID"] != request_.peerId ||
         m["Host"].toBool() != request_.host || m["Kind"] != kind_ ||
         (!request_.peerKey.isEmpty() && key != request_.peerKey) ||
-        (path != "relay" && (path != "direct" || pairing())) ||
+        !routeAllowed ||
         (request_.host && !receiving()))
         return stopCall(true);
     const auto accountDeviceMatch = accountDevice(key);
@@ -1338,7 +1476,9 @@ void InternetAccess::connected(const QJsonObject &m)
         if (!peerOk)
             return stopCall(true);
     }
-    request_.route = path == "direct" ? ConnectionRoute::Direct : ConnectionRoute::Relay;
+    request_.route = path == "relay" ? ConnectionRoute::Relay
+                     : path == "direct_port" ? ConnectionRoute::DirectPort
+                                             : ConnectionRoute::Direct;
     request_.peerKey = key;
     request_.binding = binding;
     request_.platform = m["Platform"].toInt();

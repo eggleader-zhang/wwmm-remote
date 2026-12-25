@@ -17,6 +17,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QNetworkInterface>
+#include <QHostAddress>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
@@ -26,6 +27,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
+#include <QUdpSocket>
 #include <QVBoxLayout>
 #include <QtTest>
 #include <openssl/bio.h>
@@ -71,6 +73,21 @@ QList<LanAddress> loopbackLinks()
     return {loopbackLink()};
 }
 
+// 通过系统分配一个当前空闲的 UDP 端口，供固定端口用例探测与端到端联调使用。
+quint16 freeUdpPort()
+{
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        QUdpSocket probe;
+        if (!probe.bind(QHostAddress::Any, 0, QAbstractSocket::DontShareAddress))
+            continue;
+        const quint16 port = probe.localPort();
+        probe.close();
+        if (port >= 1024)
+            return port;
+    }
+    return 0;
+}
+
 // 内存 mDNS 后端，仅用于把局域网发现结果注入控制中心列表。
 class InternetFakeDns final : public DnsSdBackend
 {
@@ -100,7 +117,7 @@ void resolveLanPeer(Discovery &discovery, InternetFakeDns *bus, const LanAddress
 bool containsAddressLike(const QWidget &root)
 {
     static const QRegularExpression forbidden(QStringLiteral(
-        "(https?://|wss?://|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b|服务器地址|IP ?地址|端口)"));
+        "(https?://|wss?://|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b|服务器地址|IP ?地址|服务器端口)"));
     QStringList texts;
     for (auto *label : root.findChildren<QLabel *>()) {
         texts << label->text() << label->accessibleName() << label->toolTip();
@@ -115,6 +132,38 @@ bool containsAddressLike(const QWidget &root)
         return !text.isEmpty() && forbidden.match(text).hasMatch();
     });
 }
+
+// 共享同一临时目录与内存保险库的测试设备，用于验证固定端口配置跨实例持久化。
+struct ReloadableDevice {
+    QTemporaryDir &dir;
+    QByteArray &vault;
+    DeviceStore store;
+    LanProbe probe;
+    DesktopSession desktop;
+    InternetAccess internet;
+    ReloadableDevice(QTemporaryDir &directory, QByteArray &storage)
+        : dir(directory), vault(storage),
+          store(directory.path(), {
+              [this](QByteArray &value, QString &) {
+                  value = vault;
+                  return true;
+              },
+              [this](const QByteArray &value, QString &) {
+                  vault = value;
+                  return true;
+              }}),
+          probe([] { return QList<LanAddress>{}; }, 0),
+          desktop(probe, store, [](QString &) { return true; }, nullptr,
+                  [] { return VideoCodecCapabilities{}; }),
+          internet(store, desktop)
+    {
+        QString error;
+        if (!store.open(error))
+            qFatal("本地设备创建失败");
+        QObject::connect(&internet, &InternetAccess::notice, &internet,
+                         [](const QString &s) { qInfo() << s; });
+    }
+};
 
 
 // 使用项目自带的 BoringSSL 完成最小 HTTPS GET，按测试根 CA 与 IP 校验真实 TLS 1.3。
@@ -320,6 +369,83 @@ private slots:
             QVERIFY(InternetAccess::origin(v).isEmpty());
         QCOMPARE(InternetAccess::formatId("003100456789"), "003 100 456 789");
         QVERIFY(!a.internet.dial(QByteArray(32, 'x'), true));
+    }
+
+    void directPortConfigPersistence()
+    {
+        QTemporaryDir dir;
+        QByteArray vault;
+        const auto cleaned = DirectPortConfig{true, 52184, 52185, QStringLiteral("example.com")};
+        {
+            ReloadableDevice d(dir, vault);
+            QVERIFY(d.internet.directPortConfig() == DirectPortConfig{});
+            QVERIFY(d.internet.setDirectPortConfig({true, 52184, 52185, QStringLiteral("  example.com  ")}));
+            QVERIFY(d.internet.directPortConfig() == cleaned);
+            const auto object = d.store.accountProfile().value("directPort").toObject();
+            QCOMPARE(object.value("enabled").toBool(), true);
+            QCOMPARE(object.value("publicPort").toInt(), 52184);
+            QCOMPARE(object.value("localPort").toInt(), 52185);
+            QCOMPARE(object.value("publicHost").toString(), QStringLiteral("example.com"));
+            // 校验边界：启用时端口为 0、端口低于 1024、本地端口非法、公网地址含空白/控制字符/超长均拒绝。
+            const auto rejected = [&](const DirectPortConfig &bad) {
+                QSignalSpy notices(&d.internet, &InternetAccess::notice);
+                return !d.internet.setDirectPortConfig(bad) && notices.count() == 1;
+            };
+            QVERIFY(rejected({true, 0, 0, {}}));
+            QVERIFY(rejected({true, 80, 0, {}}));
+            QVERIFY(rejected({false, 80, 0, {}}));
+            QVERIFY(rejected({true, 52184, 80, {}}));
+            QVERIFY(rejected({true, 52184, 0, QStringLiteral("bad host")}));
+            QVERIFY(rejected({true, 52184, 0, QStringLiteral("bad\x01host")}));
+            QVERIFY(rejected({true, 52184, 0, QString(254, u'a')}));
+            QVERIFY(d.internet.setDirectPortConfig({true, 52184, 0, QString(253, u'a')}));
+            QVERIFY(d.internet.setDirectPortConfig(cleaned));
+        }
+        // 重新打开同一保险库，验证配置已持久化并正确回读。
+        {
+            ReloadableDevice d(dir, vault);
+            QVERIFY(d.internet.directPortConfig() == cleaned);
+            // 自建公网模式（internet 启用且未登录账号）优先读取 internet profile。
+            const DirectPortConfig legacy{true, 53000, 0, QStringLiteral("legacy.example.com")};
+            auto internetProfile = d.store.internetProfile();
+            internetProfile["enabled"] = true;
+            internetProfile["directPort"] = QJsonObject{{"enabled", true}, {"publicPort", 53000},
+                                                        {"localPort", 0}, {"publicHost", "legacy.example.com"}};
+            QString error;
+            QVERIFY(d.store.saveInternetProfile(internetProfile, error));
+            QVERIFY(d.internet.directPortConfig() == legacy);
+            // 关闭自建公网模式后优先账号 profile。
+            internetProfile["enabled"] = false;
+            QVERIFY(d.store.saveInternetProfile(internetProfile, error));
+            QVERIFY(d.internet.directPortConfig() == cleaned);
+            // 账号 profile 缺少 directPort 时回退 internet profile。
+            auto accountProfile = d.store.accountProfile();
+            accountProfile.remove("directPort");
+            QVERIFY(d.store.saveAccountProfile(accountProfile, error));
+            QVERIFY(d.internet.directPortConfig() == legacy);
+        }
+    }
+
+    void localUdpPortProbe()
+    {
+        const quint16 port = freeUdpPort();
+        QVERIFY(port >= 1024);
+        QString error = QStringLiteral("stale");
+        QVERIFY(InternetAccess::testLocalUdpPort(port, &error));
+        QVERIFY(error.isEmpty());
+        QUdpSocket holder;
+        QVERIFY(holder.bind(QHostAddress::Any, port, QAbstractSocket::DontShareAddress));
+        error.clear();
+        QVERIFY(!InternetAccess::testLocalUdpPort(port, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(error.contains(QStringLiteral("占用")));
+        holder.close();
+        error.clear();
+        QVERIFY(InternetAccess::testLocalUdpPort(port, &error));
+        QVERIFY(!InternetAccess::testLocalUdpPort(0, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!InternetAccess::testLocalUdpPort(80, &error));
+        QVERIFY(!error.isEmpty());
     }
 
     void interfaceStates_data()
@@ -604,7 +730,88 @@ private slots:
         directRoute->click();
         QTRY_VERIFY(!net->relayOnly());
         QVERIFY(directRoute->isChecked() && !relayRoute->isChecked());
-        popup->close();
+
+        // 本机公网直连端口入口与状态摘要：未启用 / 仅中继 / UDP 端口。
+        auto *directPortButton = popup->findChild<QPushButton *>("accountDirectPortButton");
+        auto *directPortValue = popup->findChild<QLabel *>("accountDirectPortValue");
+        QVERIFY(directPortButton && directPortValue);
+        QCOMPARE(directPortButton->text(), QStringLiteral("公网直连端口…"));
+        QCOMPARE(directPortValue->text(), QStringLiteral("未启用 ▸"));
+        relayRoute->click();
+        QTRY_VERIFY(net->relayOnly());
+        QTRY_COMPARE(directPortValue->text(), QStringLiteral("仅中继"));
+        directRoute->click();
+        QTRY_VERIFY(!net->relayOnly());
+        QTRY_COMPARE(directPortValue->text(), QStringLiteral("未启用 ▸"));
+        QVERIFY(net->setDirectPortConfig(DirectPortConfig{true, 52184, 0, {}}));
+        QTRY_COMPARE(directPortValue->text(), QStringLiteral("UDP 52184 ▸"));
+
+        // 点击入口关闭菜单并打开固定端口设置弹窗，验证控件、检测、校验与保存。
+        directPortButton->click();
+        QTRY_VERIFY(!popup->isVisible());
+        auto *directPortDialog = panel.findChild<QDialog *>("accountDirectPortDialog");
+        QVERIFY(directPortDialog);
+        QTRY_VERIFY(directPortDialog->isVisible());
+        QCOMPARE(directPortDialog->width(), 440);
+        auto *enableSwitch = directPortDialog->findChild<QCheckBox *>("directPortEnableSwitch");
+        auto *statusBadge = directPortDialog->findChild<QLabel *>("directPortStatusBadge");
+        auto *publicInput = directPortDialog->findChild<QLineEdit *>("directPortPublicInput");
+        auto *hostInput = directPortDialog->findChild<QLineEdit *>("directPortHostInput");
+        auto *localInput = directPortDialog->findChild<QLineEdit *>("directPortLocalInput");
+        auto *routerHint = directPortDialog->findChild<QLabel *>("directPortRouterHint");
+        auto *testButton = directPortDialog->findChild<QPushButton *>("directPortTestButton");
+        auto *saveButton = directPortDialog->findChild<QPushButton *>("directPortSaveButton");
+        auto *relayNotice = directPortDialog->findChild<QLabel *>("directPortRelayNotice");
+        QVERIFY(enableSwitch && statusBadge && publicInput && hostInput && localInput);
+        QVERIFY(routerHint && testButton && saveButton && relayNotice);
+        QVERIFY(enableSwitch->isChecked());
+        QCOMPARE(publicInput->text(), QStringLiteral("52184"));
+        QVERIFY2(!relayNotice->isVisible(), "优先 P2P 直连时不应显示仅中继提示条");
+        // 仅中继提示条随策略切换显隐。
+        net->setAccountRelayOnly(true);
+        QTRY_VERIFY(relayNotice->isVisible());
+        net->setAccountRelayOnly(false);
+        QTRY_VERIFY(!relayNotice->isVisible());
+        // 禁用态联动：关闭开关后输入框与检测按钮全部置灰，重新开启时恢复。
+        enableSwitch->setChecked(false);
+        QVERIFY(!publicInput->isEnabled() && !localInput->isEnabled() && !hostInput->isEnabled());
+        QVERIFY(!testButton->isEnabled());
+        publicInput->clear();
+        enableSwitch->setChecked(true);
+        QVERIFY(publicInput->isEnabled() && localInput->isEnabled() && hostInput->isEnabled());
+        QVERIFY(testButton->isEnabled());
+        QCOMPARE(publicInput->text(), QStringLiteral("52184"));
+        // 路由器提示随公网端口与本地端口实时更新。
+        const quint16 probePort = freeUdpPort();
+        QVERIFY(probePort >= 1024);
+        publicInput->setText(QString::number(probePort));
+        QTRY_VERIFY(routerHint->text().contains(QString::number(probePort)));
+        const auto localHintPort = probePort == 52185 ? QStringLiteral("52186") : QStringLiteral("52185");
+        localInput->setText(localHintPort);
+        QTRY_VERIFY(routerHint->text().contains(localHintPort));
+        localInput->clear();
+        QTRY_VERIFY(routerHint->text().contains(localHintPort) == false);
+        // 非法端口与非法公网地址阻止保存且弹窗保持打开。
+        publicInput->setText(QStringLiteral("80"));
+        saveButton->click();
+        QVERIFY(directPortDialog->isVisible());
+        QTRY_VERIFY(statusBadge->text().contains(QStringLiteral("1024–65535")));
+        publicInput->setText(QString::number(probePort));
+        hostInput->setText(QStringLiteral("bad host"));
+        saveButton->click();
+        QVERIFY(directPortDialog->isVisible());
+        hostInput->setText(QStringLiteral("example.com"));
+        // 检测本地端口返回可用并更新状态胶囊。
+        testButton->click();
+        QTRY_VERIFY(statusBadge->text().contains(QStringLiteral("✓ 本地 UDP %1 可用").arg(probePort)));
+        preview(*directPortDialog, "direct-port");
+        saveButton->click();
+        QTRY_VERIFY(!directPortDialog->isVisible());
+        const auto savedConfig = net->directPortConfig();
+        QVERIFY(savedConfig.enabled);
+        QCOMPARE(savedConfig.publicPort, probePort);
+        QCOMPARE(savedConfig.localPort, quint16(0));
+        QCOMPARE(savedConfig.publicHost, QStringLiteral("example.com"));
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
         // 访问验证设置弹窗：三模式切换与立即换码。
@@ -689,6 +896,9 @@ private slots:
         stats.route.route = ConnectionRoute::Relay;
         viewer.setConnectionStats(stats);
         QVERIFY(badge->text().contains(QStringLiteral("互联网 · 加密中继")));
+        stats.route.route = ConnectionRoute::DirectPort;
+        viewer.setConnectionStats(stats);
+        QVERIFY(badge->text().contains(QStringLiteral("互联网 · 固定端口")));
         QVERIFY(!badge->text().contains(QStringLiteral("127.0.0.1")));
         viewer.showInternetInterrupted("直连已中断，正在切换到中继", "已暂停键鼠输入。中继接通后，需要对方重新确认。", true);
         preview(viewer, "recovery");
@@ -986,6 +1196,139 @@ private slots:
         client.disable();
         QVERIFY(!client.online());
         QVERIFY(a.store.peers().contains(second));
+        hub.closeWriteChannel();
+        QVERIFY(hub.waitForFinished(5000));
+    }
+
+    void directPortEndToEnd()
+    {
+        const auto helper = networkTestHelper();
+        QProcess hub;
+        const auto stopHub = qScopeGuard([&] {
+            if (hub.state() != QProcess::NotRunning) {
+                hub.closeWriteChannel();
+                if (!hub.waitForFinished(5000)) {
+                    hub.kill();
+                    hub.waitForFinished(3000);
+                }
+            }
+        });
+        hub.start(helper, {"--hub"});
+        QVERIFY(hub.waitForReadyRead(15000));
+        const auto env = QJsonDocument::fromJson(hub.readLine()).object();
+        QVERIFY(!env["root"].toString().isEmpty());
+        const bool hadCa = qEnvironmentVariableIsSet("WWMM_TEST_CA");
+        const auto oldCa = qgetenv("WWMM_TEST_CA");
+        const auto restoreCa = qScopeGuard([&] {
+            if (hadCa)
+                qputenv("WWMM_TEST_CA", oldCa);
+            else
+                qunsetenv("WWMM_TEST_CA");
+        });
+        qputenv("WWMM_TEST_CA", env["root"].toString().toLatin1());
+        const quint16 fixedPort = freeUdpPort();
+        QVERIFY(fixedPort >= 1024);
+
+        Device a, b;
+        auto &client = a.internet;
+        auto &host = b.internet;
+        client.helper_ = host.helper_ = helper;
+        // 在接入前写入固定端口配置，验证 start/launch 命令会透传 PublicPort/LocalPort/PublicHost。
+        QVERIFY(host.setDirectPortConfig(
+            DirectPortConfig{true, fixedPort, fixedPort, QStringLiteral("127.0.0.1")}));
+        client.enroll(env["url"].toString(), env["a"].toString());
+        host.enroll(env["url"].toString(), env["b"].toString());
+        QTRY_VERIFY_WITH_TIMEOUT(client.online() && host.online(), 15000);
+        host.setPolicy(true, false);
+        host.offer();
+        const auto first = a.store.publicKey(), second = b.store.publicKey();
+        QSignalSpy pairing(&client, &InternetAccess::pairFinished);
+        QTest::qWait(100);
+        client.pair(InternetAccess::formatId(host.id()), host.code());
+        QTRY_COMPARE_WITH_TIMEOUT(pairing.count(), 1, 15000);
+        QVERIFY2(pairing.last().first().toBool(), qPrintable(pairing.last().last().toString()));
+        QTRY_VERIFY(client.available(second));
+        QTRY_VERIFY(host.kind_.isEmpty());
+
+        // 空闲时本机不应常驻监听固定端口。
+        QString error;
+        QVERIFY(InternetAccess::testLocalUdpPort(fixedPort, &error));
+        QWidget window;
+        QMenu menu;
+        QVBoxLayout layout(&window);
+        Discovery discovery(b.probe, b.store.publicKey(), "Host");
+        auto *controls = new DesktopControls(b.desktop, discovery, &menu, &window);
+        layout.addWidget(controls);
+        window.resize(420, 260);
+        window.show();
+
+        QVERIFY(client.dial(second, true, false));
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
+        b.desktop.accept(true);
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 15000);
+        QCOMPARE(a.desktop.route().route, ConnectionRoute::DirectPort);
+        QCOMPARE(b.desktop.route().route, ConnectionRoute::DirectPort);
+        QVERIFY(a.desktop.route().isDirect() && b.desktop.route().isDirect());
+        // 会话期间固定端口确实被网络辅助进程占用。
+        QVERIFY(!InternetAccess::testLocalUdpPort(fixedPort, &error));
+
+        // 查看器顶栏与连接监控浮窗展示固定端口直连路径。
+        DesktopViewer viewer(nullptr, true, true);
+        viewer.resize(960, 600);
+        viewer.show();
+        auto *badge = viewer.findChild<QLabel *>("internetRoute");
+        auto *statsAction = viewer.findChild<QAction *>("toggleStatsOverlay");
+        auto *overlay = viewer.findChild<QWidget *>("statsOverlay");
+        QVERIFY(badge && statsAction && overlay);
+        statsAction->setChecked(true);
+        viewer.setConnectionStats(a.desktop.connectionStats());
+        QTRY_VERIFY_WITH_TIMEOUT(badge->isVisible() &&
+                                     badge->text().contains(QStringLiteral("互联网 · 固定端口")), 5000);
+        auto overlayHasPath = [&] {
+            for (auto *label : overlay->findChildren<QLabel *>())
+                if (label->text().contains(QStringLiteral("互联网 · 固定端口直连")))
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(overlayHasPath(), 5000);
+
+        // 被控端授权/共享状态栏与顶部隐私栏展示固定端口直连。
+        auto controlsHasText = [&](const QString &text) {
+            for (auto *label : controls->findChildren<QLabel *>())
+                if (label->text().contains(text))
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(controlsHasText(QStringLiteral("互联网 · 固定端口直连")), 5000);
+        bool privacyFound = false;
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            if (widget->objectName() != QStringLiteral("hostPrivacyBar"))
+                continue;
+            auto *route = widget->findChild<QLabel *>("hostPrivacyRoute");
+            if (route && route->text() == QStringLiteral("固定端口直连"))
+                privacyFound = true;
+        }
+        QVERIFY(privacyFound);
+
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.kind_.isEmpty() && host.kind_.isEmpty(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(InternetAccess::testLocalUdpPort(fixedPort, &error), 5000);
+
+        // 关闭固定端口后 settings 必须清零 Go 侧配置，下一次连接回退普通直连且不占用固定端口。
+        QVERIFY(host.setDirectPortConfig(DirectPortConfig{}));
+        QVERIFY(client.dial(second, true, false));
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
+        b.desktop.accept();
+        QTRY_COMPARE_WITH_TIMEOUT(a.desktop.state(), DesktopSession::Viewing, 15000);
+        QCOMPARE(a.desktop.route().route, ConnectionRoute::Direct);
+        QCOMPARE(b.desktop.route().route, ConnectionRoute::Direct);
+        QVERIFY(InternetAccess::testLocalUdpPort(fixedPort, &error));
+        a.desktop.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Idle, 10000);
+        delete controls;
+        client.disable();
+        QVERIFY(!client.online());
         hub.closeWriteChannel();
         QVERIFY(hub.waitForFinished(5000));
     }

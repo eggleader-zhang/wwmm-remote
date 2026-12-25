@@ -558,7 +558,7 @@ bool DesktopSession::attachInternet(SessionTransport *transport)
         info.host != host_ || info.peerId != route_.peerId || info.service != route_.service ||
         (info.platform < int(DesktopOS::macOS) || info.platform > int(DesktopOS::android)) ||
         info.binding.size() != 32 ||
-        (info.route != ConnectionRoute::Direct && info.route != ConnectionRoute::Relay))
+        (!info.isDirect() && info.route != ConnectionRoute::Relay))
         return false;
     auto *stream = transport->openControl();
     if (!stream)
@@ -1362,7 +1362,7 @@ void DesktopSession::check()
     }
     const bool screenTransition = hostScreenLocked_ || signInDisplay_ ||
                                   (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
-    const bool checkDirect = route_.route == ConnectionRoute::Direct && !screenTransition &&
+    const bool checkDirect = route_.isDirect() && !screenTransition &&
                              (state_ == Viewing || state_ == Sharing);
     if (lastSeen_.elapsed() > (checkDirect ? 3000 : heartbeatTimeoutMs(interactive_, probe_.scope(), screenTransition)))
         return interrupt(internet() ? tr("公网桌面连接已超时。") : tr("局域网桌面连接已超时。"));
@@ -1432,7 +1432,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     const bool fallbackControl = interactive_;
     localFallback_ = false;
     const auto closingRoute = route_;
-    const bool recover = resume && state_ == Viewing && route_.route == ConnectionRoute::Direct;
+    const bool recover = resume && state_ == Viewing && route_.isDirect();
     const auto noticeText = reason.isEmpty() ? tr("本次桌面会话已结束。") : reason;
     QByteArray last = transportLost && adaptive_ ? "D" : (state_ == Requested && reason.isEmpty() ? "N" : "X");
     auto *channel = std::exchange(control_, nullptr);

@@ -35,6 +35,12 @@ type Command struct {
 	DeviceID     string `json:"DeviceID,omitempty"`
 	AccessMode   string `json:"AccessMode,omitempty"`
 	Receiving    *bool  `json:"Receiving,omitempty"`
+
+	// 本机固定公网 UDP 端口直连配置；沿用既有首字母大写 JSON 命名风格并省略空值。
+	// PublicPort 为对外宣告的公网端口，LocalPort 为 0 时与本机端口一致，PublicHost 留空时自动从 STUN 获取。
+	PublicPort int    `json:"PublicPort,omitempty"`
+	LocalPort  int    `json:"LocalPort,omitempty"`
+	PublicHost string `json:"PublicHost,omitempty"`
 }
 type Event struct {
 	Op, Hub, ID, SID, Kind, Message, Route string

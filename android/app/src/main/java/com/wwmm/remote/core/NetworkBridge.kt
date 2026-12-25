@@ -77,7 +77,11 @@ data class ConnectedCall(
     val kind: String,
     val binding: ByteArray
 ) {
+    /** 是否通过互联网加密中继传输。 */
     val isRelay: Boolean get() = route == "relay"
+
+    /** 是否通过主机固定公网 UDP 端口直连（Go 侧 Route == "direct_port"）。 */
+    val isDirectPort: Boolean get() = route == "direct_port"
 }
 
 sealed interface NetworkEvent {
@@ -153,6 +157,10 @@ class NetworkBridge(
             SecureRandom().nextBytes(bytes)
             return bytes.toHexLower()
         }
+
+        /** 校验 Go connected 事件允许的路由白名单：P2P 直连、固定端口直连与加密中继。 */
+        internal fun isValidRoute(route: String): Boolean =
+            route == "direct" || route == "direct_port" || route == "relay"
     }
 
     private val helperFile = File(context.applicationInfo.nativeLibraryDir, "libwwmm_network.so")
@@ -636,7 +644,7 @@ class NetworkBridge(
         val platform = message.intVal("Platform") ?: 0
         val host = message.boolVal("Host") == true
         if (key == null || key.size != 32 || binding == null || binding.size != 32 ||
-            (route != "direct" && route != "relay") || sid.length != 32
+            !isValidRoute(route) || sid.length != 32
         ) {
             deliverCallEvent(CallEnded(sid, "identity"))
             return

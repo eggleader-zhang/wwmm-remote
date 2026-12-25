@@ -96,6 +96,7 @@ enum class VideoFormat(val wireValue: Byte, val codec: VideoCodec, val chroma: V
 /** 连接路径类型及界面文案（禁止包含任何服务器地址/端口）。 */
 enum class ConnectionRouteKind(val label: String) {
     LAN_DIRECT("局域网直连"),
+    INTERNET_DIRECT_PORT("互联网 · 固定端口直连"),
     INTERNET_P2P("互联网 · P2P 直连"),
     INTERNET_RELAY("互联网 · 加密中继")
 }

@@ -168,12 +168,13 @@ fun AccessModeBadge(mode: String, modifier: Modifier = Modifier) {
     WwmmBadge(text = label, background = bg, foreground = fg, modifier = modifier)
 }
 
-/** 连接路径徽标（三类颜色严格对应主题 Token）。 */
+/** 连接路径徽标（四类颜色严格对应主题 Token，固定端口直连沿用蓝色直连主题）。 */
 @Composable
 fun RouteKindBadge(kind: ConnectionRouteKind, modifier: Modifier = Modifier) {
     val colors = LocalWwmmColors.current
     val (bg, fg) = when (kind) {
         ConnectionRouteKind.LAN_DIRECT -> colors.lanBadgeBg to colors.lanBadgeFg
+        ConnectionRouteKind.INTERNET_DIRECT_PORT -> colors.p2pBadgeBg to colors.p2pBadgeFg
         ConnectionRouteKind.INTERNET_P2P -> colors.p2pBadgeBg to colors.p2pBadgeFg
         ConnectionRouteKind.INTERNET_RELAY -> colors.relayBadgeBg to colors.relayBadgeFg
     }

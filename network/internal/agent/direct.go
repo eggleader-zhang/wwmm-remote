@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,35 @@ var reserved = func() []netip.Prefix {
 	}
 	return result
 }()
+
+// staticPortFoundation 是本机固定公网端口候选的统一 foundation 标识，用于双端精准识别路径类型。
+const staticPortFoundation = "wwmmport"
+
+// staticPortPriority 高于常规 host 候选（最高优先级 2130706431），确保固定端口候选优先被尝试。
+const staticPortPriority = "2130706431"
+
+// directPortConfig 保存单次直连会话使用的固定端口配置快照，避免与主事件循环的 settings 更新产生竞争。
+type directPortConfig struct {
+	publicPort int
+	localPort  int
+	publicHost string
+}
+
+// directPortConfig 返回当前有效的固定端口配置；仅中继模式或未配置合法公网端口时返回零值。
+func (a *Client) directPortConfig() directPortConfig {
+	if a == nil || a.config.Relay {
+		return directPortConfig{}
+	}
+	port := cleanPort(a.config.PublicPort)
+	if port == 0 {
+		return directPortConfig{}
+	}
+	return directPortConfig{
+		publicPort: port,
+		localPort:  cleanPort(a.config.LocalPort),
+		publicHost: cleanPublicHost(a.config.PublicHost),
+	}
+}
 
 func public(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
@@ -46,7 +77,13 @@ func description(raw string, local bool) string {
 	for _, line := range strings.Split(raw, "\r\n") {
 		if strings.HasPrefix(line, "a=candidate:") {
 			f := strings.Fields(line)
-			if len(f) < 8 || !strings.EqualFold(f[2], "udp") || f[6] != "typ" || (f[7] != "host" && f[7] != "srflx") || (!local && !public(net.ParseIP(f[4]))) {
+			if len(f) < 8 || len(f[0]) <= len("a=candidate:") || !strings.EqualFold(f[2], "udp") || f[6] != "typ" || (f[7] != "host" && f[7] != "srflx") {
+				continue
+			}
+			ip := net.ParseIP(f[4])
+			port, err := strconv.Atoi(f[5])
+			// 严格校验 IP 与端口范围，避免非法候选或注入内容进入协商 SDP。
+			if ip == nil || err != nil || port < 1 || port > 65535 || (!local && !public(ip)) {
 				continue
 			}
 			line = strings.Join(f[:8], " ")
@@ -73,6 +110,240 @@ func validDescription(raw string, local bool) bool {
 	return true
 }
 
+// usableStaticIP 校验并规范化固定端口候选使用的地址：生产模式仅接受公网单播，离线测试模式额外允许回环地址。
+func usableStaticIP(ip net.IP, local bool) (net.IP, bool) {
+	if ip == nil {
+		return nil, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return nil, false
+	}
+	addr = addr.Unmap()
+	normalized := net.IP(append([]byte(nil), addr.AsSlice()...))
+	if public(normalized) {
+		return normalized, true
+	}
+	if local && addr.IsLoopback() {
+		return normalized, true
+	}
+	return nil, false
+}
+
+// literalLoopback 仅匹配 127.0.0.1 / ::1，用于离线测试时从本机 host 候选回退提取固定端口地址。
+func literalLoopback(ip net.IP) (net.IP, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return nil, false
+	}
+	addr = addr.Unmap()
+	if addr.String() != "127.0.0.1" && addr.String() != "::1" {
+		return nil, false
+	}
+	return net.IP(append([]byte(nil), addr.AsSlice()...)), true
+}
+
+// candidateAddrKey 规范化 IP:Port 键，IPv4 映射地址与 IPv6 压缩格式统一比较。
+func candidateAddrKey(host string, port int) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		addr = addr.Unmap().WithZone("")
+		host = addr.String()
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// resolveStaticIPs 解析自定义公网 IP 或 DDNS 域名，域名查询最多等待 1.2 秒并过滤非法地址。
+func resolveStaticIPs(ctx context.Context, host string, local bool) []net.IP {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if normalized, ok := usableStaticIP(ip, local); ok {
+			return []net.IP{normalized}
+		}
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var result []net.IP
+	for _, item := range addrs {
+		normalized, ok := usableStaticIP(item.IP, local)
+		if !ok {
+			continue
+		}
+		key := normalized.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, normalized)
+	}
+	return result
+}
+
+// extractStaticIPs 从本端已收集的 SDP 候选中提取固定端口要宣告的公网 IP。
+// 生产模式优先使用 srflx 公网地址；离线测试无 srflx 时允许回退到本机 127.0.0.1 / ::1。
+func extractStaticIPs(raw string, local bool) []net.IP {
+	seenSrflx := map[string]struct{}{}
+	seenHost := map[string]struct{}{}
+	var srflx, hosts []net.IP
+	for _, line := range strings.Split(raw, "\r\n") {
+		if !strings.HasPrefix(line, "a=candidate:") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 8 || f[6] != "typ" {
+			continue
+		}
+		ip := net.ParseIP(f[4])
+		if ip == nil {
+			continue
+		}
+		switch f[7] {
+		case "srflx":
+			if normalized, ok := usableStaticIP(ip, local); ok {
+				key := normalized.String()
+				if _, dup := seenSrflx[key]; !dup {
+					seenSrflx[key] = struct{}{}
+					srflx = append(srflx, normalized)
+				}
+			}
+		case "host":
+			if local {
+				if normalized, ok := literalLoopback(ip); ok {
+					key := normalized.String()
+					if _, dup := seenHost[key]; !dup {
+						seenHost[key] = struct{}{}
+						hosts = append(hosts, normalized)
+					}
+				}
+			}
+		}
+	}
+	if len(srflx) != 0 {
+		return srflx
+	}
+	return hosts
+}
+
+// injectStaticCandidates 将最高优先级的固定端口 host 候选插入到 SDP 候选行最前面。
+// 同一 ip:port 若已有 host 候选会被替换，srflx 候选保留且不重复插入同地址。
+func injectStaticCandidates(sdp string, ips []net.IP, publicPort int, local bool) (string, bool) {
+	if publicPort < 1024 || publicPort > 65535 || len(ips) == 0 {
+		return sdp, false
+	}
+	lines := strings.Split(sdp, "\r\n")
+	// 第一步：移除旧的 wwmmport 注入行，保证重复注入幂等。
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "a=candidate:") {
+			f := strings.Fields(line)
+			if len(f) >= 8 && strings.HasPrefix(f[0], "a=candidate:") {
+				if strings.TrimPrefix(f[0], "a=candidate:") == staticPortFoundation {
+					continue
+				}
+			}
+		}
+		kept = append(kept, line)
+	}
+	var injectedLines []string
+	injectedKeys := map[string]struct{}{}
+	for _, ip := range ips {
+		normalized, ok := usableStaticIP(ip, local)
+		if !ok {
+			continue
+		}
+		key := candidateAddrKey(normalized.String(), publicPort)
+		if _, dup := injectedKeys[key]; dup {
+			continue
+		}
+		// 即使已有同 ip:port 的 srflx/host 候选（如同端口静态 SNAT 映射），也必须注入 wwmmport 行，
+		// 否则本端 injected 为 false、对端收不到固定端口候选，双端将无法识别为 direct_port。
+		injectedKeys[key] = struct{}{}
+		injectedLines = append(injectedLines, "a=candidate:"+staticPortFoundation+" 1 udp "+staticPortPriority+" "+
+			normalized.String()+" "+strconv.Itoa(publicPort)+" typ host")
+	}
+	if len(injectedLines) == 0 {
+		return sdp, false
+	}
+	// 第二步：移除与注入行同 ip:port 的原有候选（host/srflx 均替换），避免重复同时保留其他端口 srflx 兜底。
+	out := make([]string, 0, len(kept)+len(injectedLines))
+	for _, line := range kept {
+		if strings.HasPrefix(line, "a=candidate:") {
+			f := strings.Fields(line)
+			if len(f) >= 8 {
+				if port, err := strconv.Atoi(f[5]); err == nil {
+					key := candidateAddrKey(f[4], port)
+					if _, replace := injectedKeys[key]; replace {
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	insertAt := len(out)
+	for i, line := range out {
+		if strings.HasPrefix(line, "a=candidate:") {
+			insertAt = i
+			break
+		}
+	}
+	if insertAt == len(out) && len(out) > 0 && out[len(out)-1] == "" {
+		insertAt--
+	}
+	result := make([]string, 0, len(out)+len(injectedLines))
+	result = append(result, out[:insertAt]...)
+	result = append(result, injectedLines...)
+	result = append(result, out[insertAt:]...)
+	return strings.Join(result, "\r\n"), true
+}
+
+// staticCandidateKeys 解析 SDP 中所有 foundation == wwmmport 的规范化 ip:port 集合。
+func staticCandidateKeys(sdp string) map[string]struct{} {
+	result := map[string]struct{}{}
+	for _, line := range strings.Split(sdp, "\r\n") {
+		if !strings.HasPrefix(line, "a=candidate:") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 8 || strings.TrimPrefix(f[0], "a=candidate:") != staticPortFoundation {
+			continue
+		}
+		if !strings.EqualFold(f[2], "udp") || f[6] != "typ" || (f[7] != "host" && f[7] != "srflx") {
+			continue
+		}
+		if net.ParseIP(f[4]) == nil {
+			continue
+		}
+		port, err := strconv.Atoi(f[5])
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		result[candidateAddrKey(f[4], port)] = struct{}{}
+	}
+	return result
+}
+
+// closeDirectPort 可靠关闭固定端口复用器与底层 UDP 连接，重复调用安全。
+func closeDirectPort(udpMux ice.UDPMux, udpConn *net.UDPConn) {
+	if udpMux != nil {
+		_ = udpMux.Close()
+	}
+	if udpConn != nil {
+		_ = udpConn.Close()
+	}
+}
+
 type directLink struct {
 	pc     *rtc.PeerConnection
 	call   *call
@@ -81,9 +352,22 @@ type directLink struct {
 	once   sync.Once
 	remote sync.Once
 	local  bool
+
+	// 固定端口配置快照与资源句柄；仅在构造时写入，关闭时只读，避免并发数据竞争。
+	port      directPortConfig
+	udpConn   *net.UDPConn
+	udpMux    ice.UDPMux
+	boundPort int
+
+	// 路径识别状态：本端是否实际注入固定端口候选、是否命中固定端口直连，以及远端 wwmmport 地址集合。
+	injected   atomic.Bool
+	staticPort atomic.Bool
+	remoteMu   sync.RWMutex
+	remoteKey  map[string]struct{}
 }
 
 func newDirect(c *call, stun string, local bool) (*directLink, error) {
+	port := c.a.directPortConfig()
 	var settings rtc.SettingEngine
 	settings.SetNetworkTypes([]rtc.NetworkType{rtc.NetworkTypeUDP4, rtc.NetworkTypeUDP6})
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
@@ -98,15 +382,42 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 	} else {
 		settings.SetRemoteIPFilter(public)
 	}
+	// 仅在会话建立时按需绑定本机固定 UDP 端口；端口被占用或权限不足时优雅降级为随机端口打洞。
+	var udpConn *net.UDPConn
+	var udpMux ice.UDPMux
+	if port.publicPort != 0 {
+		listenPort := port.localPort
+		if listenPort == 0 {
+			listenPort = port.publicPort
+		}
+		if conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: listenPort}); err == nil {
+			udpConn = conn
+			udpMux = rtc.NewICEUDPMux(nil, udpConn)
+			settings.SetICEUDPMux(udpMux)
+		} else {
+			port = directPortConfig{}
+		}
+	}
 	cfg := rtc.Configuration{}
 	if stun != "" && !local {
 		cfg.ICEServers = []rtc.ICEServer{{URLs: []string{stun}}}
 	}
 	pc, err := rtc.NewAPI(rtc.WithSettingEngine(settings)).NewPeerConnection(cfg)
 	if err != nil {
+		closeDirectPort(udpMux, udpConn)
 		return nil, err
 	}
-	d := &directLink{pc: pc, call: c, local: local}
+	d := &directLink{pc: pc, call: c, local: local, port: port, udpConn: udpConn, udpMux: udpMux}
+	if udpConn != nil {
+		listenPort := port.localPort
+		if listenPort == 0 {
+			listenPort = port.publicPort
+		}
+		if addr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && addr.Port > 0 {
+			listenPort = addr.Port
+		}
+		d.boundPort = listenPort
+	}
 	pc.OnConnectionStateChange(func(s rtc.PeerConnectionState) {
 		if s == rtc.PeerConnectionStateFailed || s == rtc.PeerConnectionStateDisconnected {
 			c.report("iceFailed", "")
@@ -123,6 +434,7 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 		dc, e := pc.CreateDataChannel([]string{"", "control", "data", "media"}[k], init)
 		if e != nil {
 			pc.Close()
+			closeDirectPort(udpMux, udpConn)
 			return nil, e
 		}
 		d.dc[k] = dc
@@ -136,7 +448,19 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 					c.report("iceFailed", "")
 					return
 				}
-				c.report("direct", "")
+				// 远端命中我方 wwmmport 候选，或本端固定端口注入成功且选中本机 host 候选端口，
+				// 均说明本轮实际经由固定公网端口直连。
+				static := d.remoteHit(pair.Remote.Address, int(pair.Remote.Port))
+				if !static && d.injected.Load() && d.boundPort != 0 &&
+					int(pair.Local.Port) == d.boundPort && pair.Local.Typ == rtc.ICECandidateTypeHost {
+					static = true
+				}
+				if static {
+					d.staticPort.Store(true)
+					c.report("direct_port", "")
+				} else {
+					c.report("direct", "")
+				}
 			}
 		})
 		dc.OnClose(func() {
@@ -167,9 +491,33 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 	go func() { <-c.ctx.Done(); d.close() }()
 	return d, nil
 }
-func (d *directLink) close() { d.once.Do(func() { go d.pc.Close() }) }
+func (d *directLink) close() {
+	d.once.Do(func() {
+		// 先同步释放固定端口复用器与底层 UDP 连接，确保会话结束后端口立即可被重新绑定。
+		closeDirectPort(d.udpMux, d.udpConn)
+		go d.pc.Close()
+	})
+}
+
+// setRemoteStatic 记录对端 SDP 中所有 wwmmport 候选地址，供选中候选对后识别路径类型。
+func (d *directLink) setRemoteStatic(sdp string) {
+	keys := staticCandidateKeys(sdp)
+	d.remoteMu.Lock()
+	d.remoteKey = keys
+	d.remoteMu.Unlock()
+}
+
+// remoteHit 判断远端候选地址是否命中对端宣告的 wwmmport 候选集合。
+func (d *directLink) remoteHit(host string, port int) bool {
+	key := candidateAddrKey(host, port)
+	d.remoteMu.RLock()
+	_, ok := d.remoteKey[key]
+	d.remoteMu.RUnlock()
+	return ok
+}
 func (d *directLink) accept(s string) {
 	d.remote.Do(func() {
+		d.setRemoteStatic(s)
 		if d.pc.SetRemoteDescription(rtc.SessionDescription{Type: rtc.SDPTypeAnswer, SDP: s}) != nil {
 			d.call.report("iceFailed", "")
 		}
@@ -180,7 +528,10 @@ func (d *directLink) describe(offer string) {
 		d.generate("")
 		return
 	}
-	d.remote.Do(func() { d.generate(offer) })
+	d.remote.Do(func() {
+		d.setRemoteStatic(offer)
+		d.generate(offer)
+	})
 }
 func (d *directLink) generate(offer string) {
 	pc := d.pc
@@ -211,9 +562,23 @@ func (d *directLink) generate(offer string) {
 		return
 	}
 	s := description(v.SDP, d.local)
+	injected := false
+	if d.udpConn != nil && d.port.publicPort != 0 {
+		var ips []net.IP
+		if d.port.publicHost != "" {
+			ips = resolveStaticIPs(d.call.ctx, d.port.publicHost, d.local)
+		} else {
+			ips = extractStaticIPs(v.SDP, d.local)
+		}
+		// 注入最高优先级固定端口候选的同时保留原有 srflx 候选，映射失效时可同轮自动回退到常规打洞。
+		s, injected = injectStaticCandidates(s, ips, d.port.publicPort, d.local)
+	}
 	if !validDescription(s, d.local) || !strings.Contains(s, "a=candidate:") {
 		d.call.report("iceFailed", "")
 		return
+	}
+	if injected {
+		d.injected.Store(true)
 	}
 	d.call.report(op, s)
 }

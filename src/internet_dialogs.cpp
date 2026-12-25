@@ -12,6 +12,7 @@
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QIntValidator>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -23,6 +24,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyleHints>
@@ -1218,6 +1220,452 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// 账号 · 08b：本机固定公网直连端口设置
+// ---------------------------------------------------------------------------
+class AccountDirectPortDialog final : public Dialog {
+public:
+    AccountDirectPortDialog(QWidget *owner, InternetAccess &access)
+        : Dialog(owner, Width::Standard, tr("本机公网直连端口")), access_(access)
+    {
+        setObjectName("accountDirectPortDialog");
+        setAttribute(Qt::WA_DeleteOnClose);
+        setHeader(Icon::None, tr("本机公网直连端口"));
+        const auto config = access_.directPortConfig();
+
+        // 仅用中继模式提示：仅在当前处于仅中继策略时显示。
+        relayNotice_ = addBodyNote(tr("当前已开启「仅用加密中继」，切换为「优先 P2P 直连」后此端口生效。"),
+                                   Text::Primary, Qt::AlignLeft | Qt::AlignVCenter);
+        relayNotice_->setObjectName("directPortRelayNotice");
+        relayNotice_->setWordWrap(true);
+        relayNotice_->setVisible(access_.relayOnly());
+
+        // 顶部启用开关卡片
+        auto *enableLayout = addCard(QMargins(14, 12, 14, 12), 4);
+        auto *enableSurface = enableLayout->parentWidget();
+        enableSurface->setObjectName("directPortEnableCard");
+        auto *enableRow = new QHBoxLayout;
+        enableRow->setSpacing(10);
+        auto *enableText = new QVBoxLayout;
+        enableText->setSpacing(3);
+        auto *enableTitle = Dialog::makeLabel(enableSurface, tr("启用本机固定公网直连端口"), Text::Primary);
+        enableTitle->setObjectName("directPortEnableTitle");
+        auto titleFont = enableTitle->font();
+        titleFont.setPixelSize(13);
+        titleFont.setWeight(QFont::DemiBold);
+        enableTitle->setFont(titleFont);
+        auto *enableSubtitle = Dialog::makeLabel(
+            enableSurface, tr("适用于 UCG Fiber 等对称 NAT，配置 1 条 UDP 转发即可公网直连。"), Text::Secondary);
+        enableSubtitle->setObjectName("directPortEnableSubtitle");
+        enableSubtitle->setWordWrap(true);
+        enableText->addWidget(enableTitle);
+        enableText->addWidget(enableSubtitle);
+        enableRow->addLayout(enableText, 1);
+        enableSwitch_ = new InternetSwitch(enableSurface, QString(), "directPortEnableSwitch");
+        enableSwitch_->setAccessibleName(tr("启用本机固定公网直连端口"));
+        enableSwitch_->setFixedSize(40, 26);
+        enableSwitch_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        enableRow->addWidget(enableSwitch_, 0, Qt::AlignTop);
+        enableLayout->addLayout(enableRow);
+
+        // 基础配置卡片：公网端口、状态胶囊与路由器转发提示
+        auto *basicLayout = addCard(QMargins(14, 12, 14, 12), 8);
+        auto *basicSurface = basicLayout->parentWidget();
+        basicSurface->setObjectName("directPortBasicCard");
+        auto *publicRow = new QHBoxLayout;
+        publicRow->setSpacing(8);
+        auto *publicLabel = Dialog::makeLabel(basicSurface, tr("公网 UDP 端口"), Text::Primary);
+        publicLabel->setObjectName("directPortPublicLabel");
+        statusBadge_ = new QLabel(basicSurface);
+        statusBadge_->setObjectName("directPortStatusBadge");
+        statusBadge_->setAlignment(Qt::AlignCenter);
+        statusBadge_->setTextFormat(Qt::PlainText);
+        statusBadge_->setFixedHeight(20);
+        auto badgeFont = statusBadge_->font();
+        badgeFont.setPixelSize(11);
+        badgeFont.setWeight(QFont::DemiBold);
+        statusBadge_->setFont(badgeFont);
+        publicRow->addWidget(publicLabel);
+        publicRow->addStretch(1);
+        publicRow->addWidget(statusBadge_);
+        basicLayout->addLayout(publicRow);
+
+        publicInput_ = Dialog::makeInput(basicSurface);
+        publicInput_->setObjectName("directPortPublicInput");
+        publicInput_->setAccessibleName(tr("公网 UDP 端口"));
+        publicInput_->setValidator(new QIntValidator(1024, 65535, publicInput_));
+        publicInput_->setMaxLength(5);
+        UnifiedDialog::setMonospaceFont(*publicInput_);
+        publicInput_->setText(config.publicPort >= 1024 ? QString::number(config.publicPort)
+                                                        : QStringLiteral("52184"));
+        basicLayout->addWidget(publicInput_);
+
+        routerHint_ = new QLabel(basicSurface);
+        routerHint_->setObjectName("directPortRouterHint");
+        routerHint_->setWordWrap(true);
+        routerHint_->setTextFormat(Qt::PlainText);
+        basicLayout->addWidget(routerHint_);
+
+        // 高级选项卡片：自定义公网地址 / DDNS 与本地监听端口
+        auto *advancedLayout = addCard(QMargins(14, 12, 14, 12), 8);
+        auto *advancedSurface = advancedLayout->parentWidget();
+        advancedSurface->setObjectName("directPortAdvancedCard");
+        auto *advancedTitle = Dialog::makeLabel(advancedSurface, tr("高级选项（通常留空即可）"), Text::Secondary);
+        advancedTitle->setObjectName("directPortAdvancedTitle");
+        advancedLayout->addWidget(advancedTitle);
+
+        auto *hostLabel = Dialog::makeLabel(advancedSurface, tr("自定义公网地址 / DDNS"), Text::Primary);
+        hostLabel->setObjectName("directPortHostLabel");
+        hostInput_ = Dialog::makeInput(advancedSurface);
+        hostInput_->setObjectName("directPortHostInput");
+        hostInput_->setAccessibleName(tr("自定义公网地址 / DDNS"));
+        hostInput_->setPlaceholderText(tr("留空自动通过 STUN 获取公网 IP"));
+        hostInput_->setMaxLength(253);
+        hostInput_->setText(config.publicHost);
+        advancedLayout->addWidget(hostLabel);
+        advancedLayout->addWidget(hostInput_);
+
+        auto *localLabel = Dialog::makeLabel(advancedSurface, tr("本地监听 UDP 端口"), Text::Primary);
+        localLabel->setObjectName("directPortLocalLabel");
+        localInput_ = Dialog::makeInput(advancedSurface);
+        localInput_->setObjectName("directPortLocalInput");
+        localInput_->setAccessibleName(tr("本地监听 UDP 端口"));
+        localInput_->setValidator(new QIntValidator(1024, 65535, localInput_));
+        localInput_->setMaxLength(5);
+        UnifiedDialog::setMonospaceFont(*localInput_);
+        localInput_->setText(config.localPort ? QString::number(config.localPort) : QString());
+        advancedLayout->addWidget(localLabel);
+        advancedLayout->addWidget(localInput_);
+
+        // 底部安全提示条
+        safetyNote_ = addBodyNote(
+            tr("空闲时本机不监听此端口；仅在受信任设备通过加密信令验证后临时开启单 UDP 通道，断开即关闭。"),
+            Text::Primary, Qt::AlignLeft | Qt::AlignVCenter);
+        safetyNote_->setObjectName("directPortSafetyNote");
+        safetyNote_->setWordWrap(true);
+
+        // 保存校验失败提示
+        errorLabel_ = addBodyNote(QString(), Text::Primary, Qt::AlignLeft | Qt::AlignVCenter);
+        errorLabel_->setObjectName("directPortErrorLabel");
+        errorLabel_->setWordWrap(true);
+        errorLabel_->setVisible(false);
+
+        // 底栏操作：左侧探测，右侧取消与保存
+        testButton_ = addFooterButton(tr("检测本地端口"), Role::Secondary, Side::Left);
+        testButton_->setObjectName("directPortTestButton");
+        auto *cancel = addFooterButton(tr("取消"), Role::Secondary);
+        cancel->setObjectName("directPortCancelButton");
+        saveButton_ = addFooterButton(tr("保存设置"), Role::Primary);
+        saveButton_->setObjectName("directPortSaveButton");
+
+        {
+            const QSignalBlocker block(enableSwitch_);
+            enableSwitch_->setChecked(config.enabled);
+        }
+        connect(enableSwitch_, &QCheckBox::toggled, this, [this](bool checked) {
+            if (checked && publicInput_->text().trimmed().isEmpty())
+                publicInput_->setText(QStringLiteral("52184"));
+            updateEnabledState();
+            updateHint();
+            resetStatus();
+        });
+        connect(publicInput_, &QLineEdit::textChanged, this, [this] {
+            updateHint();
+            resetStatus();
+        });
+        connect(localInput_, &QLineEdit::textChanged, this, [this] {
+            updateHint();
+            resetStatus();
+        });
+        connect(hostInput_, &QLineEdit::textChanged, this, [this] { clearError(); });
+        connect(testButton_, &QPushButton::clicked, this, [this] { testPort(); });
+        connect(saveButton_, &QPushButton::clicked, this, [this] { save(); });
+        connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+        connect(&access_, &InternetAccess::changed, this, [this] {
+            if (!relayNotice_)
+                return;
+            const bool relay = access_.relayOnly();
+            if (relayNotice_->isVisible() != relay) {
+                relayNotice_->setVisible(relay);
+                settleDialogSize(*this, 440);
+            }
+        });
+        connect(this, &Dialog::themeChanged, this, [this] {
+            applyTheme();
+            settleDialogSize(*this, 440);
+        });
+        updateEnabledState();
+        updateHint();
+        resetStatus();
+        applyTheme();
+        settleDialogSize(*this, 440);
+    }
+
+protected:
+    void changeEvent(QEvent *event) override
+    {
+        Dialog::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) {
+            applyTheme();
+            settleDialogSize(*this, 440);
+        }
+    }
+
+private:
+    enum class BadgeTone { Neutral, Success, Warning, Error, Info };
+
+    int parsedPublicPort() const
+    {
+        const auto text = publicInput_->text().trimmed();
+        bool ok = false;
+        const int value = text.toInt(&ok);
+        return ok && value >= 1024 && value <= 65535 ? value : 0;
+    }
+
+    int parsedLocalPort() const
+    {
+        const auto text = localInput_->text().trimmed();
+        if (text.isEmpty())
+            return parsedPublicPort();
+        bool ok = false;
+        const int value = text.toInt(&ok);
+        return ok && value >= 1024 && value <= 65535 ? value : 0;
+    }
+
+    static bool validHost(const QString &host)
+    {
+        if (host.isEmpty())
+            return true;
+        if (host.size() > 253 || host.toUtf8().size() > 253)
+            return false;
+        for (const QChar c : host) {
+            if (c.isSpace() || c.unicode() < 0x20 || c.unicode() == 0x7f)
+                return false;
+        }
+        return true;
+    }
+
+    void updateHint()
+    {
+        if (!routerHint_ || !localInput_)
+            return;
+        const auto publicText = publicInput_->text().trimmed();
+        const auto localText = localInput_->text().trimmed();
+        const auto publicDisplay = publicText.isEmpty() ? QStringLiteral("—") : publicText;
+        const auto localDisplay = localText.isEmpty() ? publicDisplay : localText;
+        routerHint_->setText(
+            tr("路由器转发：将 WAN UDP %1 转发至本机局域网 IP 的 UDP %2。").arg(publicDisplay, localDisplay));
+        localInput_->setPlaceholderText(tr("留空则与公网端口一致 (%1)").arg(publicDisplay));
+    }
+
+    void setBadge(const QString &text, BadgeTone tone)
+    {
+        if (!statusBadge_)
+            return;
+        badgeTone_ = tone;
+        statusBadge_->setText(text);
+        applyBadgeStyle();
+    }
+
+    void applyBadgeStyle()
+    {
+        if (!statusBadge_)
+            return;
+        const auto &c = tokens(dark(this));
+        const char *bg = c.footer;
+        const char *fg = c.secondary;
+        switch (badgeTone_) {
+        case BadgeTone::Success: bg = c.successBg; fg = c.successFg; break;
+        case BadgeTone::Warning: bg = c.warningBg; fg = c.warningFg; break;
+        case BadgeTone::Error: bg = c.errorBg; fg = c.errorFg; break;
+        case BadgeTone::Info: bg = c.infoBg; fg = c.infoFg; break;
+        case BadgeTone::Neutral:
+        default: bg = c.footer; fg = c.secondary; break;
+        }
+        statusBadge_->setStyleSheet(QStringLiteral(
+            "QLabel#directPortStatusBadge{background:%1;color:%2;border-radius:10px;padding:0 8px;"
+            "font-size:11px;font-weight:600;}")
+            .arg(color(bg), color(fg)));
+    }
+
+    void resetStatus()
+    {
+        clearError();
+        if (!enableSwitch_ || !enableSwitch_->isChecked()) {
+            setBadge(tr("未启用"), BadgeTone::Neutral);
+            return;
+        }
+        if (publicInput_->text().trimmed().isEmpty() || parsedPublicPort() == 0 ||
+            (!localInput_->text().trimmed().isEmpty() && parsedLocalPort() == 0)) {
+            setBadge(tr("请输入 1024–65535"), BadgeTone::Error);
+            return;
+        }
+        setBadge(tr("尚未检测本地端口"), BadgeTone::Neutral);
+    }
+
+    void updateEnabledState()
+    {
+        if (!enableSwitch_)
+            return;
+        const bool enabled = enableSwitch_->isChecked();
+        for (auto *input : {publicInput_, localInput_, hostInput_})
+            if (input)
+                input->setEnabled(enabled);
+        if (testButton_)
+            testButton_->setEnabled(enabled);
+        applyTheme();
+        settleDialogSize(*this, 440);
+    }
+
+    void showError(const QString &badgeText, const QString &message)
+    {
+        setBadge(badgeText, BadgeTone::Error);
+        if (errorLabel_) {
+            errorLabel_->setText(message);
+            errorLabel_->setVisible(true);
+            applyTheme();
+        }
+        settleDialogSize(*this, 440);
+    }
+
+    void clearError()
+    {
+        if (errorLabel_ && errorLabel_->isVisible()) {
+            errorLabel_->setText({});
+            errorLabel_->setVisible(false);
+            settleDialogSize(*this, 440);
+        }
+    }
+
+    void testPort()
+    {
+        if (!enableSwitch_->isChecked())
+            return;
+        const int publicPort = parsedPublicPort();
+        const int localPort = parsedLocalPort();
+        if (publicPort == 0 || localPort == 0) {
+            showError(tr("请输入 1024–65535"), tr("端口需在 1024–65535 之间。"));
+            return;
+        }
+        clearError();
+        QString error;
+        if (InternetAccess::testLocalUdpPort(quint16(localPort), &error)) {
+            setBadge(tr("✓ 本地 UDP %1 可用").arg(localPort), BadgeTone::Success);
+            return;
+        }
+        if (error.contains(QStringLiteral("占用")))
+            setBadge(tr("本地端口已被占用"), BadgeTone::Error);
+        else if (error.contains(QStringLiteral("权限")))
+            setBadge(tr("权限不足，无法监听本地端口"), BadgeTone::Error);
+        else
+            setBadge(error.isEmpty() ? tr("本地端口不可用") : error, BadgeTone::Error);
+        if (errorLabel_) {
+            errorLabel_->setText(error);
+            errorLabel_->setVisible(!error.isEmpty());
+            applyTheme();
+            settleDialogSize(*this, 440);
+        }
+    }
+
+    void save()
+    {
+        clearError();
+        const bool enabled = enableSwitch_->isChecked();
+        const auto publicText = publicInput_->text().trimmed();
+        const auto localText = localInput_->text().trimmed();
+        const auto hostText = hostInput_->text().trimmed();
+        DirectPortConfig config;
+        config.enabled = enabled;
+        if (enabled) {
+            const int publicPort = parsedPublicPort();
+            if (publicPort == 0) {
+                showError(tr("请输入 1024–65535"), tr("公网 UDP 端口需在 1024–65535 之间。"));
+                publicInput_->setFocus();
+                return;
+            }
+            const int localPort = localText.isEmpty() ? 0 : parsedLocalPort();
+            if (!localText.isEmpty() && localPort == 0) {
+                showError(tr("请输入 1024–65535"), tr("本地监听 UDP 端口需在 1024–65535 之间。"));
+                localInput_->setFocus();
+                return;
+            }
+            if (!validHost(hostText)) {
+                showError(tr("公网地址格式无效"),
+                          tr("自定义公网地址不能包含空白或控制字符，且长度不超过 253。"));
+                hostInput_->setFocus();
+                return;
+            }
+            config.publicPort = quint16(publicPort);
+            config.localPort = quint16(localPort);
+            config.publicHost = hostText;
+        } else {
+            // 关闭状态不阻塞保存：非法输入退化为未配置，合法输入保留以便下次开启。
+            config.publicPort = quint16(parsedPublicPort());
+            config.localPort = quint16(localText.isEmpty() ? 0 : parsedLocalPort());
+            config.publicHost = validHost(hostText) ? hostText : QString();
+        }
+        if (!access_.setDirectPortConfig(config)) {
+            showError(tr("保存失败"), tr("无法保存固定端口设置，请检查输入后重试。"));
+            return;
+        }
+        accept();
+    }
+
+    void applyTheme()
+    {
+        if (!statusBadge_)
+            return;
+        const auto &c = tokens(dark(this));
+        if (relayNotice_) {
+            relayNotice_->setStyleSheet(QStringLiteral(
+                "QLabel#directPortRelayNotice{background:%1;color:%2;border-radius:7px;padding:8px 10px;}")
+                .arg(color(c.infoBg), color(c.infoFg)));
+        }
+        if (routerHint_) {
+            routerHint_->setStyleSheet(QStringLiteral(
+                "QLabel#directPortRouterHint{background:%1;color:%2;border-radius:7px;padding:8px 10px;}")
+                .arg(color(c.infoBg), color(c.infoFg)));
+        }
+        if (safetyNote_) {
+            safetyNote_->setStyleSheet(QStringLiteral(
+                "QLabel#directPortSafetyNote{background:%1;color:%2;border-radius:7px;padding:8px 10px;}")
+                .arg(color(c.successBg), color(c.successFg)));
+        }
+        if (errorLabel_) {
+            errorLabel_->setStyleSheet(
+                QStringLiteral("QLabel#directPortErrorLabel{color:%1;}").arg(color(c.errorFg)));
+        }
+        const bool enabled = enableSwitch_ && enableSwitch_->isChecked();
+        for (auto *input : {publicInput_, localInput_, hostInput_}) {
+            if (!input)
+                continue;
+            if (enabled)
+                input->setStyleSheet(QString());
+            else
+                input->setStyleSheet(QStringLiteral(
+                    "QLineEdit{background:%1;color:%2;border:1px solid %3;border-radius:7px;padding:0 10px;}")
+                    .arg(color(c.footer), color(c.disabledText), color(c.border)));
+        }
+        if (enableSwitch_)
+            enableSwitch_->update();
+        applyBadgeStyle();
+    }
+
+    InternetAccess &access_;
+    QLabel *relayNotice_ = nullptr;
+    InternetSwitch *enableSwitch_ = nullptr;
+    QLabel *statusBadge_ = nullptr;
+    QLineEdit *publicInput_ = nullptr;
+    QLabel *routerHint_ = nullptr;
+    QLineEdit *hostInput_ = nullptr;
+    QLineEdit *localInput_ = nullptr;
+    QLabel *safetyNote_ = nullptr;
+    QLabel *errorLabel_ = nullptr;
+    QPushButton *testButton_ = nullptr;
+    QPushButton *saveButton_ = nullptr;
+    BadgeTone badgeTone_ = BadgeTone::Neutral;
+};
+
+// ---------------------------------------------------------------------------
 // 账号 · 09 / 09b：访问密码验证弹窗（固定安全密码 / 一次性动态密码）
 // ---------------------------------------------------------------------------
 } // 匿名命名空间
@@ -1689,6 +2137,22 @@ public:
         routeNote_->setText(tr("局域网不通时生效"));
         root->addWidget(routeNote_);
 
+        // 本机固定公网直连端口入口与状态摘要
+        auto *directPortRow = new QHBoxLayout;
+        directPortRow->setSpacing(6);
+        directPortButton_ = new QPushButton(tr("公网直连端口…"), this);
+        directPortButton_->setObjectName("accountDirectPortButton");
+        directPortButton_->setAutoDefault(false);
+        directPortButton_->setCursor(Qt::PointingHandCursor);
+        directPortButton_->setFlat(true);
+        directPortButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        directPortValue_ = new ElidedLabel(this, ElidedLabel::Ink::Secondary);
+        directPortValue_->setObjectName("accountDirectPortValue");
+        directPortValue_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        directPortRow->addWidget(directPortButton_, 1);
+        directPortRow->addWidget(directPortValue_);
+        root->addLayout(directPortRow);
+
         // 底部退出登录
         logoutButton_ = new QPushButton(tr("退出登录"), this);
         logoutButton_->setObjectName("accountLogoutButton");
@@ -1720,6 +2184,11 @@ public:
             QWidget *owner = anchor_.data();
             close();
             openAccountDevicesDialog(owner, access_);
+        });
+        connect(directPortButton_, &QPushButton::clicked, this, [this] {
+            QWidget *owner = anchor_.data();
+            close();
+            openAccountDirectPortDialog(owner, access_);
         });
         connect(copyOneTimeButton_, &QPushButton::clicked, this, [this] {
             ensureOneTimeCode();
@@ -1815,6 +2284,9 @@ private:
             "QPushButton#accountAccessModeButton,QPushButton#accountDevicesButton{"
             "background:transparent;border:none;text-align:left;padding:5px 0;color:%4;font-size:12px;}"
             "QPushButton#accountAccessModeButton:hover,QPushButton#accountDevicesButton:hover{color:%5;}"
+            "QPushButton#accountDirectPortButton{"
+            "background:transparent;border:none;text-align:left;padding:5px 0;color:%4;font-size:12px;}"
+            "QPushButton#accountDirectPortButton:hover{color:%5;}"
             "QFrame#accountRouteRow{background:%6;border:1px solid %2;border-radius:7px;}"
             "QPushButton#accountRouteDirectButton,QPushButton#accountRouteRelayButton{"
             "background:transparent;border:1px solid transparent;border-radius:5px;color:%7;font-size:11px;}"
@@ -1842,6 +2314,8 @@ private:
             modeValue_->update();
         if (devicesCount_)
             devicesCount_->update();
+        if (directPortValue_)
+            directPortValue_->update();
         if (routeNote_)
             routeNote_->update();
         if (onlineText_)
@@ -1911,6 +2385,17 @@ private:
             directRouteButton_->setChecked(!relay);
             relayRouteButton_->setChecked(relay);
         }
+        const auto directPort = access_.directPortConfig();
+        if (relay) {
+            directPortValue_->setText(tr("仅中继"));
+            directPortValue_->setInk(ElidedLabel::Ink::Muted);
+        } else if (directPort.enabled && directPort.publicPort >= 1024) {
+            directPortValue_->setText(tr("UDP %1 ▸").arg(directPort.publicPort));
+            directPortValue_->setInk(ElidedLabel::Ink::Accent);
+        } else {
+            directPortValue_->setText(tr("未启用 ▸"));
+            directPortValue_->setInk(ElidedLabel::Ink::Secondary);
+        }
         const bool quick = logged && access_.accessMode() == AccessMode::OneTimePassword && access_.receiving();
         if (quick && access_.oneTimePassword().isEmpty())
             ensureOneTimeCode();
@@ -1977,6 +2462,8 @@ private:
     QFrame *routeRow_ = nullptr;
     QPushButton *directRouteButton_ = nullptr, *relayRouteButton_ = nullptr;
     ElidedLabel *routeNote_ = nullptr;
+    QPushButton *directPortButton_ = nullptr;
+    ElidedLabel *directPortValue_ = nullptr;
     QPushButton *logoutButton_ = nullptr;
     QTimer *copyFeedback_ = nullptr, *oneTimeTimer_ = nullptr;
     bool updating_ = false, refreshing_ = false, sizing_ = false, theming_ = false;
@@ -2180,6 +2667,26 @@ void openAccountAccessModeDialog(QWidget *parent, InternetAccess &access)
     dialog->activateWindow();
 }
 
+void openAccountDirectPortDialog(QWidget *parent, InternetAccess &access)
+{
+    static QPointer<AccountDirectPortDialog> current;
+    if (current) {
+        if (current->isVisible()) {
+            current->show();
+            current->raise();
+            current->activateWindow();
+            return;
+        }
+        current->deleteLater();
+        current = nullptr;
+    }
+    auto *dialog = new AccountDirectPortDialog(parent, access);
+    current = dialog;
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
 void openAccountDevicesDialog(QWidget *parent, InternetAccess &access)
 {
     static QPointer<AccountDevicesDialog> current;
@@ -2253,7 +2760,9 @@ void showInternetWaiting(QWidget *owner, DesktopSession &session)
     d->setObjectName("internetWaiting");
     d->setHeader(Dialog::Icon::None, session.interactive() ? QObject::tr("等待对方允许控制") : QObject::tr("等待对方允许查看"),
                  QObject::tr("已验证设备身份，正在等待对方确认本次请求。"),
-                 session.route().route == ConnectionRoute::Direct ? QObject::tr("P2P 直连") : QObject::tr("加密中继"));
+                 session.route().route == ConnectionRoute::DirectPort ? QObject::tr("固定端口直连")
+                 : session.route().route == ConnectionRoute::Direct ? QObject::tr("P2P 直连")
+                                                                    : QObject::tr("加密中继"));
     auto *card = d->addCard();
     auto *row = new QHBoxLayout;
     auto *name = Dialog::makeLabel(d);

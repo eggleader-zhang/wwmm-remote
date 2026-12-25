@@ -107,7 +107,8 @@ import kotlin.math.roundToInt
 // ============================ 路径监控胶囊与详情卡片 ============================
 
 /**
- * 左上角三类路径监控胶囊：局域网直连（绿）/ 互联网 P2P 直连（蓝）/ 互联网加密中继（琥珀）。
+ * 左上角四类路径监控胶囊：局域网直连（绿）/ 互联网 P2P 直连与固定端口直连（蓝）/
+ * 互联网加密中继（琥珀）。
  * 指标文本全部经过 [SessionMetrics.sanitized] 脱敏，绝不展示任何 IP、域名或端口。
  */
 @Composable
@@ -121,6 +122,7 @@ fun RouteMonitorPill(
     val safe = stats.sanitized()
     val (bg, fg) = when (safe.routeKind) {
         ConnectionRouteKind.LAN_DIRECT -> colors.lanBadgeBg to colors.lanBadgeFg
+        ConnectionRouteKind.INTERNET_DIRECT_PORT -> colors.p2pBadgeBg to colors.p2pBadgeFg
         ConnectionRouteKind.INTERNET_P2P -> colors.p2pBadgeBg to colors.p2pBadgeFg
         ConnectionRouteKind.INTERNET_RELAY -> colors.relayBadgeBg to colors.relayBadgeFg
     }

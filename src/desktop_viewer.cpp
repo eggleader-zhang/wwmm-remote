@@ -1794,6 +1794,7 @@ class StatsOverlay final : public QWidget {
         if (stats.adaptiveReduced)
             video += tr(" · 自适应降档");
         const auto pathText = !wan ? tr("局域网直连 (LAN)")
+            : stats.route.route == ConnectionRoute::DirectPort ? tr("互联网 · 固定端口直连")
             : stats.route.route == ConnectionRoute::Direct ? tr("互联网 · P2P 直连")
                                                            : tr("互联网 · 加密中继");
         const QStringList lines{
@@ -3214,7 +3215,10 @@ void DesktopViewer::setConnectionStats(const ConnectionStats &stats)
     if (hasConnection && route != ConnectionRoute::Negotiating) {
         QString text;
         NetworkTone tone = NetworkTone::Online;
-        if (route == ConnectionRoute::Direct) {
+        if (route == ConnectionRoute::DirectPort) {
+            text = tr("●  互联网 · 固定端口");
+            tone = NetworkTone::Route;
+        } else if (route == ConnectionRoute::Direct) {
             text = tr("●  互联网 · P2P 直连");
             tone = NetworkTone::Route;
         } else if (route == ConnectionRoute::Relay) {

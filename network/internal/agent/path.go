@@ -26,6 +26,7 @@ type call struct {
 	tickets                         []string
 	link                            *directLink
 	localUp, remoteUp               bool
+	staticPort                      bool
 	outgoing                        [4]chan []byte
 	started                         chan struct{}
 	relay                           [4]*websocket.Conn
@@ -208,10 +209,11 @@ func (a *Client) result(r result) {
 		m := c.message(r.op, r.body)
 		m.Nonce = c.ready.Hash()
 		a.send(m)
-	case "direct":
+	case "direct", "direct_port":
 		if c.committed || !c.trying {
 			return
 		}
+		c.staticPort = r.op == "direct_port"
 		c.localUp = true
 		if c.host {
 			a.send(c.message("direct", c.ready.Hash()))
@@ -251,7 +253,11 @@ func (a *Client) activate(c *call) {
 	c.active = true
 	route := "relay"
 	if c.commit.Direct {
-		route = "direct"
+		if c.staticPort || c.link != nil && c.link.staticPort.Load() {
+			route = "direct_port"
+		} else {
+			route = "direct"
+		}
 		c.link.start()
 	}
 	// 双方在内层 TLS 中再次核对同一份邀请、能力和唯一提交结果。
