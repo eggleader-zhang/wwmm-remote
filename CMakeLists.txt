@@ -160,7 +160,7 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(wwmm_desktop_tests PRIVATE wwmm_widgets Qt6::Test)
     wwmm_qt_test(wwmm_readonly_desktop wwmm_desktop_tests)
-    # 发行构建单独执行关键路径冒烟和公网集成测试，分支 CI 跑完整测试集。
+    # 完整测试集在本地运行，发行构建单独执行关键路径冒烟和公网集成测试。
     wwmm_qt_test(wwmm_ci_smoke wwmm_desktop_tests
              noTrustNoScreen controlConsentAndDelivery windowsMonitorHotplug macDisplayPlan)
     set_tests_properties(wwmm_ci_smoke PROPERTIES TIMEOUT 30)

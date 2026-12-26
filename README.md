@@ -175,6 +175,18 @@ cmake --install build-windows --prefix "$PWD/build-windows/dist"
 & ".\build-windows\dist\bin\WWMM Remote.exe"
 ```
 
+### 本地测试与发布
+
+开发分支和 PR 的测试在本地执行。按上面的平台步骤配置 CMake，并准备好支持 Go 竞态检测的 C 编译器、JDK 17 或更高版本和 Android SDK。在仓库根目录运行以下命令。
+
+```sh
+python3 scripts/test_local.py
+```
+
+脚本依次执行桌面构建与完整 CTest、Go 网络模块校验和竞态测试、更新器测试、Android Debug 构建与单元测试。Windows 可使用 `python scripts/test_local.py`。自定义构建目录可用 `--build-dir` 指定。
+
+只有发布相关改动推送到 `main` 时才自动运行一次 `Release packages`。发版时一起提交 `CMakeLists.txt` 的版本号和对应的 `docs/releases/v版本号.md`。缺少发布说明或该版本已发布时会跳过打包。单独推送标签不会启动构建。
+
 ### 系统级集成测试与视频基准（可选）
 ```sh
 # 启用真实局域网回环、原生 DNS-SD 发现与系统密钥库集成测试

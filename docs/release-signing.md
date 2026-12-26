@@ -51,6 +51,8 @@ python3 scripts/verify_android_release.py android/app/build/outputs/apk/release/
 
 ### 后续发布
 
-保持应用 ID 和签名身份不变，递增根目录 CMake 版本号并确认 Android 的 `versionCode` 随之增加。新版本沿用三端发布流程。需要单独重建 APK 时，在 `main` 上手动运行 `Release packages` 并勾选 `android_only`。此模式只产出已验证的 `installer-android`，不会覆盖现有 Release。替换已发布资产时应同时核对并更新 `SHA256SUMS.txt` 和发布说明。
+保持应用 ID 和签名身份不变，递增根目录 CMake 版本号并确认 Android 的 `versionCode` 随之增加。将版本号和发布说明一起推送到 `main`，触发一次三端发布。开发分支和 PR 在本地运行 `python3 scripts/test_local.py`。
+
+GitHub Actions 只响应 `main` 上与发布相关的推送。发布流程会校验 APK 的签名、版本和架构，再与桌面安装包一起上传并核对 `SHA256SUMS.txt`。
 
 [Android 应用更新规则](https://developer.android.com/google/play/app-updates) · [验证 APK 签名](https://developer.android.com/tools/apksigner)
