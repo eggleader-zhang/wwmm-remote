@@ -72,6 +72,45 @@ func TestDirectWindowsAdapterSelection(t *testing.T) {
 	}
 }
 
+// 其他程序已独占所有 IPv4 接口时，固定映射不能抢占任一具体地址。
+func TestDirectWindowsWildcardExclusive(t *testing.T) {
+	var cfg net.ListenConfig
+	cfg.Control = func(_, _ string, raw syscall.RawConn) error {
+		var optionErr error
+		if err := raw.Control(func(fd uintptr) {
+			optionErr = windows.SetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, directExclusiveAddrUse, 1)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	}
+	first, err := cfg.ListenPacket(t.Context(), "udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addr directAddress
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback != 0 && iface.Flags&net.FlagUp != 0 {
+			addr = directAddress{ip: netip.MustParseAddr("127.0.0.1"), index: iface.Index}
+			break
+		}
+	}
+	if addr.index == 0 {
+		t.Skip("系统未启用回环接口")
+	}
+	if other, err := addr.listen(t.Context(), first.LocalAddr().(*net.UDPAddr).Port); err == nil {
+		other.Close()
+		t.Fatal("已独占的通配地址被回环套接字重复绑定")
+	} else if !errors.Is(err, windows.WSAEADDRINUSE) && !errors.Is(err, windows.WSAEACCES) {
+		t.Fatalf("通配绑定失败原因异常：%v", err)
+	}
+}
+
 func TestDirectWindowsSocketExclusive(t *testing.T) {
 	// 直接测试 Winsock 选项，仅绑定本机回环，不依赖实际网络和管理员权限。
 	interfaces, err := net.Interfaces()

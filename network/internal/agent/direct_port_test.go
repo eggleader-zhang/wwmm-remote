@@ -14,10 +14,15 @@ import (
 	p "github.com/eggleader-zhang/wwmm-remote/network/internal/protocol"
 )
 
+// Windows 允许通配地址与特定地址分别绑定同一端口，探测和占用必须与回环夹具使用相同端点。
+func listenTestPort(port int) (*net.UDPConn, error) {
+	return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+}
+
 // freeUDPPort 通过系统分配并立即释放一个空闲 UDP 端口，供固定端口用例使用。
 func freeUDPPort(t *testing.T) int {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	conn, err := listenTestPort(0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +216,7 @@ func TestDirectPortEndToEnd(t *testing.T) {
 	a, b, _ := setup(t, true)
 	port := freeUDPPort(t)
 	// 建立会话前端口应由系统空闲，确认不会常驻监听。
-	idle, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	idle, err := listenTestPort(port)
 	if err != nil {
 		t.Fatalf("空闲检查失败: %v", err)
 	}
@@ -227,7 +232,7 @@ func TestDirectPortEndToEnd(t *testing.T) {
 		t.Fatal("双端会话摘要不一致")
 	}
 	// 会话期间固定端口确实被本机占用。
-	if busy, e := net.ListenUDP("udp", &net.UDPAddr{Port: port}); e == nil {
+	if busy, e := listenTestPort(port); e == nil {
 		_ = busy.Close()
 		t.Fatal("会话期间固定端口未绑定")
 	}
@@ -247,7 +252,7 @@ func TestDirectPortEndToEnd(t *testing.T) {
 		t.Fatal("主动关闭不能触发自动重连")
 	}
 	// 会话关闭后立即释放固定端口，可重新绑定。
-	reuse, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	reuse, err := listenTestPort(port)
 	if err != nil {
 		t.Fatalf("会话关闭后固定端口未释放: %v", err)
 	}
@@ -257,12 +262,12 @@ func TestDirectPortEndToEnd(t *testing.T) {
 // 测试 3：本地固定端口被占用时优雅降级为随机端口常规直连。
 func TestDirectPortOccupiedFallbackDirect(t *testing.T) {
 	a, b, _ := setup(t, true)
-	port := freeUDPPort(t)
-	hold, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	hold, err := listenTestPort(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hold.Close()
+	port := hold.LocalAddr().(*net.UDPAddr).Port
 	linkPeers(t, a, b, 0, 0, "", port, 0, "")
 	sid := p.Random(16)
 	a.Submit(Command{Op: "dial", SID: sid, Kind: "control", ID: b.id})
@@ -361,7 +366,7 @@ func TestDirectPortAsymmetricAndPublicHost(t *testing.T) {
 	}
 	// 外网端口与本地监听端口不同：实际监听 localPort，但 SDP 只宣告 PublicHost:publicPort。
 	d, client := newTestDirectLink(t, publicPort, localPort, "127.0.0.1")
-	if busy, err := net.ListenUDP("udp", &net.UDPAddr{Port: localPort}); err == nil {
+	if busy, err := listenTestPort(localPort); err == nil {
 		_ = busy.Close()
 		t.Fatal("未绑定配置的本地监听端口")
 	}
@@ -386,12 +391,12 @@ func TestDirectPortAsymmetricAndPublicHost(t *testing.T) {
 	}
 	// 会话关闭后本地端口应释放，公网端口本身从未被本机占用。
 	d.close()
-	reuse, err := net.ListenUDP("udp", &net.UDPAddr{Port: localPort})
+	reuse, err := listenTestPort(localPort)
 	if err != nil {
 		t.Fatalf("关闭后本地监听端口未释放: %v", err)
 	}
 	_ = reuse.Close()
-	pub, err := net.ListenUDP("udp", &net.UDPAddr{Port: publicPort})
+	pub, err := listenTestPort(publicPort)
 	if err != nil {
 		t.Fatalf("公网端口不应被本地监听占用: %v", err)
 	}
@@ -454,7 +459,7 @@ func TestDirectPortFallbackRelay(t *testing.T) {
 	a.wait(t, "ended")
 	b.wait(t, "ended")
 	// 超时回退后固定端口资源必须已释放。
-	reuse, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	reuse, err := listenTestPort(port)
 	if err != nil {
 		t.Fatalf("回退后固定端口未释放: %v", err)
 	}
