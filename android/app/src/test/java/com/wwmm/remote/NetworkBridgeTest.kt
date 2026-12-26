@@ -18,13 +18,16 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 
@@ -38,6 +41,7 @@ class NetworkBridgeTest {
     )
 
     private class Helper : Process() {
+        @Volatile var failNextWrite = false
         private val input = PipedInputStream(8192)
         private val events = DataOutputStream(PipedOutputStream(input))
         private val commands = Channel<JsonObject>(Channel.UNLIMITED)
@@ -45,6 +49,10 @@ class NetworkBridgeTest {
             override fun flush() {
                 val bytes = toByteArray()
                 reset()
+                if (failNextWrite) {
+                    failNextWrite = false
+                    throw IOException("模拟管道写入失败")
+                }
                 check(bytes.readU32Be(0) == bytes.size - 4L && bytes[4].toInt() == 0)
                 val obj = Json.parseToJsonElement(bytes.copyOfRange(5, bytes.size).decodeToString())
                 commands.trySend(obj.jsonObject).getOrThrow()
@@ -54,6 +62,12 @@ class NetworkBridgeTest {
         suspend fun command(op: String): JsonObject {
             val cmd = withTimeout(5_000) { commands.receive() }
             assertEquals(op, cmd.getValue("Op").jsonPrimitive.content)
+            return cmd
+        }
+
+        suspend fun expectRoute(op: String, relayOnly: Boolean): JsonObject {
+            val cmd = command(op)
+            assertEquals(relayOnly.toString(), cmd.getValue("Relay").jsonPrimitive.content)
             return cmd
         }
 
@@ -86,6 +100,83 @@ class NetworkBridgeTest {
     private suspend fun store() = DeviceIdentityStore(
         temp.newFolder(), RemoteRouteStateTest.MemoryCryptoBox(), RemoteRouteStateTest.FakeIdentityKeyProvider()
     ).apply { updateAccount(account) }
+
+    @Test
+    fun helperReceivesDeviceSdkLevelNotReleaseName() {
+        val binary = temp.newFile("libwwmm_network.so")
+        for (sdk in listOf(26, 29, 30, 37)) {
+            val command = NetworkBridge.helperCommand(binary, sdk)
+            assertEquals(listOf(binary.absolutePath), command.command())
+            assertEquals(sdk.toString(), command.environment()["WWMM_ANDROID_SDK_INT"])
+        }
+    }
+
+    @Test
+    fun switchingBothDirectionsUpdatesHelperAndNextCall() = runBlocking {
+        val store = store()
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        try {
+            bridge.start()
+            helper.expectRoute("start", true)
+            helper.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            helper.expectRoute("settings", true)
+            for (onlyRelay in listOf(false, true, false)) {
+                assertTrue(bridge.setRelayOnly(onlyRelay))
+                assertEquals(onlyRelay, store.snapshot().account?.relayOnly)
+                val settings = helper.expectRoute("settings", onlyRelay)
+                assertEquals("false", settings.getValue("Receive").jsonPrimitive.content)
+                assertFalse(bridge.setRelayOnly(onlyRelay))
+                val sid = bridge.dial("000000000043", ByteArray(32), control = !onlyRelay)
+                assertNotNull(sid)
+                val dial = helper.expectRoute("dial", onlyRelay)
+                assertEquals(sid, dial.getValue("SID").jsonPrimitive.content)
+                assertEquals(if (onlyRelay) "view" else "control", dial.getValue("Kind").jsonPrimitive.content)
+            }
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun dialRetriesInterruptedSettingsBeforeSendingInvite() = runBlocking {
+        val store = store()
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        try {
+            bridge.start()
+            helper.expectRoute("start", true)
+            helper.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            helper.expectRoute("settings", true)
+            helper.failNextWrite = true
+            assertTrue(bridge.setRelayOnly(false))
+            assertFalse(helper.failNextWrite)
+            assertNotNull(bridge.dial("000000000043", ByteArray(32), control = true))
+            helper.expectRoute("settings", false)
+            helper.expectRoute("dial", false)
+            Unit
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun dialUsesLatestOfflinePreferenceAndRejectsLoggedOutCalls() = runBlocking {
+        val store = store()
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        try {
+            assertTrue(bridge.setRelayOnly(false))
+            assertNotNull(bridge.dial("000000000043", ByteArray(32), control = true))
+            helper.expectRoute("settings", false)
+            helper.expectRoute("dial", false)
+            store.clearAccount()
+            assertFalse(bridge.setRelayOnly(true))
+            assertNull(bridge.dial("000000000043", ByteArray(32), control = true))
+        } finally {
+            bridge.close()
+        }
+    }
 
     @Test
     fun revokedRefreshCanReceiveItsOwnResponseAndRotateTokens() = runBlocking {

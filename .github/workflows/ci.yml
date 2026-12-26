@@ -59,6 +59,9 @@ jobs:
       - name: Test desktop updater
         working-directory: installer/update
         run: go test -mod=readonly ./...
+      - name: Test native UDP interfaces and direct connections
+        working-directory: network
+        run: go test -mod=readonly -timeout 2m -run "^TestDirect" ./internal/agent
       - name: Build, test and stage macOS
         if: runner.os == 'macOS'
         run: python3 scripts/release_package.py "${{ matrix.target }}" --ci

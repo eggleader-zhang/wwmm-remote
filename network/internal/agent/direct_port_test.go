@@ -419,10 +419,11 @@ func TestDirectPortAsymmetricAndPublicHost(t *testing.T) {
 
 // 测试 5：固定端口不可达且无法直连打洞时，自动超时回退到中继。
 func TestDirectPortFallbackRelay(t *testing.T) {
-	a, b, h := setup(t, false)
+	a, b, h := setup(t, true)
+	// 主控端只在回环监听，被控端没有可用候选，模拟无法打洞且不依赖运行器的实际网卡。
+	b.localFilter = func(net.IP) bool { return false }
 	port := freeUDPPort(t)
-	// 主控端绑定固定端口并宣告公网黑洞地址；被控端无任何本地候选，无法完成直连打洞。
-	linkPeers(t, a, b, port, 0, "8.8.8.8", 0, 0, "")
+	linkPeers(t, a, b, port, 0, "127.0.0.1", 0, 0, "")
 	sid := p.Random(16)
 	start := time.Now()
 	a.Submit(Command{Op: "dial", SID: sid, Kind: "control", ID: b.id})

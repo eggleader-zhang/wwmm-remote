@@ -320,9 +320,8 @@ fun AccountSettingsScreen(
                     selected = !relayOnly,
                     enabled = hasAccount,
                     onClick = {
-                        if (!hasAccount || relayOnly) return@RouteStrategyOption
                         scope.launch {
-                            container.identityStore.setRelayOnly(false)
+                            if (!container.networkBridge.setRelayOnly(false)) return@launch
                             feedback = "连接策略已更新：优先 P2P 直连。"
                             feedbackError = false
                         }
@@ -334,9 +333,8 @@ fun AccountSettingsScreen(
                     selected = relayOnly,
                     enabled = hasAccount,
                     onClick = {
-                        if (!hasAccount || relayOnly) return@RouteStrategyOption
                         scope.launch {
-                            container.identityStore.setRelayOnly(true)
+                            if (!container.networkBridge.setRelayOnly(true)) return@launch
                             feedback = "连接策略已更新：仅使用加密中继。"
                             feedbackError = false
                         }

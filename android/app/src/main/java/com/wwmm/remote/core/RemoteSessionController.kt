@@ -1281,9 +1281,8 @@ class RemoteSessionController(
         viewOnly: Boolean,
         abort: CompletableDeferred<SessionEnd>
     ) {
-        val relayOnly = identityStore.snapshot().account?.relayOnly ?: false
         val control = !viewOnly
-        val sid = networkBridge.dial(account.id, device.publicKey, control, relayOnly)
+        val sid = networkBridge.dial(account.id, device.publicKey, control)
             ?: throw SessionAbort(SessionEnd("无法发起公网连接。", true, true, false))
         wanSid = sid
         internet = true

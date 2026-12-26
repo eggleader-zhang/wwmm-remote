@@ -334,16 +334,6 @@ func staticCandidateKeys(sdp string) map[string]struct{} {
 	return result
 }
 
-// closeDirectPort 可靠关闭固定端口复用器与底层 UDP 连接，重复调用安全。
-func closeDirectPort(udpMux ice.UDPMux, udpConn *net.UDPConn) {
-	if udpMux != nil {
-		_ = udpMux.Close()
-	}
-	if udpConn != nil {
-		_ = udpConn.Close()
-	}
-}
-
 type directLink struct {
 	pc     *rtc.PeerConnection
 	call   *call
@@ -355,8 +345,8 @@ type directLink struct {
 
 	// 固定端口配置快照与资源句柄；仅在构造时写入，关闭时只读，避免并发数据竞争。
 	port      directPortConfig
-	udpConn   *net.UDPConn
-	udpMux    ice.UDPMux
+	sockets   *directSockets
+	stun      string
 	boundPort int
 
 	// 路径识别状态：本端是否实际注入固定端口候选、是否命中固定端口直连，以及远端 wwmmport 地址集合。
@@ -371,7 +361,7 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 	var settings rtc.SettingEngine
 	settings.SetNetworkTypes([]rtc.NetworkType{rtc.NetworkTypeUDP4, rtc.NetworkTypeUDP6})
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	settings.SetSTUNGatherTimeout(900 * time.Millisecond)
+	settings.SetSTUNGatherTimeout(stunGatherTimeout)
 	settings.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
 	settings.SetSCTPMaxMessageSize(16384)
 	if c.a.localFilter != nil {
@@ -383,19 +373,18 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 		settings.SetRemoteIPFilter(public)
 	}
 	// 仅在会话建立时按需绑定本机固定 UDP 端口；端口被占用或权限不足时优雅降级为随机端口打洞。
-	var udpConn *net.UDPConn
-	var udpMux ice.UDPMux
+	var sockets *directSockets
+	listenPort := port.localPort
+	if listenPort == 0 {
+		listenPort = port.publicPort
+	}
 	if port.publicPort != 0 {
-		listenPort := port.localPort
-		if listenPort == 0 {
-			listenPort = port.publicPort
-		}
-		if conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: listenPort}); err == nil {
-			udpConn = conn
-			udpMux = rtc.NewICEUDPMux(nil, udpConn)
-			settings.SetICEUDPMux(udpMux)
+		sockets = listenDirect(c.ctx, directAddresses(local), listenPort)
+		if sockets != nil {
+			settings.SetICEUDPMux(sockets)
 		} else {
 			port = directPortConfig{}
+			listenPort = 0
 		}
 	}
 	cfg := rtc.Configuration{}
@@ -404,20 +393,12 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 	}
 	pc, err := rtc.NewAPI(rtc.WithSettingEngine(settings)).NewPeerConnection(cfg)
 	if err != nil {
-		closeDirectPort(udpMux, udpConn)
+		if sockets != nil {
+			_ = sockets.Close()
+		}
 		return nil, err
 	}
-	d := &directLink{pc: pc, call: c, local: local, port: port, udpConn: udpConn, udpMux: udpMux}
-	if udpConn != nil {
-		listenPort := port.localPort
-		if listenPort == 0 {
-			listenPort = port.publicPort
-		}
-		if addr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && addr.Port > 0 {
-			listenPort = addr.Port
-		}
-		d.boundPort = listenPort
-	}
+	d := &directLink{pc: pc, call: c, local: local, port: port, sockets: sockets, boundPort: listenPort, stun: stun}
 	pc.OnConnectionStateChange(func(s rtc.PeerConnectionState) {
 		if s == rtc.PeerConnectionStateFailed || s == rtc.PeerConnectionStateDisconnected {
 			c.report("iceFailed", "")
@@ -434,7 +415,9 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 		dc, e := pc.CreateDataChannel([]string{"", "control", "data", "media"}[k], init)
 		if e != nil {
 			pc.Close()
-			closeDirectPort(udpMux, udpConn)
+			if sockets != nil {
+				_ = sockets.Close()
+			}
 			return nil, e
 		}
 		d.dc[k] = dc
@@ -494,7 +477,9 @@ func newDirect(c *call, stun string, local bool) (*directLink, error) {
 func (d *directLink) close() {
 	d.once.Do(func() {
 		// 先同步释放固定端口复用器与底层 UDP 连接，确保会话结束后端口立即可被重新绑定。
-		closeDirectPort(d.udpMux, d.udpConn)
+		if d.sockets != nil {
+			_ = d.sockets.Close()
+		}
 		go d.pc.Close()
 	})
 }
@@ -552,6 +537,18 @@ func (d *directLink) generate(offer string) {
 		d.call.report("iceFailed", "")
 		return
 	}
+	// 与 ICE 收集共用协商窗口，避免多网卡或 DDNS 查询串行占用直连期限。
+	var discovery chan []net.IP
+	if d.sockets != nil && (d.port.publicHost != "" || !d.local && d.stun != "") {
+		discovery = make(chan []net.IP, 1)
+		go func() {
+			if d.port.publicHost != "" {
+				discovery <- resolveStaticIPs(d.call.ctx, d.port.publicHost, d.local)
+			} else {
+				discovery <- d.sockets.publicIPs(d.call.ctx, d.stun)
+			}
+		}()
+	}
 	select {
 	case <-gather:
 	case <-d.call.ctx.Done():
@@ -563,11 +560,16 @@ func (d *directLink) generate(offer string) {
 	}
 	s := description(v.SDP, d.local)
 	injected := false
-	if d.udpConn != nil && d.port.publicPort != 0 {
+	if d.sockets != nil {
 		var ips []net.IP
-		if d.port.publicHost != "" {
-			ips = resolveStaticIPs(d.call.ctx, d.port.publicHost, d.local)
-		} else {
+		if discovery != nil {
+			select {
+			case ips = <-discovery:
+			case <-d.call.ctx.Done():
+				return
+			}
+		}
+		if len(ips) == 0 && d.port.publicHost == "" {
 			ips = extractStaticIPs(v.SDP, d.local)
 		}
 		// 注入最高优先级固定端口候选的同时保留原有 srflx 候选，映射失效时可同轮自动回退到常规打洞。

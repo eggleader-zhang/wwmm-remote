@@ -1,6 +1,7 @@
 package com.wwmm.remote.core
 
 import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,8 +145,14 @@ class NetworkBridge internal constructor(
     )
 
     companion object {
+        // CGO 关闭时 Go 侧不能自动识别 Android 版本，由启动它的应用提供真实 SDK 级别。
+        internal fun helperCommand(file: File, sdk: Int): ProcessBuilder =
+            ProcessBuilder(file.absolutePath).apply {
+                environment()["WWMM_ANDROID_SDK_INT"] = sdk.toString()
+            }
+
         private fun helperLauncher(file: File): () -> Process? = {
-            if (file.isFile && file.canExecute()) ProcessBuilder(file.absolutePath).start() else null
+            if (file.isFile && file.canExecute()) helperCommand(file, Build.VERSION.SDK_INT).start() else null
         }
 
         private const val TYPE_JSON = 0
@@ -183,6 +190,8 @@ class NetworkBridge internal constructor(
     private var process: Process? = null
     @Volatile
     private var writer: OutputStream? = null
+    @Volatile
+    private var syncedRelayOnly: Boolean? = null
     private var readerJob: Job? = null
     private var refreshJob: Job? = null
     private val started = AtomicBoolean(false)
@@ -211,7 +220,7 @@ class NetworkBridge internal constructor(
     fun start() {
         if (!started.compareAndSet(false, true)) return
         scope.launch {
-            if (ensureProcess()) {
+            if (ensureProcess()) accountMutex.withLock {
                 val profile = identityStore.snapshot().account
                 if (profile != null && profile.accessToken.isNotEmpty() && isValidDeviceId(profile.deviceId)) {
                     startAccountSession(profile)
@@ -429,6 +438,15 @@ class NetworkBridge internal constructor(
 
     // ============================ 呼叫与媒体通道 ============================
 
+    /** 两种策略共用同一个变更判断，避免从仅中继切回直连时误判为重复点击。 */
+    suspend fun setRelayOnly(relayOnly: Boolean): Boolean = accountMutex.withLock {
+        val identity = identityStore.snapshot()
+        if (!identity.hasAccount || identity.account?.relayOnly == relayOnly) return false
+        identityStore.setRelayOnly(relayOnly)
+        if (_accountState.value.phase == AccountPhase.ONLINE) sendSettings()
+        true
+    }
+
     /**
      * 发起公网呼叫（由 Go 侧优先 P2P 直连，失败自动退加密中继）。
      * @param targetId 目标账号设备 ID（12 位数字）
@@ -438,11 +456,13 @@ class NetworkBridge internal constructor(
     suspend fun dial(
         targetId: String,
         targetKey: ByteArray,
-        control: Boolean,
-        relayOnly: Boolean
-    ): String? {
+        control: Boolean
+    ): String? = accountMutex.withLock {
         if (!isValidDeviceId(targetId) || targetKey.size != 32) return null
+        val relayOnly = identityStore.snapshot().account?.relayOnly ?: return null
         if (!ensureProcess()) return null
+        // Go 同时检查进程配置与本次拨号。离线修改或上次写入中断时，先按序补发最新配置。
+        if (syncedRelayOnly != relayOnly && !sendSettings()) return null
         val sid = randomSessionId()
         callChannels[sid] = Channel(Channel.UNLIMITED)
         val kind = if (control) "control" else "view"
@@ -496,6 +516,7 @@ class NetworkBridge internal constructor(
         } catch (_: Exception) {
             return false
         }
+        syncedRelayOnly = null
         process = proc
         writer = proc.getOutputStream()
         // 丢弃 Go 辅助进程 stderr，避免管道写满阻塞且绝不向日志暴露任何内部信息。
@@ -608,7 +629,7 @@ class NetworkBridge internal constructor(
         }
     }
 
-    private suspend fun handleOnlineEvent(message: JsonObject) {
+    private suspend fun handleOnlineEvent(message: JsonObject) = accountMutex.withLock {
         val profile = identityStore.snapshot().account ?: return
         val id = message.str("ID").orEmpty()
         val hub = message.str("Hub") ?: profile.hub
@@ -616,6 +637,7 @@ class NetworkBridge internal constructor(
         _accountState.value = AccountConnectionState(AccountPhase.ONLINE)
         notifyAccountState()
         sendSettings()
+        Unit
     }
 
     private suspend fun handleErrorEvent(message: JsonObject) {
@@ -724,6 +746,7 @@ class NetworkBridge internal constructor(
         if (publicKey.size != 32) return
         _accountState.value = AccountConnectionState(AccountPhase.CONNECTING)
         notifyAccountState()
+        syncedRelayOnly = null
         // 账号协议平台号：桌面端 macOS=1、Windows=2，Android 使用独立平台号 3。
         val sent = sendJson(buildJsonObject {
             put("Op", "start")
@@ -741,9 +764,10 @@ class NetworkBridge internal constructor(
         }
     }
 
-    private suspend fun sendSettings() {
-        val profile = identityStore.snapshot().account ?: return
-        val tofu = identityStore.snapshot().deviceKeyTofu
+    private suspend fun sendSettings(): Boolean {
+        val identity = identityStore.snapshot()
+        val profile = identity.account ?: return false
+        val tofu = identity.deviceKeyTofu
         val peers = buildJsonObject {
             for ((id, hex) in tofu) {
                 if (!isValidDeviceId(id)) continue
@@ -751,12 +775,14 @@ class NetworkBridge internal constructor(
                 put(id, key.toBase64())
             }
         }
-        sendJson(buildJsonObject {
+        val sent = sendJson(buildJsonObject {
             put("Op", "settings")
             put("Peers", peers)
             put("Receive", false)
             put("Relay", profile.relayOnly)
         })
+        syncedRelayOnly = if (sent) profile.relayOnly else null
+        return sent
     }
 
     // ============================ 账号设备列表与 TOFU ============================
