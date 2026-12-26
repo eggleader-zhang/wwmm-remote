@@ -25,3 +25,32 @@ WWMM Remote 的托盘更新会离线验证 GitHub Actions 为本仓库 main 分�
 3. 如果选择 Microsoft Artifact Signing 或硬件托管的证书，私钥留在该服务中。需要把仓库的 Windows 签名步骤接到提供商的官方签名工具。Microsoft 云签名通常通过 Entra 工作负载身份联合授权给特定仓库工作流，再配置签名账户、证书配置文件和服务地址。
 
 正式签名后可用 PowerShell 的 `Get-AuthenticodeSignature .\WWMM-Remote-Setup.exe` 核对发布者和 Valid 状态。SmartScreen 会单独评估新发布者与文件的信誉。[Microsoft 代码签名](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options) · [SmartScreen 信誉](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+
+## Android
+
+从 v3.3.0 重新发布的 APK 开始，`com.wwmm.remote` 使用固定发布证书。公开证书的 SHA-256 指纹保存在 [android/release-cert.sha256](../android/release-cert.sha256)。CI 会检查 APK 的实际签名人、应用 ID、版本和架构，缺少签名参数或指纹不匹配时停止发布。
+
+早期测试签名与固定证书不同。已安装测试签名包的用户需要先妥善保存重要数据，再卸载旧包并安装固定签名包。卸载会清除本地身份、配对和偏好。同版本替换不会触发旧客户端的更新提示。
+
+### 备份与恢复
+
+将原始加密密钥库和口令分开备份。不要把私钥、口令或密钥库的 Base64 文本提交到仓库。迁移 CI 时请恢复同一把密钥，保持公开指纹不变。
+
+| GitHub Actions 仓库 Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_B64` | 加密 PKCS12 密钥库的单行 Base64 |
+| `ANDROID_KEYSTORE_PASSWORD` | 密钥库口令 |
+| `ANDROID_KEY_ALIAS` | 密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 私钥口令 |
+
+本地发布构建可以用 `ANDROID_KEYSTORE_FILE` 指向密钥库，替代 `ANDROID_KEYSTORE_B64`，其他三个变量不变。Debug 与普通单测无需密钥。构建后可在仓库根目录运行以下命令独立验证签名。
+
+```sh
+python3 scripts/verify_android_release.py android/app/build/outputs/apk/release/app-release.apk "$ANDROID_HOME/build-tools/35.0.0"
+```
+
+### 后续发布
+
+保持应用 ID 和签名身份不变，递增根目录 CMake 版本号并确认 Android 的 `versionCode` 随之增加。新版本沿用三端发布流程。需要单独重建 APK 时，在 `main` 上手动运行 `Release packages` 并勾选 `android_only`。此模式只产出已验证的 `installer-android`，不会覆盖现有 Release。替换已发布资产时应同时核对并更新 `SHA256SUMS.txt` 和发布说明。
+
+[Android 应用更新规则](https://developer.android.com/google/play/app-updates) · [验证 APK 签名](https://developer.android.com/tools/apksigner)

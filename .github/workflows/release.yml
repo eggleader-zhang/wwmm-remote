@@ -2,6 +2,11 @@ name: Release packages
 
 on:
   workflow_dispatch:
+    inputs:
+      android_only:
+        description: '仅构建并校验 Android 发布包，不自动改动已发布版本'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -29,6 +34,7 @@ env:
 
 jobs:
   version:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       number: ${{ steps.version.outputs.number }}
@@ -39,6 +45,7 @@ jobs:
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_ONLY: ${{ inputs.android_only }}
         run: |
           set -euo pipefail
           number=$(sed -nE 's/^project\(WWMMRemote VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)
@@ -53,6 +60,10 @@ jobs:
             exit 0
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$ANDROID_ONLY" == true ]]; then
+            echo "pending=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == false) | .id')
           if [[ -z "$published" ]]; then
@@ -177,7 +188,7 @@ jobs:
 
   android:
     needs: version
-    if: needs.version.outputs.pending == 'true'
+    if: needs.version.outputs.pending == 'true' || inputs.android_only == true
     name: Build ${{ needs.version.outputs.tag }} · android
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -214,6 +225,9 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.3.13750724" \
             "cmake;3.31.6"
+      - name: Test Android
+        working-directory: android
+        run: sh gradlew :app:testDebugUnitTest --no-daemon
       - name: Build Android release
         env:
           WWMM_CLOUD_ENDPOINT: ${{ secrets.WWMM_CLOUD_ENDPOINT }}
@@ -223,20 +237,25 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          umask 077
+          for name in ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::缺少 $name，拒绝生成测试签名的发布包"
+              exit 1
+            fi
+          done
           cd android
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
-      - name: Stage Android installer
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          sh gradlew :app:assembleRelease --no-daemon
+      - name: Verify signing identity and stage Android installer
         run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          python3 scripts/verify_android_release.py "$apk" "$ANDROID_HOME/build-tools/35.0.0"
           mkdir -p dist/installers
-          cp android/app/build/outputs/apk/release/app-release.apk dist/installers/WWMM-Remote.apk
-          if [[ -n "${ANDROID_KEYSTORE_B64:-}" ]]; then
-            echo "Android APK 已使用项目发布密钥签名（支持 arm64-v8a，内置云端接入配置）" > dist/installers/android.txt
-          else
-            echo "Android APK 使用测试签名构建（未配置发布签名密钥）" > dist/installers/android.txt
-          fi
+          cp "$apk" dist/installers/WWMM-Remote.apk
+          printf 'Android APK 使用固定发布密钥签名（arm64-v8a），证书 SHA-256 为 `%s`。\n' \
+            "$(cat android/release-cert.sha256)" > dist/installers/android.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: installer-android

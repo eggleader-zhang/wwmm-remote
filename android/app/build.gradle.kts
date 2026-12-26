@@ -1,4 +1,5 @@
 import org.gradle.api.GradleException
+import java.nio.file.Files
 import java.util.Base64
 import java.util.Properties
 
@@ -110,8 +111,9 @@ val resolvedReleaseKeystoreFile: File? = run {
         } catch (error: IllegalArgumentException) {
             throw GradleException("ANDROID_KEYSTORE_B64 不是合法的 Base64 内容：${error.message}")
         }
-        val target = layout.buildDirectory.file("signing/release.keystore").get().asFile
-        target.parentFile.mkdirs()
+        // 密钥库仅供本次构建使用，避免进入项目目录、构建缓存或归档。
+        val target = Files.createTempFile("wwmm-release-", ".p12").toFile()
+        target.deleteOnExit()
         target.writeBytes(decoded)
         return@run target
     }
@@ -199,13 +201,7 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (releaseSigningConfigured) {
-                signingConfig = signingConfigs.getByName("release")
-            } else {
-                // 未配置完整发布签名时回退调试签名，避免产出无法安装的 unsigned APK。
-                logger.lifecycle("未配置完整的 Android 发布签名信息，Release 构建回退使用调试签名（debug keystore）。")
-                signingConfig = signingConfigs.getByName("debug")
-            }
+            if (releaseSigningConfigured) signingConfig = signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false
@@ -243,6 +239,15 @@ android {
         getByName("main") {
             // 生成的 libwwmm_network.so 不污染源码目录，直接作为 jniLibs 源接入 APK。
             jniLibs.srcDir(goJniLibsDir.get().asFile)
+        }
+    }
+}
+
+// 只限制发布构建，开发机和拉取请求的 Debug 构建不需要发布私钥。
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        if (!releaseSigningConfigured) {
+            throw GradleException("缺少 Android 固定发布签名配置，已停止 Release 构建。请参阅 docs/release-signing.md。")
         }
     }
 }
