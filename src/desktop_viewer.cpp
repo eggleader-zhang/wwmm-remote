@@ -2510,8 +2510,10 @@ void DesktopViewer::updateFullscreenBall()
 
 bool DesktopViewer::event(QEvent *event)
 {
+    // 基类处理延迟删除或重入关闭时可能销毁查看器，返回后先确认对象仍存活。
+    const QPointer<DesktopViewer> alive(this);
     const bool handled = QDialog::event(event);
-    if (!popup_)
+    if (!alive || !popup_)
         return handled;
     switch (event->type()) {
     case QEvent::ApplicationPaletteChange:
