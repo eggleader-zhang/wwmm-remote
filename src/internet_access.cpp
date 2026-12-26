@@ -146,6 +146,9 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
 #else
     helper_ = bin.filePath("wwmm-network.exe");
 #endif
+    // 定期按系统时间核对有效期，避免长会话或休眠后仍使用过期令牌。
+    accountRefreshTimer_.setInterval(30000);
+    connect(&accountRefreshTimer_, &QTimer::timeout, this, &InternetAccess::checkAccountRefresh);
     oneTimeTimer_.setInterval(1000);
     connect(&oneTimeTimer_, &QTimer::timeout, this, [this] {
         if (accessMode() != AccessMode::OneTimePassword) {
@@ -409,7 +412,7 @@ void InternetAccess::sendEmailCode(const QString &email, const QString &purpose)
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.sendCode"), QStringLiteral("sendCode"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.sendCode"), QStringLiteral("sendCode"), {}});
     if (!send({{"Op", "account.sendCode"}, {"Email", email}, {"Purpose", purpose}, {"ReqID", id}})) {
         pending_.remove(id);
         emit accountActionFinished(QStringLiteral("account.sendCode"), false, QStringLiteral("network_error"),
@@ -426,7 +429,7 @@ void InternetAccess::registerAccount(const QString &email, const QString &passwo
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.register"), QStringLiteral("register"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.register"), QStringLiteral("register"), {}});
     const QJsonObject cmd{{"Op", "account.register"}, {"Email", email}, {"Password", password}, {"Code", code},
                           {"Nickname", nickname}, {"Name", localDeviceName()},
                           {"Platform", int(localOS())}, {"Key", encoded(store_.publicKey())}, {"ReqID", id}};
@@ -445,7 +448,7 @@ void InternetAccess::loginAccount(const QString &email, const QString &password)
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.login"), QStringLiteral("login"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.login"), QStringLiteral("login"), {}});
     const QJsonObject cmd{{"Op", "account.login"}, {"Email", email}, {"Password", password},
                           {"Name", localDeviceName()}, {"Platform", int(localOS())},
                           {"Key", encoded(store_.publicKey())}, {"ReqID", id}};
@@ -464,7 +467,7 @@ void InternetAccess::resetPassword(const QString &email, const QString &code, co
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.resetPassword"), QStringLiteral("reset"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.resetPassword"), QStringLiteral("reset"), {}});
     const QJsonObject cmd{{"Op", "account.resetPassword"}, {"Email", email}, {"Code", code},
                           {"NewPassword", newPassword}, {"ReqID", id}};
     if (!send(cmd)) {
@@ -487,7 +490,7 @@ void InternetAccess::logoutAccount()
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.logout"), QStringLiteral("logout"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.logout"), QStringLiteral("logout"), {}});
     if (!send({{"Op", "account.logout"}, {"AccessToken", token}, {"ReqID", id}})) {
         pending_.remove(id);
         loggingOut_ = false;
@@ -509,7 +512,7 @@ void InternetAccess::refreshAccountDevices()
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.devices"), QStringLiteral("devices"), {}, false});
+    pending_.insert(id, {QStringLiteral("account.devices"), QStringLiteral("devices"), {}});
     if (!send({{"Op", "account.devices"}, {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
         pending_.remove(id);
         emit accountActionFinished(QStringLiteral("account.devices"), false, QStringLiteral("network_error"),
@@ -529,7 +532,7 @@ void InternetAccess::renameAccountDevice(const QString &deviceId, const QString 
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("rename"), deviceId, false});
+    pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("rename"), deviceId});
     if (!send({{"Op", "account.patchDevice"}, {"DeviceID", deviceId}, {"Name", newName},
                {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
         pending_.remove(id);
@@ -550,7 +553,7 @@ void InternetAccess::unbindAccountDevice(const QString &deviceId)
         return;
     }
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.deleteDevice"), QStringLiteral("unbind"), deviceId, false});
+    pending_.insert(id, {QStringLiteral("account.deleteDevice"), QStringLiteral("unbind"), deviceId});
     if (!send({{"Op", "account.deleteDevice"}, {"DeviceID", deviceId},
                {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
         pending_.remove(id);
@@ -587,7 +590,7 @@ void InternetAccess::setAccountAccessPolicy(bool receive, AccessMode mode,
         settings();
     if (loggedIn() && validId(accountDeviceId()) && ensureProcess()) {
         const auto id = requestId();
-        pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("policy"), accountDeviceId(), false});
+        pending_.insert(id, {QStringLiteral("account.patchDevice"), QStringLiteral("policy"), accountDeviceId()});
         if (!send({{"Op", "account.patchDevice"}, {"DeviceID", accountDeviceId()}, {"Receiving", receive},
                    {"AccessMode", modeText}, {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
             pending_.remove(id);
@@ -735,7 +738,7 @@ QProcess *InternetAccess::startProcess()
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [failed] { failed(); });
     p->start();
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("cloud.status"), QStringLiteral("cloud"), {}, false});
+    pending_.insert(id, {QStringLiteral("cloud.status"), QStringLiteral("cloud"), {}});
     if (!send({{"Op", "cloud.status"}, {"ReqID", id}}))
         pending_.remove(id);
     return p;
@@ -771,34 +774,55 @@ void InternetAccess::startAccountConnection()
     const auto expires = accountAccessExpires();
     const auto now = QDateTime::currentSecsSinceEpoch();
     if (!accountRefreshToken().isEmpty() && (expires <= 0 || expires - now < 600)) {
-        refreshAccountForStart();
+        requestRefresh(QStringLiteral("start"));
         return;
     }
     sendStartAccount(store_.accountProfile());
 }
-void InternetAccess::refreshAccountForStart()
+void InternetAccess::checkAccountRefresh()
 {
-    requestRefresh(QStringLiteral("start"));
+    if (!loggedIn() || loggingOut_ || refreshInFlight_)
+        return;
+    const auto expires = accountAccessExpires();
+    if (refreshRetryPending_ || (expires > 0 && expires - QDateTime::currentSecsSinceEpoch() < 600))
+        requestRefresh(accountActive_ ? QStringLiteral("timer") : QStringLiteral("start"));
 }
+
+void InternetAccess::invalidateAccountRequests()
+{
+    // 退出或切换账号后废弃旧请求编号，避免迟到的刷新回包恢复登录或旧登出回包切断新连接。
+    accountRefreshTimer_.stop();
+    refreshInFlight_ = refreshRetryPending_ = revokedRetryUsed_ = false;
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        if (it->op.startsWith(QStringLiteral("account.")))
+            it = pending_.erase(it);
+        else
+            ++it;
+    }
+}
+
 void InternetAccess::requestRefresh(const QString &kind)
 {
-    if (refreshInFlight_)
+    if (refreshInFlight_ || !loggedIn() || loggingOut_)
         return;
     const auto token = accountRefreshToken();
-    if (token.isEmpty() || !ensureProcess()) {
-        refreshInFlight_ = false;
+    if (token.isEmpty()) {
         clearAccountSession(true);
         emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
         return;
     }
+    accountRefreshTimer_.start();
     refreshInFlight_ = true;
+    refreshRetryPending_ = false;
     const auto id = requestId();
-    pending_.insert(id, {QStringLiteral("account.refresh"), kind, {}, false});
-    if (!send({{"Op", "account.refresh"}, {"RefreshToken", token}, {"ReqID", id}})) {
-        pending_.remove(id);
+    pending_.insert(id, {QStringLiteral("account.refresh"), kind, {}});
+    if (!ensureProcess() || !send({{"Op", "account.refresh"}, {"RefreshToken", token}, {"ReqID", id}})) {
+        if (!pending_.remove(id))
+            return;
         refreshInFlight_ = false;
-        clearAccountSession(true);
-        emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+        refreshRetryPending_ = true;
+        emit accountActionFinished(QStringLiteral("account.refresh"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
     }
 }
 void InternetAccess::sendStartAccount(const QJsonObject &profile)
@@ -816,6 +840,8 @@ void InternetAccess::sendStartAccount(const QJsonObject &profile)
                     {"AccessMode", accessModeToString(accessMode())}};
     applyDirectPortFields(cmd, directPortConfig(), profile["relay"].toBool());
     loggingOut_ = false;
+    if (!accountRefreshToken().isEmpty())
+        accountRefreshTimer_.start();
     accountActive_ = true;
     starting_ = true;
     accountOnline_ = false;
@@ -926,8 +952,10 @@ void InternetAccess::shutdown()
     accountOnline_ = false;
     accountActive_ = false;
     loggingOut_ = false;
-    refreshInFlight_ = false;
-    pending_.clear();
+    accountRefreshTimer_.stop();
+    refreshInFlight_ = refreshRetryPending_ = revokedRetryUsed_ = false;
+    // 先取走本进程的请求，结束通知触发重试时不能清掉新进程的请求。
+    const auto interrupted = std::exchange(pending_, {});
     reachable_.clear();
     clearOffer();
     stopCall(false);
@@ -943,6 +971,11 @@ void InternetAccess::shutdown()
         }
     }
     buffer_.clear();
+    for (const auto &request : interrupted) {
+        if (request.op.startsWith(QStringLiteral("account.")))
+            emit accountActionFinished(request.op, false, QStringLiteral("network_error"),
+                                       tr("无法连接账号服务，请检查网络"));
+    }
     emit changed();
 }
 void InternetAccess::settings()
@@ -1026,11 +1059,15 @@ void InternetAccess::handleResponse(const QJsonObject &message)
     if (pending.op == QStringLiteral("account.refresh")) {
         refreshInFlight_ = false;
         if (!ok) {
-            accountActionFinished(QStringLiteral("account.refresh"), false, code, text);
-            if (!pending.retried) {
+            // 只有服务端明确拒绝刷新令牌时才清理登录，断网或临时故障等下一轮重试。
+            if (code == QStringLiteral("session_revoked") || code == QStringLiteral("invalid_token") ||
+                code == QStringLiteral("unauthorized")) {
                 clearAccountSession(true);
                 emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
+            } else {
+                refreshRetryPending_ = true;
             }
+            emit accountActionFinished(pending.op, false, code, text);
             return;
         }
         cloudConfigured_ = true;
@@ -1042,14 +1079,15 @@ void InternetAccess::handleResponse(const QJsonObject &message)
             emit accountSessionExpired(tr("账号登录已失效，请重新登录"));
             return;
         }
-        accountActionFinished(QStringLiteral("account.refresh"), true, {}, {});
-        if (pending.kind == QStringLiteral("revoked")) {
-            send({{"Op", "token.update"}, {"AccessToken", accountAccessToken()}});
-            if (accountActive_)
-                settings();
-        } else if (pending.kind == QStringLiteral("start")) {
+        if (pending.kind == QStringLiteral("start")) {
             sendStartAccount(store_.accountProfile());
+        } else {
+            // 续期只替换辅助进程的凭据，不重建正在传输桌面数据的连接。
+            send({{"Op", "token.update"}, {"AccessToken", accountAccessToken()}});
+            if (pending.kind == QStringLiteral("revoked") && accountActive_)
+                settings();
         }
+        emit accountActionFinished(pending.op, true, {}, {});
         return;
     }
     if (!ok) {
@@ -1076,8 +1114,7 @@ void InternetAccess::handleResponse(const QJsonObject &message)
                                   tr("账号服务响应异常"));
             return;
         }
-        revokedRetryUsed_ = false;
-        refreshInFlight_ = false;
+        invalidateAccountRequests();
         loggingOut_ = false;
         if (process_ && process_->state() != QProcess::NotRunning)
             send({{"Op", "disconnect"}});
@@ -1267,8 +1304,7 @@ void InternetAccess::clearAccountSession(bool disconnectProcess, const QString &
     accountOnline_ = false;
     starting_ = false;
     accountActive_ = false;
-    refreshInFlight_ = false;
-    revokedRetryUsed_ = false;
+    invalidateAccountRequests();
     accountDevices_.clear();
     if (!kind_.isEmpty() && request_.account)
         stopCall(false);
@@ -1289,7 +1325,7 @@ void InternetAccess::handleRevoked()
 {
     if (!loggedIn())
         return;
-    if (refreshInFlight_)
+    if (refreshInFlight_ || refreshRetryPending_)
         return;
     if (revokedRetryUsed_) {
         clearAccountSession(true);
@@ -1384,7 +1420,8 @@ void InternetAccess::eventMessage(const QJsonObject &m)
         if (loggedIn()) {
             bool altered = false;
             for (auto &device : accountDevices_) {
-                if (device.id == remote && device.online != isOnline) {
+                // 旧辅助进程的 presence 只表示可以接收连接，关闭接收的设备以目录快照为准。
+                if (device.id == remote && device.receiving && device.online != isOnline) {
                     device.online = isOnline;
                     altered = true;
                 }

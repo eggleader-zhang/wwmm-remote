@@ -31,6 +31,14 @@ data class SessionMetrics(
     val videoBitrateMbps: Double = 0.0,
     val quality: VideoQuality = VideoQuality.FULL_HD,
     val frameRate: Int = 60,
+    /** 当前实际生效的视频编码。 */
+    val videoCodec: VideoCodec = VideoCodec.H264,
+    /** 本机与对端是否共同支持 H.265（HEVC 4:2:0）。 */
+    val hevcSupported: Boolean = false,
+    /** 当前实际生效的码率上限（Mbps，0=自动）。 */
+    val bitrateLimitMbps: Int = 0,
+    /** 对端是否支持动态码率上限调节（'O' 'M' / 'O' 'm'）。 */
+    val bitrateControlSupported: Boolean = false,
     val audioEnabled: Boolean = false,
     val remoteDisplays: List<RemoteDisplay> = emptyList(),
     val selectedDisplayId: Long? = null
@@ -63,7 +71,13 @@ data class SessionMetrics(
         if (safe.cipherSuite.isNotBlank()) parts += safe.cipherSuite
         safe.rttMs?.let { parts += "RTT $it ms" }
         parts += "${safe.fps} FPS"
-        parts += String.format(java.util.Locale.ROOT, "%.1f Mbps", safe.videoBitrateMbps)
+        parts += if (safe.videoCodec == VideoCodec.HEVC) "H.265" else "H.264"
+        val bitrateText = String.format(java.util.Locale.ROOT, "%.1f Mbps", safe.videoBitrateMbps)
+        parts += if (safe.bitrateLimitMbps > 0) {
+            "$bitrateText (上限 ${bitrateLimitLabel(safe.bitrateLimitMbps)})"
+        } else {
+            bitrateText
+        }
         parts += safe.quality.label
         parts += "目标 ${safe.frameRate} fps"
         parts += if (safe.audioEnabled) "音频开" else "音频关"
@@ -97,6 +111,10 @@ data class SessionMetrics(
             videoBitrateMbps: Double = 0.0,
             quality: VideoQuality = VideoQuality.FULL_HD,
             frameRate: Int = 60,
+            videoCodec: VideoCodec = VideoCodec.H264,
+            hevcSupported: Boolean = false,
+            bitrateLimitMbps: Int = 0,
+            bitrateControlSupported: Boolean = false,
             audioEnabled: Boolean = false,
             remoteDisplays: List<RemoteDisplay> = emptyList(),
             selectedDisplayId: Long? = null
@@ -110,6 +128,10 @@ data class SessionMetrics(
             videoBitrateMbps = videoBitrateMbps,
             quality = quality,
             frameRate = frameRate,
+            videoCodec = videoCodec,
+            hevcSupported = hevcSupported,
+            bitrateLimitMbps = bitrateLimitMbps,
+            bitrateControlSupported = bitrateControlSupported,
             audioEnabled = audioEnabled,
             remoteDisplays = remoteDisplays,
             selectedDisplayId = selectedDisplayId
@@ -125,6 +147,14 @@ data class RemoteSessionUiState(
     val viewOnly: Boolean = false,
     val touchMode: TouchMode = TouchMode.TRACKPAD,
     val clipboardSyncEnabled: Boolean = true,
+    /** 当前实际生效的视频编码。 */
+    val videoCodec: VideoCodec = VideoCodec.H264,
+    /** 当前会话协商结果：本机与对端是否共同支持 H.265。 */
+    val hevcSupported: Boolean = false,
+    /** 当前实际生效的码率上限（Mbps，0=自动）。 */
+    val bitrateLimitMbps: Int = 0,
+    /** 对端是否支持动态码率上限调节。 */
+    val bitrateControlSupported: Boolean = false,
     val remoteDisplays: List<RemoteDisplay> = emptyList(),
     val deviceName: String = "",
     // 对端桌面系统：1=macOS，2=Windows；用于远端锁屏快捷键等平台差异处理。
@@ -315,7 +345,9 @@ object RemoteProtocol {
         val osOffset = if (internet) 1 else 3
         val baseSize = osOffset + if (controlOffer) 1 else 0
         if (data.size < baseSize) return null
-        val cursorOptions = data.size == baseSize + 2 && (data[baseSize].toInt() and 0xff) <= 1
+        // 局域网 v16–18 的两个字段依次为版本号、光标开关，公网仍要求完整的新版协商。
+        val cursorOptions = !internet && data.size == baseSize + 2 &&
+            (data[baseSize].toInt() and 0xff) in 16..18 && (data.last().toInt() and 0xff) <= 1
         val initialMediaPrefsOffer = data.size == baseSize + 6 &&
             (data[baseSize].toInt() and 0xff).let { it == 22 || it == 23 }
         val stopReasonOffer = initialMediaPrefsOffer && (data[baseSize].toInt() and 0xff) == 23
@@ -416,6 +448,36 @@ object RemoteProtocol {
 
     fun buildFormatMessage(format: VideoFormat): ByteArray =
         byteArrayOf('E'.code.toByte(), format.wireValue)
+
+    /** 会话中请求切换编码：`['E', format.wireValue]`。 */
+    fun buildCodecRequest(format: VideoFormat): ByteArray = buildFormatMessage(format)
+
+    /** 解码失败时请求被控端降级编码：`['j', format.wireValue]`。 */
+    fun buildCodecFallback(format: VideoFormat): ByteArray =
+        byteArrayOf('j'.code.toByte(), format.wireValue)
+
+    /** 构造动态码率上限请求：`['O', 'M', mbps]`；非法档位直接拒绝。 */
+    fun buildBitrateLimitRequest(mbps: Int): ByteArray {
+        require(isValidBitrateLimitMbps(mbps)) { "不支持的码率上限档位：$mbps" }
+        return byteArrayOf('O'.code.toByte(), 'M'.code.toByte(), mbps.toByte())
+    }
+
+    /** 解析动态码率上限确认帧：`['O', 'm', mbps]`，非法帧或非法档位返回 null。 */
+    fun parseBitrateLimitAck(frame: ByteArray): Int? {
+        if (frame.size != 3) return null
+        if (frame[0] != 'O'.code.toByte() || frame[1] != 'm'.code.toByte()) return null
+        val mbps = frame[2].toInt() and 0xFF
+        return if (isValidBitrateLimitMbps(mbps)) mbps else null
+    }
+
+    /** 解析被控端编码切换确认帧：`['e', active, preferred]`，非法帧返回 null。 */
+    fun parseCodecAck(frame: ByteArray): Pair<VideoFormat, VideoFormat>? {
+        if (frame.size != 3 || frame[0] != 'e'.code.toByte()) return null
+        val active = VideoFormat.fromWire(frame[1]) ?: return null
+        val preferred = VideoFormat.fromWire(frame[2]) ?: return null
+        if (preferred.wireValue < active.wireValue) return null
+        return active to preferred
+    }
 
     fun buildChooseDisplayMessage(displayId: Long): ByteArray =
         byteArrayOf('S'.code.toByte()) + u64Be(displayId)

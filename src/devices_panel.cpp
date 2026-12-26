@@ -11,6 +11,7 @@
 #include "release_version.h"
 #include "transfer_bar.h"
 #include "virtual_display.h"
+#include "wwmm_theme.h"
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -310,16 +311,15 @@ class ToolbarButton final : public QPushButton {
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        const bool dark = darkPalette(palette());
+        const auto &theme = uiTheme(darkPalette(palette()));
         const bool highlighted = isChecked() || isDown();
         if (highlighted || underMouse() || hasFocus()) {
-            const auto fill = highlighted ? QColor(dark ? "#394D68" : "#DCE7F6")
-                                          : QColor(dark ? "#333944" : "#E2E7EF");
+            const QColor fill(isDown() ? theme.pressed : highlighted ? theme.selected : theme.hover);
             painter.setBrush(isEnabled() ? QBrush(fill) : Qt::NoBrush);
-            painter.setPen(hasFocus() ? QPen(palette().color(QPalette::Highlight)) : Qt::NoPen);
+            painter.setPen(hasFocus() ? QPen(QColor(theme.accent)) : QPen(Qt::NoPen));
             painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
         }
-        const auto color = palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::WindowText);
+        const QColor color(isEnabled() ? theme.text : theme.disabled);
         painter.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
         if (icon_ == Icon::Text) {
@@ -443,15 +443,15 @@ void paintDeviceButton(QPainter &painter, const QRect &rect, DeviceButton button
     painter.save();
     painter.setPen(Qt::NoPen);
     if (hovered && enabled) {
-        painter.setBrush(QColor(dark ? "#465671" : "#CADBF0"));
+        painter.setBrush(QColor(dark ? "#385582" : "#CADBF0"));
         painter.drawEllipse(QRectF(rect));
     }
     painter.translate(QRectF(rect).center());
     if (compact)
         painter.scale(0.85, 0.85);
     const auto color = !enabled ? QColor(dark ? "#8691A3" : "#788596")
-                       : button == DeviceButton::Power ? QColor(dark ? "#B5D2FF" : "#2C5B95")
-                                                       : QColor(dark ? "#D0DAE8" : "#455468");
+                       : button == DeviceButton::Power ? QColor(dark ? "#AACBFF" : "#235BB9")
+                                                       : QColor(dark ? "#C9D8EF" : "#445977");
     painter.setPen(QPen(color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.setBrush(Qt::NoBrush);
     if (button == DeviceButton::Power) {
@@ -505,19 +505,22 @@ class DeviceDelegate final : public QStyledItemDelegate {
         const bool selected = opt.state.testFlag(QStyle::State_Selected);
         const bool focused = opt.state.testFlag(QStyle::State_HasFocus);
         const bool dark = darkPalette(opt.palette);
-        const auto fill = selected ? QColor(dark ? "#2B3B54" : "#DCE7F6") : QColor(dark ? "#282D36" : "#F8F9FB");
-        const auto border = focused ? opt.palette.color(QPalette::Highlight)
-                            : selected ? QColor(dark ? "#617A9C" : "#9FB8D8")
-                                       : QColor(dark ? "#454D5C" : "#D9DFE7");
+        const auto &theme = uiTheme(dark);
+        const QColor fill(selected ? theme.selected : dark ? theme.surface : "#FDFEFF");
+        const QColor border(focused ? theme.accent : selected ? theme.selectedBorder : theme.border);
         const int os = index.data(osRole).toInt();
         const bool online = index.data(onlineRole).toBool();
-        const auto dot = online ? QColor(dark || !compact_ ? "#79DDA4" : "#27854E")
-                                : QColor(dark || !compact_ ? "#A5AFBE" : "#758092");
+        const auto dot = online ? QColor(dark || !compact_ ? "#63E0B4" : "#0B8766")
+                                : QColor(dark || !compact_ ? "#A5AFBE" : "#68768C");
 
         QPainterPath card;
         card.addRoundedRect(QRectF(layout.card).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9);
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
+        // 在现有行间留白内绘制卡片下缘阴影，不扩大行高或改变点击区域。
+        const QColor shadow(dark ? (selected ? "#54061329" : "#38050B19")
+                                 : (selected ? "#1D205BCD" : "#0D233F70"));
+        painter->fillPath(card.translated(0, selected || dark ? 2 : 1), shadow);
         painter->fillPath(card, fill);
         painter->save();
         painter->setClipPath(card, Qt::IntersectClip);
@@ -529,7 +532,7 @@ class DeviceDelegate final : public QStyledItemDelegate {
             painter->fillRect(layout.preview, preview);
             const QPoint center = layout.preview.center();
             paintSystemIcon(*painter, QRect(center - QPoint(18, 18), QSize(36, 36)), os,
-                            QColor(os == int(DesktopOS::windows) ? "#C2DAFF" : "#E5EBF4"));
+                            QColor(os == int(DesktopOS::windows) ? "#AACBFF" : "#E5EBF4"));
             painter->setPen(Qt::NoPen);
             painter->setBrush(dot);
             painter->drawEllipse(QPointF(layout.preview.left() + 14, layout.preview.bottom() - 13), 4.5, 4.5);
@@ -569,7 +572,7 @@ class DeviceDelegate final : public QStyledItemDelegate {
     void paintIdentity(QPainter &painter, const QRect &line, const QStyleOptionViewItem &opt, const QModelIndex &index,
                        int os, bool dark, const QColor &dot) const
     {
-        const auto text = QColor(dark ? "#EDF1F7" : "#253247");
+        const QColor text(uiTheme(dark).text);
         const int iconSize = compact_ ? 18 : 16;
         const int y = line.center().y();
         paintSystemIcon(painter, QRect(line.left(), y - iconSize / 2, iconSize, iconSize), os, text);
@@ -636,25 +639,25 @@ class DeviceDelegate final : public QStyledItemDelegate {
                                      state == DevicesPanel::tr("公网可用");
             const bool restricted = state == DevicesPanel::tr("仅主控");
             if (onlineState)
-                paintBadge(state, stateWidth, QColor(dark ? "#263B59" : "#E3EEFC"),
-                           QColor(dark ? "#8DB8FF" : "#245DB7"));
+                paintBadge(state, stateWidth, QColor(dark ? "#293F62" : "#E4EFFF"),
+                           QColor(dark ? "#96C4FF" : "#205BCD"));
             else if (restricted)
-                paintBadge(state, stateWidth, QColor(dark ? "#473620" : "#FDF0DD"),
-                           QColor(dark ? "#FFAF62" : "#995200"));
+                paintBadge(state, stateWidth, QColor(dark ? "#473620" : "#FFF1D9"),
+                           QColor(dark ? "#FFCA83" : "#8D5100"));
             else
-                paintBadge(state, stateWidth, QColor(dark ? "#3B485C" : "#E6ECF4"), text);
+                paintBadge(state, stateWidth, QColor(dark ? "#304059" : "#E5ECF5"), text);
         }
         if (showAccount)
-            paintBadge(accountBadge, accountWidth, QColor(dark ? "#30463E" : "#DFEEE6"),
-                       QColor(dark ? "#B9E7D0" : "#285840"));
+            paintBadge(accountBadge, accountWidth, QColor(dark ? "#1B433F" : "#DDF5EC"),
+                       QColor(dark ? "#A2EFD4" : "#106047"));
         if (showAccess)
             paintBadge(access, accessWidth,
                        access == DevicesPanel::tr("免确认") || access == DevicesPanel::tr("免密码")
-                           ? QColor(dark ? "#30463E" : "#DFEEE6")
-                           : QColor(dark ? "#263B59" : "#E3EEFC"),
+                           ? QColor(dark ? "#1B433F" : "#DDF5EC")
+                           : QColor(dark ? "#293F62" : "#E4EFFF"),
                        access == DevicesPanel::tr("免确认") || access == DevicesPanel::tr("免密码")
-                           ? QColor(dark ? "#B9E7D0" : "#285840")
-                           : QColor(dark ? "#8DB8FF" : "#245DB7"));
+                           ? QColor(dark ? "#A2EFD4" : "#106047")
+                           : QColor(dark ? "#96C4FF" : "#205BCD"));
     }
 
     bool compact_ = false;
@@ -779,8 +782,8 @@ class FooterLabel final : public QLabel {
     void paintEvent(QPaintEvent *) override
     {
         const bool dark = darkPalette(palette());
-        const QColor color(ink_ == Ink::Primary ? (dark ? "#EDF1F7" : "#253247")
-                                                : (dark ? "#9AA6B8" : "#4C596B"));
+        const QColor color(ink_ == Ink::Primary ? (dark ? "#F2F6FD" : "#152640")
+                                                : (dark ? "#B3C2D8" : "#4E6079"));
         QPainter painter(this);
         painter.setPen(color);
         painter.setFont(font());
@@ -810,8 +813,8 @@ class AccountFooterBar final : public QFrame {
     {
         const bool dark = darkPalette(palette());
         QPainter painter(this);
-        painter.fillRect(rect(), QColor(dark ? "#232832" : "#F4F6F9"));
-        painter.setPen(QColor(dark ? "#343B48" : "#E4E8EF"));
+        painter.fillRect(rect(), QColor(dark ? "#192437" : "#F6F8FC"));
+        painter.setPen(QColor(dark ? "#32425A" : "#E4E8EF"));
         painter.drawLine(rect().topLeft(), rect().topRight());
     }
 
@@ -880,42 +883,42 @@ class AccountButton final : public QPushButton {
         const bool hovered = underMouse() && isEnabled();
         const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
         if (!loggedIn_) {
-            const auto fill = !isEnabled() ? QColor(dark ? "#343D4D" : "#D8DCE3")
+            const auto fill = !isEnabled() ? QColor(dark ? "#31425C" : "#D5DFEC")
                                : isDown() ? QColor(dark ? "#2B5AA8" : "#184283")
-                               : hovered ? QColor(dark ? "#3F76D4" : "#1E4F9E")
-                                         : QColor(dark ? "#346AC4" : "#245DB7");
+                               : hovered ? QColor(dark ? "#2758B9" : "#194BAE")
+                                         : QColor(dark ? "#3163CA" : "#205BCD");
             painter.setPen(Qt::NoPen);
             painter.setBrush(fill);
             painter.drawRoundedRect(card, 7, 7);
             if (hasFocus()) {
                 painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(QColor(dark ? "#B5D2FF" : "#FFFFFF"), 1.4));
+                painter.setPen(QPen(QColor(dark ? "#AACBFF" : "#FFFFFF"), 1.4));
                 painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
             }
             auto font = this->font();
             font.setWeight(QFont::DemiBold);
             painter.setFont(font);
-            painter.setPen(QColor(isEnabled() ? "#FFFFFF" : (dark ? "#7F8A9C" : "#707B8C")));
+            painter.setPen(QColor(isEnabled() ? "#FFFFFF" : (dark ? "#93A5C0" : "#627087")));
             painter.drawText(rect(), Qt::AlignCenter, text());
             return;
         }
-        const auto fill = isDown() ? QColor(dark ? "#2E3542" : "#E2E6ED")
-                          : hovered ? QColor(dark ? "#343D4D" : "#F4F6F9")
-                                    : QColor(dark ? "#282D36" : "#FFFFFF");
-        const QColor border(hasFocus() ? (dark ? "#5B96F7" : "#245DB7")
-                                       : (dark ? "#454D5C" : "#D9DFE7"));
+        const auto fill = isDown() ? QColor(dark ? "#2E3542" : "#DFE7F3")
+                          : hovered ? QColor(dark ? "#31425C" : "#F6F8FC")
+                                    : QColor(dark ? "#202C40" : "#FFFFFF");
+        const QColor border(hasFocus() ? (dark ? "#74ABFF" : "#205BCD")
+                                       : (dark ? "#394960" : "#D9E2EE"));
         painter.setPen(QPen(border, 1));
         painter.setBrush(fill);
         painter.drawRoundedRect(card, 15, 15);
 
-        const QColor dotColor(online_ ? (dark ? "#79DDA4" : "#27854E")
-                                      : (dark ? "#FFAF62" : "#C77B14"));
+        const QColor dotColor(online_ ? (dark ? "#63E0B4" : "#0B8766")
+                                      : (dark ? "#FFCA83" : "#C77B14"));
         const QPointF dotCenter(12, height() / 2.0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(dotColor);
         painter.drawEllipse(dotCenter, 3.5, 3.5);
 
-        const QColor textColor(dark ? "#EDF1F7" : "#253247");
+        const QColor textColor(dark ? "#F2F6FD" : "#152640");
         painter.setPen(textColor);
         painter.setFont(font());
         const QFontMetrics metrics(font());
@@ -925,7 +928,7 @@ class AccountButton final : public QPushButton {
         const int textWidth = qMax(0, textRight - textLeft);
         const auto shown = metrics.elidedText(displayName_, Qt::ElideRight, textWidth);
         painter.drawText(QRect(textLeft, 0, textWidth, height()), Qt::AlignVCenter | Qt::AlignLeft, shown);
-        painter.setPen(QColor(dark ? "#9AA6B8" : "#4C596B"));
+        painter.setPen(QColor(dark ? "#B3C2D8" : "#4E6079"));
         painter.drawText(QRect(textRight, 0, arrowWidth + 2, height()), Qt::AlignVCenter | Qt::AlignRight,
                          QStringLiteral("▾"));
     }
@@ -1244,10 +1247,9 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     header->setSpacing(8);
     header->addStretch();
     layout->addWidget(toolbar);
-    auto *divider = new QFrame(this);
-    divider->setFixedHeight(1);
-    divider->setStyleSheet(QStringLiteral("background-color: palette(midlight); border: none;"));
-    layout->addWidget(divider);
+    divider_ = new QFrame(this);
+    divider_->setFixedHeight(1);
+    layout->addWidget(divider_);
 
     auto *viewButtons = new QHBoxLayout;
     viewButtons->setSpacing(2);
@@ -1413,17 +1415,6 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 
     pairCodeCard_ = new QFrame(this);
     pairCodeCard_->setObjectName("pairCodeCard");
-    pairCodeCard_->setStyleSheet(QStringLiteral(R"(
-        QFrame#pairCodeCard {
-            background: palette(base); border: 1px solid palette(midlight); border-radius: 10px;
-        }
-        QProgressBar#pairCountdownBar {
-            background: palette(midlight); border: none; border-radius: 3px;
-        }
-        QProgressBar#pairCountdownBar::chunk {
-            background: palette(highlight); border-radius: 3px;
-        }
-    )"));
     auto *card = new QVBoxLayout(pairCodeCard_);
     card->setContentsMargins(12, 10, 12, 10);
     card->setSpacing(6);
@@ -1793,9 +1784,62 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             tryAutoConnect();
         }
     });
+    refreshTheme();
     refreshList();
     updateLocalEndpoints();
     updateOffer();
+}
+
+void DevicesPanel::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (darkTheme_.has_value() &&
+        (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange))
+        refreshTheme();
+}
+
+void DevicesPanel::paintEvent(QPaintEvent *)
+{
+    QPainter(this).fillRect(rect(), QColor(uiTheme(darkPalette(palette())).window));
+}
+
+void DevicesPanel::refreshTheme()
+{
+    // 保留面板继承的原生调色板作为换肤依据，避免已着色的子控件把旧主题带到下一次切换。
+    const bool dark = darkPalette(palette());
+    if (darkTheme_ == dark)
+        return;
+    darkTheme_ = dark;
+    const auto &c = uiTheme(dark);
+    auto colors = palette();
+    colors.setColor(QPalette::Window, QColor(c.window));
+    colors.setColor(QPalette::WindowText, QColor(c.text));
+    colors.setColor(QPalette::Text, QColor(c.text));
+    colors.setColor(QPalette::Base, QColor(c.surface));
+    colors.setColor(QPalette::Highlight, QColor(c.primary));
+    list_->setPalette(colors);
+    for (auto *label : {empty_, issue_, status_})
+        label->setPalette(colors);
+    divider_->setStyleSheet(QStringLiteral("background:%1; border:none;").arg(c.divider));
+    pairCodeCard_->setStyleSheet(QStringLiteral(R"(
+        QFrame#pairCodeCard { background:%1; border:1px solid %2; border-radius:10px; }
+        QLabel, QCheckBox { color:%3; }
+        QProgressBar#pairCountdownBar { background:%4; border:none; border-radius:3px; }
+        QProgressBar#pairCountdownBar::chunk { background:%5; border-radius:3px; }
+        QPushButton { background:%6; color:%3; border:1px solid %2; border-radius:6px; padding:4px 9px; }
+        QPushButton:hover { background:%7; }
+        QPushButton:focus { border-color:%5; }
+        QPushButton:disabled, QCheckBox:disabled { color:%8; }
+    )").arg(c.surface, c.border, c.text, c.divider, c.accent, c.button, c.hover, c.disabled));
+    code_->setStyleSheet(QStringLiteral(
+        "QLineEdit { color:%1; background:%2; border:1px solid %3; border-radius:7px; padding:5px 8px; }"
+        "QLineEdit:focus { border-color:%4; }").arg(c.text, c.surface, c.border, c.accent));
+    pair_->setStyleSheet(QStringLiteral(
+        "QPushButton { color:white; background:%1; border:1px solid transparent; border-radius:7px; padding:5px 12px; }"
+        "QPushButton:focus { border-color:%2; } QPushButton:hover { background:%3; }"
+        "QPushButton:disabled { background:%4; color:%5; }")
+        .arg(c.primary, c.text, dark ? "#2758B9" : "#194BAE", c.divider, c.disabled));
+    update();
 }
 
 void DevicesPanel::updateLocalEndpoints()

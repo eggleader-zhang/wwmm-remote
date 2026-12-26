@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 3.2.0 LANGUAGES C CXX)
+project(WWMMRemote VERSION 3.3.0 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -54,7 +54,7 @@ endif()
 
 add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/devices_panel.cpp src/devices_panel.h
     src/auto_start.cpp src/auto_start.h
-    src/dialog_kit.cpp src/dialog_kit.h src/internet_dialogs.cpp src/internet_dialogs.h
+    src/dialog_kit.cpp src/dialog_kit.h src/internet_dialogs.cpp src/internet_dialogs.h src/wwmm_theme.h
     src/desktop_tray.cpp src/desktop_tray.h
     src/desktop_update.cpp src/desktop_update.h
     src/virtual_display.cpp src/virtual_display.h

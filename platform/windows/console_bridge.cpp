@@ -50,6 +50,7 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
         if (size_.isValid()) started_.restart();
         needsVirtual_ = false;
         connected_ = false;
+        supportsBitrate_ = false;
         size_ = {};
         buffer_.clear();
     });
@@ -102,13 +103,15 @@ void ConsoleBridge::receive()
         if (buffer_.size() < n + 4) return;
         const auto data = buffer_.mid(4, n);
         buffer_.remove(0, n + 4);
-        if (data == "V") {
+        if (data == "B") {
+            supportsBitrate_ = true;
+        } else if (data == "V") {
             needsVirtual_ = true;
             if (changed_) changed_();
         } else if (data[0] == 'D' && n == 5) {
             needsVirtual_ = false;
             size_ = QSize(qFromBigEndian<quint16>(data.constData() + 1), qFromBigEndian<quint16>(data.constData() + 3));
-            if (!setup_.isEmpty()) send('C', setup_);
+            if (!setup_.isEmpty()) sendSetup();
             if (changed_) changed_();
         } else if (data[0] == 'F' && n > 10 && frame_ &&
                    qFromBigEndian<quint32>(data.constData() + 1) == generation_) {
@@ -123,24 +126,47 @@ void ConsoleBridge::receive()
     }
 }
 
-std::unique_ptr<DesktopCapture> ConsoleBridge::capture(EncodedFrame frame, VideoQuality quality, VideoCodec codec, VideoChroma chroma)
+void ConsoleBridge::sendSetup()
+{
+    // 老版锁屏进程只接受固定长度的启动帧。收到能力通告后才附加当前的编码目标。
+    auto payload = setup_;
+    if (supportsBitrate_ && bitrate_ > 0) {
+        payload.resize(11);
+        qToBigEndian(quint32(bitrate_), payload.data() + 7);
+    }
+    send('C', payload);
+}
+
+void ConsoleBridge::setBitrate(int rate)
+{
+    bitrate_ = rate;
+    if (supportsBitrate_ && size_.isValid()) {
+        QByteArray payload(4, '\0');
+        qToBigEndian(quint32(rate), payload.data());
+        send('B', payload);
+    }
+}
+
+std::unique_ptr<DesktopCapture> ConsoleBridge::capture(EncodedFrame frame, VideoQuality quality, VideoCodec codec,
+                                                       VideoChroma chroma, int initialBitrate)
 {
     class Capture final : public DesktopCapture {
       public:
         explicit Capture(ConsoleBridge *bridge) : bridge_(bridge) {}
         void refresh() override { if (bridge_) bridge_->send('R'); }
-        void setBitrate(int) override {}
+        void setBitrate(int rate) override { if (bridge_) bridge_->setBitrate(rate); }
       private:
         QPointer<ConsoleBridge> bridge_;
     };
     frame_ = std::move(frame);
+    bitrate_ = initialBitrate;
     QByteArray setup(7, '\0');
     qToBigEndian(++generation_, setup.data());
     setup[4] = char(quality);
     setup[5] = char(codec);
     setup[6] = char(chroma);
     setup_ = setup;
-    if (size_.isValid()) send('C', setup_);
+    if (size_.isValid()) sendSetup();
     return std::make_unique<Capture>(this);
 }
 }

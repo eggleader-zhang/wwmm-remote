@@ -193,7 +193,7 @@ class RemoteRouteStateTest {
     // ============================ 身份仓库读写往返 ============================
 
     /** 内存 AES-256-GCM CryptoBox：与 Android Keystore 实现的 12B IV + 密文格式一致。 */
-    private class MemoryCryptoBox : CryptoBox {
+    internal class MemoryCryptoBox : CryptoBox {
         private val key = SecretKeySpec(ByteArray(32) { 0x5a.toByte() }, "AES")
         private val random = SecureRandom()
 
@@ -215,7 +215,7 @@ class RemoteRouteStateTest {
     }
 
     /** 确定性假身份密钥提供器：JVM 测试不加载 JNI NativeCore。 */
-    private class FakeIdentityKeyProvider(seedByte: Int = 0x11) : IdentityKeyProvider {
+    internal class FakeIdentityKeyProvider(seedByte: Int = 0x11) : IdentityKeyProvider {
         private val generatedSeed = ByteArray(32) { (seedByte + it).toByte() }
         override fun generateSeed(): ByteArray = generatedSeed.copyOf()
 
@@ -426,6 +426,53 @@ class RemoteRouteStateTest {
         )
         assertArrayEquals(byteArrayOf(0x76, 23, 0x01, 0x00, 0x00, 0x00, 60), wanView)
         assertEquals(7, wanView.size)
+    }
+
+    @Test
+    fun legacyHostRepliesReadCursorFlagAfterVersion() {
+        // 局域网响应中，控制模式比只读模式多一个平台字节，末尾均为协议版本和光标开关。
+        val rejected = mutableListOf<String>()
+        for (version in 16..18) {
+            for (interactive in listOf(false, true)) {
+                val header = if (interactive) byteArrayOf(0x61, 0x45, 0x67, 0x01) else byteArrayOf(0x79, 0x45, 0x67)
+                fun parse(flag: Int) = RemoteProtocol.parseHostReply(
+                    header + byteArrayOf(version.toByte(), flag.toByte()), internet = false, interactive = interactive
+                )
+                assertNull(parse(2))
+                assertNull(parse(255))
+                for (flag in 0..1) {
+                    val ready = parse(flag) as? RemoteProtocol.HostReply.Ready
+                    if (ready == null) {
+                        rejected += "v$version interactive=$interactive cursor=$flag"
+                        continue
+                    }
+                    assertEquals(flag == 1, ready.captureCursor)
+                    assertTrue(ready.cursorProtocol)
+                    assertEquals(version >= 17, ready.rttProtocol)
+                    assertEquals(version >= 18, ready.frameRateProtocol)
+                    assertFalse(ready.codecProtocol)
+                }
+            }
+        }
+        assertTrue("合法局域网响应被拒绝 $rejected", rejected.isEmpty())
+    }
+
+    @Test
+    fun legacyCodecReplyAllowsNegotiatedHevcWithoutBitrateExtension() {
+        // v19–21 已有编码协商，但没有 v22 的初始媒体偏好，不能据此认定支持三字节码率帧。
+        for (version in 19..21) {
+            val reply = byteArrayOf(0x61, 0x45, 0x67, 0x01, version.toByte(), 1, 1, 1)
+            fun parse(limit: VideoFormat) = RemoteProtocol.parseHostReply(
+                reply, internet = false, interactive = true, expectedFormatLimit = limit
+            )
+            val ready = parse(VideoFormat.HEVC_420) as RemoteProtocol.HostReply.Ready
+            assertEquals(VideoFormat.HEVC_420, ready.format)
+            assertTrue(ready.codecProtocol)
+            assertEquals(version >= 20, ready.cursorShapeProtocol)
+            assertEquals(version >= 21, ready.capsLockProtocol)
+            assertFalse(ready.initialMediaPrefsProtocol)
+            assertNull(parse(VideoFormat.AVC_420))
+        }
     }
 
     @Test

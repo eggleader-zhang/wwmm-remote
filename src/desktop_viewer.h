@@ -64,6 +64,7 @@ class DesktopViewer final : public QDialog {
     void insertSessionAction(QAction *action);
     void showQuality(VideoQuality limit, VideoQuality active);
     void showFrameRate(int limit, int active, bool supported = true);
+    void showBitrateLimit(int mbps, bool supported);
     void showVideoFormat(wwmm::VideoCodec preferredCodec, wwmm::VideoChroma preferredChroma,
                          wwmm::VideoCodec activeCodec, wwmm::VideoChroma activeChroma,
                          bool supported, bool hevcSupported, bool chroma444Supported);
@@ -81,6 +82,7 @@ class DesktopViewer final : public QDialog {
     void displayRequested(quint64 id);
     void qualityRequested(wwmm::VideoQuality quality);
     void frameRateRequested(int fps);
+    void bitrateLimitRequested(int mbps);
     void videoFormatRequested(wwmm::VideoCodec codec, wwmm::VideoChroma chroma);
     void soundRequested(bool enable);
     void fileDropped(const QString &path);

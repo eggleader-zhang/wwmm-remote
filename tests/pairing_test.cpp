@@ -78,6 +78,7 @@
 #include <QXmlStreamReader>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #ifdef Q_OS_MACOS
 #include <Security/Security.h>
@@ -349,17 +350,18 @@ CursorShape testViewerCursor()
     return shape;
 }
 
-bool connectSessionData(Node &sender, SessionData &outgoing, Node &receiver, SessionData &incoming)
+bool connectSessionData(Node &sender, SessionData &outgoing, Node &receiver, SessionData &incoming, bool enhanced = false)
 {
     QString error;
     if (!sender.store.remember(receiver.store.publicKey(), receiver.name, error) ||
         !receiver.store.remember(sender.store.publicKey(), sender.name, error))
         return false;
     const auto link = sender.links.first();
-    const auto offer = outgoing.listen(link, link.address, receiver.store.publicKey(), true);
+    const auto offer = outgoing.listen(link, link.address, receiver.store.publicKey(), true,
+                                       NetworkScope::DirectLinkOnly, enhanced);
     if (offer.isEmpty())
         return false;
-    incoming.join(link, link.address, sender.store.publicKey(), offer, true);
+    incoming.join(link, link.address, sender.store.publicKey(), offer, true, NetworkScope::DirectLinkOnly, enhanced);
     return true;
 }
 
@@ -2010,14 +2012,14 @@ class PairTest : public QObject
             }
             return false;
         };
-        QCOMPARE(sample(dialog, {3, 3}), QColor("#ECEEF2"));
-        QCOMPARE(sample(*icon, {10, 10}), QColor("#E3EEFC"));
-        QCOMPARE(sample(*bar, {20, 4}), QColor("#245DB7"));
-        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#E2E6ED"));
-        QVERIFY(hasColor(*subtitle, QColor("#4C596B")));
-        QVERIFY(hasColor(*status, QColor("#263247")));
-        QVERIFY(hasColor(*detail, QColor("#4C596B")));
-        QVERIFY(hasColor(*percent, QColor("#245DB7")));
+        QCOMPARE(sample(dialog, {3, 3}), QColor("#EFF3F9"));
+        QCOMPARE(sample(*icon, {10, 10}), QColor("#E4EFFF"));
+        QCOMPARE(sample(*bar, {20, 4}), QColor("#205BCD"));
+        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#DFE7F3"));
+        QVERIFY(hasColor(*subtitle, QColor("#4E6079")));
+        QVERIFY(hasColor(*status, QColor("#182842")));
+        QVERIFY(hasColor(*detail, QColor("#4E6079")));
+        QVERIFY(hasColor(*percent, QColor("#205BCD")));
         if (scheme == Qt::ColorScheme::Unknown) {
             QApplication::setPalette(dark);
         } else {
@@ -2025,21 +2027,21 @@ class PairTest : public QObject
             if (hints->colorScheme() != Qt::ColorScheme::Dark)
                 QSKIP("当前窗口平台不支持测试时覆盖系统主题");
         }
-        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#1E222A"));
-        QCOMPARE(sample(*icon, {10, 10}), QColor("#263B59"));
-        QCOMPARE(sample(*bar, {20, 4}), QColor("#5B96F7"));
-        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#343B48"));
+        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#141E2F"));
+        QCOMPARE(sample(*icon, {10, 10}), QColor("#293F62"));
+        QCOMPARE(sample(*bar, {20, 4}), QColor("#74ABFF"));
+        QCOMPARE(sample(*bar, {bar->width() - 20, 4}), QColor("#32425A"));
         overrideTextPalette();
-        QVERIFY(hasColor(*subtitle, QColor("#9AA6B8")));
-        QVERIFY(hasColor(*status, QColor("#E8EDF5")));
-        QVERIFY(hasColor(*detail, QColor("#9AA6B8")));
-        QVERIFY(hasColor(*percent, QColor("#8DB8FF")));
+        QVERIFY(hasColor(*subtitle, QColor("#B3C2D8")));
+        QVERIFY(hasColor(*status, QColor("#EAF1FC")));
+        QVERIFY(hasColor(*detail, QColor("#B3C2D8")));
+        QVERIFY(hasColor(*percent, QColor("#96C4FF")));
         QCOMPARE(dialog.size(), QSize(400, 226));
         if (scheme == Qt::ColorScheme::Unknown)
             dialog.setPalette(light);
         else
             hints->setColorScheme(Qt::ColorScheme::Light);
-        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#ECEEF2"));
+        QTRY_COMPARE(sample(dialog, {3, 3}), QColor("#EFF3F9"));
     }
 
     void alreadyCurrentRelease()
@@ -4949,7 +4951,7 @@ class PairTest : public QObject
                 palette.setColor(QPalette::Window, QColor(dark ? "#16181B" : "#F5F6F7"));
                 dialog.setPalette(palette);
             }
-            QTRY_VERIFY(header->styleSheet().contains(dark ? "#1E222A" : "#ECEEF2"));
+            QTRY_VERIFY(header->styleSheet().contains(dark ? "#141E2F" : "#EFF3F9"));
         };
 
         setTheme(false);
@@ -5180,7 +5182,7 @@ class PairTest : public QObject
         QVERIFY(header && tabs && center && network && popup);
         QTest::mouseClick(center, Qt::LeftButton);
         QTRY_VERIFY(popup->isVisible());
-        QVERIFY(header->styleSheet().contains("#ECEEF2") && popup->styleSheet().contains("#263247"));
+        QVERIFY(header->styleSheet().contains("#EFF3F9") && popup->styleSheet().contains("#182842"));
         const auto lightControl = center->icon().pixmap(16).toImage();
         const auto lightSignal = network->pixmap().toImage();
         const auto lightTab = tabs->tabIcon(0).pixmap(16).toImage();
@@ -5191,7 +5193,7 @@ class PairTest : public QObject
             if (hints->colorScheme() != Qt::ColorScheme::Dark)
                 QSKIP("当前窗口平台不支持测试时覆盖系统主题");
         }
-        QTRY_VERIFY(header->styleSheet().contains("#1E222A") && popup->styleSheet().contains("#E8EDF5"));
+        QTRY_VERIFY(header->styleSheet().contains("#141E2F") && popup->styleSheet().contains("#EAF1FC"));
         QVERIFY(popup->isVisible());
         QVERIFY(center->icon().pixmap(16).toImage() != lightControl);
         QVERIFY(network->pixmap().toImage() != lightSignal);
@@ -5201,7 +5203,135 @@ class PairTest : public QObject
             dialog.setPalette(light);
         else
             hints->setColorScheme(Qt::ColorScheme::Light);
-        QTRY_VERIFY(header->styleSheet().contains("#ECEEF2") && popup->styleSheet().contains("#263247"));
+        QTRY_VERIFY(header->styleSheet().contains("#EFF3F9") && popup->styleSheet().contains("#182842"));
+    }
+
+    void sessionStatusThemeChange()
+    {
+        if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+            QSKIP("仅使用离屏会话，避免调用系统采集。");
+        const auto original = QApplication::palette();
+        const auto restore = qScopeGuard([&] { QApplication::setPalette(original); });
+        const auto switchPalette = [&](bool dark) {
+            auto colors = original;
+            colors.setColor(QPalette::Window, QColor(dark ? "#1E222A" : "#ECEEF2"));
+            colors.setColor(QPalette::Midlight, QColor(dark ? "#1F1F1F" : "#D9DFE7"));
+            for (auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText})
+                colors.setColor(role, QColor(dark ? "#FFFFFF" : "#000000"));
+            for (auto role : {QPalette::Base, QPalette::Button})
+                colors.setColor(role, QColor(dark ? "#171717" : "#FFFFFF"));
+            QApplication::setPalette(colors);
+            QCoreApplication::processEvents();
+        };
+        switchPalette(true);
+        HostPrivacyBarSession session;
+        QVERIFY(session.ready);
+        QVBoxLayout layout(&session.window);
+        layout.setContentsMargins(12, 12, 12, 12);
+        layout.addWidget(&session.controls);
+        layout.addStretch();
+        session.window.resize(420, 260);
+        session.window.show();
+        auto &card = session.controls;
+        auto *allow = card.findChild<QPushButton *>("allowDesktop");
+        auto *remember = card.findChild<QPushButton *>("rememberAccess");
+        auto *stop = card.findChild<QPushButton *>("endDesktop");
+        QVERIFY(allow && remember && stop);
+        session.request();
+        QTRY_COMPARE(session.share.state(), DesktopSession::Requested);
+        // 申请过程中切换主题不能触发授权，也不能遗漏隐藏的按钮。
+        for (const bool dark : {true, false, true}) {
+            switchPalette(dark);
+            QCOMPARE(session.share.state(), DesktopSession::Requested);
+            QVERIFY(allow->isVisible() && remember->isVisible() && stop->isVisible());
+            QVERIFY(remember->styleSheet().contains(dark ? "#3163CA" : "#205BCD"));
+            QVERIFY(allow->styleSheet().contains(dark ? "#27374F" : "#F8FAFE"));
+            QVERIFY(stop->styleSheet().contains(dark ? "#4A2637" : "#FFE9ED"));
+        }
+        allow->click();
+        QTRY_COMPARE(session.share.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(session.receive.state(), DesktopSession::Viewing);
+        session.window.resize(560, 380);
+        auto *transfer = card.findChild<QLabel *>("transferStatus");
+        auto *file = card.findChild<QPushButton *>("chooseTransferFile");
+        QLabel *status = nullptr;
+        for (auto *label : card.findChildren<QLabel *>(Qt::FindDirectChildrenOnly))
+            if (label->isVisible() && !label->text().isEmpty())
+                status = label;
+        QVERIFY(status && transfer && transfer->isVisible() && file && file->isVisible());
+        QTRY_VERIFY(session.share.dataLink().ready() && session.receive.dataLink().ready());
+        auto *clipboard = transfer->parentWidget()->findChild<QCheckBox *>();
+        QVERIFY(clipboard && clipboard->isEnabled());
+        session.receive.dataLink().enableClipboard(true);
+        if (!clipboard->isChecked())
+            clipboard->click();
+        QTRY_VERIFY(session.share.dataLink().clipboardEnabled() && session.receive.dataLink().clipboardEnabled());
+
+        const auto luminance = [](QColor c) {
+            const auto linear = [](double x) {
+                return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * linear(c.redF()) + 0.7152 * linear(c.greenF()) + 0.0722 * linear(c.blueF());
+        };
+        QStringList failures;
+        for (const bool dark : {true, false, true}) {
+            switchPalette(dark);
+            QVERIFY(file->styleSheet().contains(dark ? "#27374F" : "#F8FAFE"));
+            QVERIFY(stop->styleSheet().contains(dark ? "#4A2637" : "#FFE9ED"));
+            // 离屏后端不会对带样式表的整棵子树广播系统换肤事件，补发通知以模拟平台更新。
+            // 保留控件自己的调色板和样式表，让真实绘制结果反映二者是否匹配。
+            QEvent changed(QEvent::ApplicationPaletteChange);
+            QCoreApplication::sendEvent(&card, &changed);
+            for (auto *child : card.findChildren<QWidget *>()) {
+                QEvent notification(QEvent::ApplicationPaletteChange);
+                QCoreApplication::sendEvent(child, &notification);
+            }
+            QCoreApplication::processEvents();
+            QCOMPARE(session.share.state(), DesktopSession::Sharing);
+            QVERIFY(file->isEnabled() && clipboard->isEnabled() && clipboard->isChecked());
+            // 从同一张实际渲染图读取卡片留白和字形，避免调色板正常但样式表仍沿用旧底色。
+            const auto image = card.grab().toImage();
+            const auto scale = image.devicePixelRatio();
+            for (auto *label : {status, transfer}) {
+                const auto box = QRectF(label->mapTo(&card, QPoint{}), label->size());
+                const auto pixels = QRectF(box.topLeft() * scale, box.size() * scale).toRect();
+                QVERIFY(!pixels.isEmpty() && image.rect().contains(pixels));
+                const auto bg = image.pixelColor(qRound(5 * scale), pixels.center().y());
+                const double background = luminance(bg) + 0.05;
+                double contrast = 1;
+                QColor ink = bg;
+                for (int y = pixels.top(); y <= pixels.bottom(); ++y) {
+                    for (int x = pixels.left(); x <= pixels.right(); ++x) {
+                        const auto color = image.pixelColor(x, y);
+                        const double foreground = luminance(color) + 0.05;
+                        const auto ratio = qMax(background, foreground) / qMin(background, foreground);
+                        if (ratio > contrast) {
+                            contrast = ratio;
+                            ink = color;
+                        }
+                    }
+                }
+                const auto details = QStringLiteral("%1 %2 底色 %3 前景 %4 对比度 %5")
+                    .arg(dark ? "深色" : "浅色", label == status ? "会话" : "传输", bg.name(), ink.name())
+                    .arg(contrast, 0, 'f', 2);
+                if (contrast < 4.5 || bg != QColor(dark ? "#202C40" : "#FFFFFF"))
+                    failures << details;
+            }
+        }
+        // 窗口隐藏时只靠应用本身的调色板传播，重新打开应直接显示浅色主题。
+        session.window.hide();
+        switchPalette(false);
+        session.window.show();
+        QTRY_VERIFY(card.isVisible() && transfer->isVisible());
+        QCOMPARE(session.share.state(), DesktopSession::Sharing);
+        QVERIFY(file->isEnabled() && clipboard->isChecked() && session.share.dataLink().clipboardEnabled());
+        const auto reopened = card.grab().toImage();
+        QCOMPARE(reopened.pixelColor(qRound(5 * reopened.devicePixelRatio()), reopened.height() / 2), QColor("#FFFFFF"));
+        QVERIFY(transfer->styleSheet().contains("#4E6079"));
+        QVERIFY(file->styleSheet().contains("#F8FAFE"));
+        session.receive.stop();
+        QTRY_COMPARE(session.share.state(), DesktopSession::Idle);
+        QVERIFY2(failures.isEmpty(), qPrintable(failures.join(u'\n')));
     }
 
     void hostPrivacyBarSharingLifecycle()
@@ -5628,6 +5758,71 @@ class PairTest : public QObject
         QCOMPARE(uniqueDownloadPath(dir.path(), "README"), dir.filePath("README (1)"));
         QVERIFY(QDir(dir.path()).mkdir("archive.zip"));
         QCOMPARE(uniqueDownloadPath(dir.path(), "archive.zip"), dir.filePath("archive (1).zip"));
+    }
+
+    void transferQueueContinuesAfterRejectedName()
+    {
+        Node sender("发送端"), receiver("接收端");
+        QVERIFY(sender.open() && receiver.open());
+        SessionData outgoing(sender.store, nullptr), incoming(receiver.store, nullptr);
+        TransferBar sending(outgoing, nullptr);
+        QVERIFY(connectSessionData(sender, outgoing, receiver, incoming, true));
+        QTRY_VERIFY(outgoing.ready() && incoming.ready());
+        // 两个平台都能创建含零宽空格的文件，增强协议会在进入传输状态前直接拒绝它。
+        const auto rejected = sender.dir.filePath(QStringLiteral("a\u200bb.txt"));
+        const auto valid = sender.dir.filePath("next.txt");
+        for (const auto &path : {rejected, valid}) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        QSignalSpy notices(&outgoing, &SessionData::notice);
+        sending.sendFiles({rejected, valid});
+        QTRY_COMPARE(notices.size(), 1);
+        QVERIFY(notices.first().first().toString().contains(QStringLiteral("文件名")));
+        QTRY_COMPARE(incoming.fileState(), SessionData::Offered);
+        QCOMPARE(incoming.fileName(), QStringLiteral("next.txt"));
+        incoming.cancelFile();
+        QTRY_COMPARE(outgoing.fileState(), SessionData::NoFile);
+        // 最后一项被拒时也应清空旧批次，下一次发送的进度重新从第一项开始。
+        notices.clear();
+        sending.sendFile(rejected);
+        QTRY_COMPARE(notices.size(), 1);
+        sending.sendFile(valid);
+        QTRY_COMPARE(incoming.fileState(), SessionData::Offered);
+        auto *status = sending.findChild<QLabel *>("transferStatus");
+        QVERIFY(status && status->text().startsWith("(1/1)"));
+        incoming.cancelFile();
+        QTRY_COMPARE(outgoing.fileState(), SessionData::NoFile);
+    }
+
+    void transferOfferFitsNarrowHost()
+    {
+        Node sender("发送端"), receiver("接收端");
+        QVERIFY(sender.open() && receiver.open());
+        SessionData outgoing(sender.store, nullptr), incoming(receiver.store, nullptr);
+        TransferBar receiving(incoming, nullptr);
+        // 420 像素主窗扣除两侧各 12 像素外边距与 9 像素卡片内边距。
+        constexpr int narrowWidth = 420 - 2 * (12 + 9);
+        receiving.resize(narrowWidth, 100);
+        receiving.show();
+        QVERIFY(connectSessionData(sender, outgoing, receiver, incoming, true));
+        QTRY_VERIFY(outgoing.ready() && incoming.ready());
+        const auto name = QStringLiteral("release-notes-with-a-very-long-application-version-number.pdf");
+        QFile file(sender.dir.filePath(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+        outgoing.offerFile(file.fileName());
+        QTRY_COMPARE(incoming.fileState(), SessionData::Offered);
+        auto *status = receiving.findChild<QLabel *>("transferStatus");
+        QVERIFY(status);
+        QTRY_VERIFY(receiving.minimumSizeHint().width() <= narrowWidth);
+        QVERIFY(!status->text().contains(name));
+        const auto narrowText = status->text();
+        receiving.resize(518, 100);
+        QTRY_VERIFY(status->text().size() > narrowText.size());
+        QCOMPARE(incoming.fileName(), name);
+        incoming.cancelFile();
+        QTRY_COMPARE(outgoing.fileState(), SessionData::NoFile);
     }
 
     void transferQueueAndCompletion()

@@ -50,9 +50,12 @@ import com.wwmm.remote.core.AccountPhase
 import com.wwmm.remote.core.ApiResult
 import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.core.ReleaseInfo
+import com.wwmm.remote.core.SUPPORTED_BITRATE_LIMITS_MBPS
 import com.wwmm.remote.core.TouchMode
 import com.wwmm.remote.core.UpdateState
+import com.wwmm.remote.core.VideoCodec
 import com.wwmm.remote.core.VideoQuality
+import com.wwmm.remote.core.bitrateLimitLabel
 import com.wwmm.remote.core.isValidDeviceName
 import com.wwmm.remote.ui.components.AccessModeBadge
 import com.wwmm.remote.ui.components.OutlineBox
@@ -66,6 +69,7 @@ import com.wwmm.remote.ui.components.WwmmBadge
 import com.wwmm.remote.ui.components.WwmmCard
 import com.wwmm.remote.ui.dialogs.LanPairingDialog
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import com.wwmm.remote.ui.theme.actionElevation
 import kotlinx.coroutines.launch
 
 /**
@@ -244,10 +248,10 @@ fun AccountSettingsScreen(
                     Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = onOpenAuth,
-                        modifier = Modifier.fillMaxWidth().height(40.dp),
+                        modifier = Modifier.fillMaxWidth().height(40.dp).actionElevation(colors, 9.dp),
                         shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.primary,
+                            containerColor = colors.buttonPrimary,
                             contentColor = colors.onPrimary
                         )
                     ) {
@@ -501,6 +505,40 @@ fun AccountSettingsScreen(
                         }
                         scope.launch {
                             container.updatePreferences { it.copy(preferredFps = fps) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                PreferenceLabel("默认编码")
+                Spacer(Modifier.height(6.dp))
+                val codecOptions = listOf("H.264", "H.265")
+                val codecIndex = if (prefs.preferredCodec == VideoCodec.HEVC) 1 else 0
+                SegmentedOptions(
+                    options = codecOptions,
+                    selectedIndex = codecIndex,
+                    onSelect = { index ->
+                        val codec = if (index == 1) VideoCodec.HEVC else VideoCodec.H264
+                        scope.launch {
+                            container.updatePreferences { it.copy(preferredCodec = codec) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                PreferenceLabel("默认码率上限")
+                Spacer(Modifier.height(6.dp))
+                val bitrateOptions = SUPPORTED_BITRATE_LIMITS_MBPS.map { bitrateLimitLabel(it) }
+                val bitrateIndex = SUPPORTED_BITRATE_LIMITS_MBPS
+                    .indexOf(prefs.preferredBitrateMbps)
+                    .takeIf { it >= 0 } ?: 0
+                SegmentedOptions(
+                    options = bitrateOptions,
+                    selectedIndex = bitrateIndex,
+                    onSelect = { index ->
+                        val mbps = SUPPORTED_BITRATE_LIMITS_MBPS.getOrNull(index) ?: 0
+                        scope.launch {
+                            container.updatePreferences { it.copy(preferredBitrateMbps = mbps) }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -825,16 +863,16 @@ private fun PreferenceLabel(text: String) {
     val colors = LocalWwmmColors.current
     Text(
         text = text,
-        color = colors.textPrimary,
+        color = colors.controlText,
         fontSize = 13.sp,
-        fontWeight = FontWeight.Medium
+        fontWeight = FontWeight.SemiBold
     )
 }
 
 @Composable
 private fun appSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = LocalWwmmColors.current.onPrimary,
-    checkedTrackColor = LocalWwmmColors.current.primary,
+    checkedThumbColor = LocalWwmmColors.current.switchThumb,
+    checkedTrackColor = LocalWwmmColors.current.buttonPrimary,
     uncheckedThumbColor = LocalWwmmColors.current.textSecondary,
     uncheckedTrackColor = LocalWwmmColors.current.border,
     uncheckedBorderColor = LocalWwmmColors.current.border

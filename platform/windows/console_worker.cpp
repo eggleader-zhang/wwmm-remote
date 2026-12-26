@@ -17,7 +17,7 @@ QString processSid(HANDLE process);
 QString tokenSid(HANDLE token);
 std::unique_ptr<InputSink> createConsoleLockInput(quint64 display, std::function<bool()> active, DWORD *lastError = nullptr);
 std::unique_ptr<DesktopCapture> captureConsoleLock(EncodedFrame, MediaError, quint64, VideoQuality,
-                                                  VideoCodec, VideoChroma, std::function<bool()>);
+                                                  VideoCodec, VideoChroma, int, std::function<bool()>);
 namespace {
 struct Handle {
     HANDLE value{};
@@ -184,7 +184,8 @@ class LockConnection {
         QByteArray dimensions(4, '\0');
         qToBigEndian(quint16(monitor.pixels.width()), dimensions.data());
         qToBigEndian(quint16(monitor.pixels.height()), dimensions.data() + 2);
-        if (!send('D', dimensions)) return;
+        // 旧客户端会跳过未知通告，新客户端可从首帧起沿用主会话的目标码率。
+        if (!send('B', {}) || !send('D', dimensions)) return;
         DWORD lastInputError = ERROR_SUCCESS;
         std::unique_ptr<InputSink> sink;
         std::unique_ptr<HostInput> keys;
@@ -195,16 +196,19 @@ class LockConnection {
             keys = std::make_unique<HostInput>(source, DesktopOS::windows, *sink);
         }
         std::unique_ptr<DesktopCapture> capture;
+        const auto maxBitrate = quint32(qualityBitrate(VideoQuality::UHD, 120, VideoCodec::HEVC, VideoChroma::YUV444));
         while (!failed_ && active()) {
             DWORD bytes = 0;
             if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &bytes, nullptr)) break;
             if (!bytes) { Sleep(25); continue; }
             const auto msg = command(pipe_);
             if (msg.isEmpty() || failed_ || !active()) break;
-            if (msg[0] == 'C' && msg.size() == 8) {
+            if (msg[0] == 'C' && (msg.size() == 8 || msg.size() == 12)) {
                 const auto quality = VideoQuality(qint8(msg[5]));
                 const auto codec = VideoCodec(msg[6]);
                 const auto chroma = VideoChroma(msg[7]);
+                const auto bitrate = msg.size() == 12 ? qFromBigEndian<quint32>(msg.constData() + 8) : 0u;
+                if (msg.size() == 12 && (bitrate < 3000000 || bitrate > maxBitrate)) break;
                 if (quality < VideoQuality::HD || quality > VideoQuality::UHD || codec > VideoCodec::HEVC ||
                     chroma > VideoChroma::YUV444 || (codec == VideoCodec::H264 && chroma != VideoChroma::YUV420)) break;
                 capture.reset();
@@ -219,7 +223,11 @@ class LockConnection {
                 }, [this](QString reason) {
                     if (active()) send('E', reason.toUtf8());
                     failed_ = true;
-                }, monitor.id, quality, codec, chroma, [this] { return active(); });
+                }, monitor.id, quality, codec, chroma, int(bitrate), [this] { return active(); });
+            } else if (msg[0] == 'B' && msg.size() == 5) {
+                const auto bitrate = qFromBigEndian<quint32>(msg.constData() + 1);
+                if (bitrate < 3000000 || bitrate > maxBitrate) break;
+                if (capture) capture->setBitrate(int(bitrate));
             } else if (msg == "R") {
                 if (capture) capture->refresh();
             } else if (msg[0] == 'I' && keys) {

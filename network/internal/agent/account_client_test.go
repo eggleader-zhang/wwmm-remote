@@ -563,6 +563,36 @@ func setupTwoAccountPeers(t *testing.T, srv *accountTestServer, email, password,
 	return a, b, pubA, pubB, authA, authB
 }
 
+func TestAccountPresenceDoesNotOverrideReceivingDisabled(t *testing.T) {
+	// 直接驱动事件循环的两个处理函数，固定目录快照和旧 presence 回包的到达顺序。
+	peer := &accountPeer{signal: make(chan struct{}, 1)}
+	a := New(peer)
+	a.accountMode = true
+	device := p.DeviceSummary{ID: "123456789012", Pub: bytes.Repeat([]byte{1}, 32), Online: true, Receiving: false}
+	body, err := json.Marshal([]p.DeviceSummary{device})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.handle(p.Envelope{Message: p.Message{Op: "devices", Body: string(body)}})
+	if len(a.pendingPresence) != 0 {
+		t.Error("账号目录已包含在线状态，不应再发旧模式的可接收性查询")
+	}
+	presence := p.Envelope{Message: p.Message{Op: "presence", To: device.ID}}
+	a.handle(presence)
+	if len(peer.events) != 1 || peer.events[0].Op != "devices" {
+		t.Fatal("迟到的不可接收通知不应把在线设备标为离线")
+	}
+
+	// 切换回旧接入码模式后，在线探测和结果投递仍按原协议执行。
+	a.shutdown()
+	a.config.Peers = map[string][]byte{device.ID: device.Pub}
+	a.refresh()
+	a.handle(presence)
+	if len(a.pendingPresence) != 1 || len(peer.events) != 2 || peer.events[1].Op != "presence" || peer.events[1].Online {
+		t.Fatal("旧模式的可接收性查询失效")
+	}
+}
+
 func TestAccountDevicesBroadcastAndDisconnect(t *testing.T) {
 	srv := startAccountServer(t)
 	a, b, _, _, authA, authB := setupTwoAccountPeers(t, srv, "broadcast@example.com", "broadcast-pass-123", "A 设备", "B 设备", true, false)
@@ -594,7 +624,7 @@ func TestAccountDevicesBroadcastAndDisconnect(t *testing.T) {
 	}
 	checkPatched := func(list []p.DeviceSummary) bool {
 		d, ok := deviceBySummaryID(list, authA.Device.ID)
-		return ok && d.Name == "A 改名设备" && !d.Receiving && d.AccessMode == p.AccessOneTimePassword && d.RequirePassword
+		return ok && d.Name == "A 改名设备" && d.Online && !d.Receiving && d.AccessMode == p.AccessOneTimePassword && d.RequirePassword
 	}
 	a.waitDevices(t, "A 收到 patch 广播", checkPatched)
 	b.waitDevices(t, "B 收到 patch 广播", checkPatched)

@@ -1,6 +1,7 @@
 package com.wwmm.remote.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +78,7 @@ import com.wwmm.remote.ui.components.WwmmCard
 import com.wwmm.remote.ui.dialogs.LanPairingDialog
 import com.wwmm.remote.ui.foldable.DevicePosture
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import com.wwmm.remote.ui.theme.actionElevation
 import kotlinx.coroutines.launch
 
 /** 设备是否允许“仅观看桌面”连接（不发送输入事件）。 */
@@ -174,7 +176,7 @@ fun HomeScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.surface)
+                .background(colors.windowBg)
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -182,7 +184,7 @@ fun HomeScreen(
             Text(
                 text = "WWMM Remote",
                 color = colors.textPrimary,
-                fontSize = 20.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f)
             )
@@ -197,7 +199,8 @@ fun HomeScreen(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(colors.surfaceSelected)
+                        .background(colors.surface)
+                        .border(1.dp, colors.borderCard, CircleShape)
                         .clickable { selectedTab = 1 },
                     contentAlignment = Alignment.Center
                 ) {
@@ -280,7 +283,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .width(340.dp)
                         .fillMaxHeight()
-                        .background(colors.surface)
+                        .background(colors.windowBg)
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     SegmentedOptions(
@@ -332,6 +335,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .background(colors.surface)
                 )
             }
         } else {
@@ -590,10 +594,10 @@ private fun DeviceListSection(
                             Spacer(Modifier.height(14.dp))
                             Button(
                                 onClick = onOpenAuth,
-                                modifier = Modifier.fillMaxWidth().height(42.dp),
+                                modifier = Modifier.fillMaxWidth().height(42.dp).actionElevation(colors, 10.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.primary,
+                                    containerColor = colors.buttonPrimary,
                                     contentColor = colors.onPrimary
                                 )
                             ) {
@@ -692,9 +696,9 @@ private fun DeviceCard(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = device.name,
-                            color = colors.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            color = if (online) colors.cardTitle else colors.textMuted,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -749,13 +753,13 @@ private fun SourceBadges(device: MergedDevice) {
                 WwmmBadge("局域网", colors.lanBadgeBg, colors.lanBadgeFg)
             }
             device.lanOnline && device.needsLanPairing -> {
-                WwmmBadge("局域网 · 待配对", colors.relayBadgeBg, colors.relayBadgeFg)
+                WwmmBadge("局域网 · 待配对", colors.badgeStatus, colors.textSecondary)
             }
             device.accountOnline -> {
                 WwmmBadge("远程在线", colors.p2pBadgeBg, colors.p2pBadgeFg)
             }
             else -> {
-                WwmmBadge("离线", colors.surfaceElevated, colors.textSecondary)
+                WwmmBadge("离线", colors.badgeStatus, colors.textMuted)
             }
         }
     }
@@ -840,7 +844,7 @@ private fun DeviceDetailPanel(
                 Spacer(Modifier.height(5.dp))
                 Text(
                     text = "优先局域网，不通自动切互联网",
-                    color = colors.primary,
+                    color = colors.lanBadgeFg,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -987,10 +991,10 @@ private fun DeviceDetailPanel(
         if (device.needsLanPairing) {
             Button(
                 onClick = { onOpenPairing(device) },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp).actionElevation(colors, 11.dp),
                 shape = RoundedCornerShape(11.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.primary,
+                    containerColor = colors.buttonPrimary,
                     contentColor = colors.onPrimary
                 )
             ) {
@@ -1016,10 +1020,10 @@ private fun DeviceDetailPanel(
             Button(
                 onClick = { onConnect(device, false) },
                 enabled = device.canConnect,
-                modifier = Modifier.fillMaxWidth().height(50.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp).actionElevation(colors, 11.dp, device.canConnect),
                 shape = RoundedCornerShape(11.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.primary,
+                    containerColor = colors.buttonPrimary,
                     contentColor = colors.onPrimary
                 )
             ) {
@@ -1049,8 +1053,8 @@ private fun DeviceDetailPanel(
 
 @Composable
 private fun detailSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = LocalWwmmColors.current.onPrimary,
-    checkedTrackColor = LocalWwmmColors.current.primary,
+    checkedThumbColor = LocalWwmmColors.current.switchThumb,
+    checkedTrackColor = LocalWwmmColors.current.buttonPrimary,
     uncheckedThumbColor = LocalWwmmColors.current.textSecondary,
     uncheckedTrackColor = LocalWwmmColors.current.border,
     uncheckedBorderColor = LocalWwmmColors.current.border

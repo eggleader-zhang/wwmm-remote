@@ -26,6 +26,11 @@ constexpr int maxFragments = 4096;
 constexpr quint32 videoSsrc = 0x57564d33, viewerSsrc = 0x57565233;
 
 bool validFrameRate(int fps);
+// 码率上限手动档位：0 表示自动（沿用画质/帧率查表），其余仅允许 4/8/15/30 Mbps。
+bool validBitrateLimitMbps(int mbps);
+// 计算编码码率上限：自动档或非法档位完全保持原有查表结果，手动合法档位直接以 Mbps 换算 bps。
+int effectiveBitrateCeiling(VideoQuality quality, int fps, VideoCodec codec, VideoChroma chroma,
+                            int manualLimitMbps);
 int qualityBitrate(VideoQuality quality, int fps = videoFps, VideoCodec codec = VideoCodec::H264,
                    VideoChroma chroma = VideoChroma::YUV420);
 QSize desktopSize(QSize source, VideoQuality quality = VideoQuality::FullHD);

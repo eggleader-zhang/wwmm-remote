@@ -19,6 +19,7 @@
 #include "internet_access.h"
 #include "internet_dialogs.h"
 #include "transfer_bar.h"
+#include "wwmm_theme.h"
 #include "video_packets.h"
 #include "virtual_display.h"
 #include <QAction>
@@ -42,6 +43,7 @@
 #include <QScreen>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QStyleHints>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -823,20 +825,13 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     cursorTimer_.setTimerType(Qt::PreciseTimer);
     connect(&cursorTimer_, &QTimer::timeout, this, &DesktopControls::refreshCursorShape);
     setObjectName("desktopSessionStatus");
-    setAttribute(Qt::WA_StyledBackground);
-    setStyleSheet(QStringLiteral(R"(
-        QWidget#desktopSessionStatus {
-            background-color: palette(base); border: 1px solid palette(midlight); border-radius: 8px;
-        }
-    )"));
     column_ = new QVBoxLayout(this);
-    column_->setContentsMargins(9, 6, 9, 6);
-    column_->setSpacing(6);
+    column_->setContentsMargins(9, 8, 9, 8);
+    column_->setSpacing(8);
     auto *heading = new QHBoxLayout;
     internetTitle_ = new QLabel(this);
     internetTitle_->setObjectName("internetRequestTitle");
     internetTitle_->setTextFormat(Qt::PlainText);
-    internetTitle_->setStyleSheet("font-size:14px; font-weight:600;");
     internetPath_ = new QLabel(this);
     internetPath_->setFixedHeight(22);
     heading->addWidget(internetTitle_, 1);
@@ -845,9 +840,9 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     internetDetail_ = new QLabel(this);
     internetDetail_->setWordWrap(true);
     internetDetail_->setTextFormat(Qt::PlainText);
-    internetDetail_->setStyleSheet("font-size:12px;");
     column_->addWidget(internetDetail_);
     auto *row = sessionActions_ = new QHBoxLayout;
+    row->setSpacing(8);
     column_->addLayout(row);
     label_ = new QLabel(this);
     label_->setTextFormat(Qt::PlainText);
@@ -857,7 +852,8 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     stop_ = new QPushButton(this);
     stop_->setObjectName("endDesktop");
     row->addWidget(label_, 1);
-    soundCheck_ = new QCheckBox(tr("共享系统声音"), this);
+    soundCheck_ = sessionCheckBox(this);
+    soundCheck_->setText(tr("共享系统声音"));
     soundCheck_->hide();
     row->addWidget(soundCheck_);
     connect(soundCheck_, &QCheckBox::toggled, &session, &DesktopSession::enableSound);
@@ -883,6 +879,11 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
                 session_.refreshVideo();
             }
         }
+    });
+    connect(&session, &DesktopSession::bitrateLimitChanged, this, [this] {
+        // 会话层收到能力通告、确认或复位时同步控制中心浮窗按钮状态。
+        if (viewer_)
+            viewer_->showBitrateLimit(session_.bitrateLimitMbps(), session_.supportsBitrateControl());
     });
     connect(&session, &DesktopSession::connectionStatsChanged, this, &DesktopControls::updateConnectionStats);
     connect(&session, &DesktopSession::accessPasswordRequired, this,
@@ -1074,12 +1075,60 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         if (capture_)
             capture_->refresh();
     });
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &DesktopControls::refreshTheme);
+    refreshTheme();
     updateState();
 }
 
 DesktopControls::~DesktopControls()
 {
     endMedia();
+}
+
+void DesktopControls::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (darkTheme_ && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange))
+        refreshTheme();
+}
+
+void DesktopControls::paintEvent(QPaintEvent *)
+{
+    // 仅绘制卡片，不把背景写入自身调色板。这样隐藏期间也能继续接收父窗口换肤事件。
+    const auto &c = uiTheme(darkTheme_.value_or(false));
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(QColor(c.border), 1));
+    p.setBrush(QColor(c.surface));
+    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+}
+
+void DesktopControls::refreshTheme()
+{
+    const bool dark = sessionDarkTheme(*this);
+    if (darkTheme_ == dark)
+        return;
+    darkTheme_ = dark;
+    const auto &c = uiTheme(dark);
+    label_->setStyleSheet(QStringLiteral("font-size: 12px; font-weight: 500; color: %1;").arg(c.text));
+    internetTitle_->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 600; color: %1;").arg(c.text));
+    internetDetail_->setStyleSheet(QStringLiteral("font-size: 12px; color: %1;").arg(c.secondary));
+    rememberAccess_->setStyleSheet(sessionButtonStyle(dark, SessionButton::Primary));
+    stop_->setStyleSheet(sessionButtonStyle(dark, SessionButton::Danger));
+    refreshRequestStyle();
+    update();
+}
+
+void DesktopControls::refreshRequestStyle()
+{
+    // 换肤只更新颜色，不能重新执行授权提示、打开窗口或重启媒体采集。
+    const bool dark = darkTheme_.value_or(false);
+    const bool internet = session_.internet();
+    yes_->setStyleSheet(sessionButtonStyle(dark, internet ? SessionButton::Primary : SessionButton::Normal));
+    if (internet) {
+        const auto tone = session_.route().isDirect() ? NetworkTone::Route : NetworkTone::Pending;
+        internetPath_->setStyleSheet(networkBadgeStyle(dark, tone));
+    }
 }
 
 void DesktopControls::checkPresentation(qint64 stalledMs)
@@ -1380,6 +1429,10 @@ void DesktopControls::loadPeerInitialPreferences()
     pendingPeerQuality_ = quality != std::end(qualityPreferences) ? std::optional(quality->quality) : std::nullopt;
     const int fps = settings.value("frameRate").toInt();
     pendingPeerFrameRate_ = validFrameRate(fps) ? std::optional(fps) : std::nullopt;
+    // 码率上限按设备公钥持久化，缺失或非法值回退到 0（自动）。
+    const int bitrateLimit = settings.value("bitrateLimitMbps").toInt();
+    session_.setInitialBitrateLimitMbps(validBitrateLimitMbps(bitrateLimit)
+                                            ? std::optional(bitrateLimit) : std::nullopt);
     session_.chooseQuality(pendingPeerQuality_.value_or(VideoQuality::FullHD));
     session_.chooseFrameRate(pendingPeerFrameRate_.value_or(videoFps));
 }
@@ -1526,16 +1579,12 @@ void DesktopControls::updateState()
     if (publicHost) {
         row->insertWidget(row->indexOf(yes_), stop_);
         const auto route = session_.route().route;
-        const bool dark = qGray(palette().window().color().rgb()) < 128;
         if (route == ConnectionRoute::DirectPort) {
             internetPath_->setText(tr("●  互联网 · 固定端口直连"));
-            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route));
         } else if (route == ConnectionRoute::Direct) {
             internetPath_->setText(tr("●  互联网 · P2P 直连"));
-            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Route));
         } else {
             internetPath_->setText(tr("●  互联网 · 加密中继"));
-            internetPath_->setStyleSheet(networkBadgeStyle(dark, NetworkTone::Pending));
         }
         const auto name = session_.peerName();
         const auto title = s == DesktopSession::Requested ?
@@ -1549,11 +1598,10 @@ void DesktopControls::updateState()
     } else {
         row->addWidget(stop_);
     }
-    yes_->setStyleSheet(publicHost ? QStringLiteral("background:%1; color:white; border-radius:6px; padding:7px 12px; font-weight:600;")
-                                         .arg(qGray(palette().window().color().rgb()) < 128 ? "#346AC4" : "#245DB7")
-                                    : QString());
+    refreshRequestStyle();
     soundCheck_->setVisible(s == DesktopSession::Sharing && session_.richMedia());
     yes_->setText(control ? tr("允许本次控制") : tr("允许本次查看"));
+    stop_->setMinimumWidth(s == DesktopSession::Sharing ? 82 : 0);
     stop_->setText(s == DesktopSession::Requested ? tr("拒绝")
                    : s == DesktopSession::Sharing ? (control ? tr("停止控制") : tr("停止共享"))
                    : s == DesktopSession::Viewing ? (control ? tr("结束控制") : tr("结束查看"))
@@ -1987,7 +2035,8 @@ void DesktopControls::startCapture()
     auto gate = callbacks_ = std::make_shared<Callbacks>(this);
 #ifdef Q_OS_WIN
     if (console_) {
-        capture_ = console_->capture(std::move(send), session_.quality(), session_.codec(), session_.chroma());
+        capture_ = console_->capture(std::move(send), session_.quality(), session_.codec(), session_.chroma(),
+                                     session_.captureBitrate());
         return;
     }
 #endif
@@ -2034,7 +2083,7 @@ void DesktopControls::startCapture()
             Callbacks::post(gate, [activeFps, reason](DesktopControls *ui) {
                 ui->session_.reportFrameRateFallback(activeFps, reason);
             });
-        }, session_.codec(), session_.chroma());
+        }, session_.codec(), session_.chroma(), session_.captureBitrate());
 }
 
 void DesktopControls::openViewer()
@@ -2051,6 +2100,7 @@ void DesktopControls::openViewer()
         viewer_->showDesktop(session_.richMedia(), session_.frameRateProtocol());
         viewer_->showQuality(session_.qualityLimit(), session_.quality());
         viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
+        viewer_->showBitrateLimit(session_.bitrateLimitMbps(), session_.supportsBitrateControl());
         viewer_->setPeerName(name);
         viewer_->setWindowTitle(title);
         updateConnectionStats();
@@ -2070,6 +2120,7 @@ void DesktopControls::openViewer()
     viewer_->setLocalCursorVisible(localCursor_->isChecked());
     viewer_->showQuality(session_.qualityLimit(), session_.quality());
     viewer_->showFrameRate(session_.frameRateLimit(), session_.frameRate(), session_.frameRateProtocol());
+    viewer_->showBitrateLimit(session_.bitrateLimitMbps(), session_.supportsBitrateControl());
     connect(viewer_, &DesktopViewer::cancelRecoveryRequested, &session_, &DesktopSession::cancelInternetRecovery);
     connect(viewer_, &DesktopViewer::reconnectRequested, this, [this] {
         if (session_.state() != DesktopSession::Interrupted)
@@ -2099,6 +2150,13 @@ void DesktopControls::openViewer()
             return;
         savePeerPreference(QStringLiteral("frameRate"), fps);
         session_.chooseFrameRate(fps);
+    });
+    connect(viewer_, &DesktopViewer::bitrateLimitRequested, this, [this](int mbps) {
+        if (session_.state() != DesktopSession::Viewing || !session_.supportsBitrateControl() ||
+            !validBitrateLimitMbps(mbps))
+            return;
+        savePeerPreference(QStringLiteral("bitrateLimitMbps"), mbps);
+        session_.chooseBitrateLimitMbps(mbps);
     });
     connect(viewer_, &DesktopViewer::videoFormatRequested, this, [this](VideoCodec codec, VideoChroma chroma) {
         if (session_.state() != DesktopSession::Viewing)

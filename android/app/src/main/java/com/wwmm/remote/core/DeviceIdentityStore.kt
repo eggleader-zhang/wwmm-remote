@@ -413,6 +413,8 @@ class DeviceIdentityStore(
                 put("lanDiscoveryEnabled", prefs.lanDiscoveryEnabled)
                 put("preferredQuality", prefs.preferredQuality.name)
                 put("preferredFps", prefs.preferredFps)
+                put("preferredCodec", prefs.preferredCodec.name)
+                put("preferredBitrateMbps", prefs.preferredBitrateMbps)
             })
         }
         return root.toString()
@@ -475,13 +477,25 @@ class DeviceIdentityStore(
         val quality = prefsObj?.get("preferredQuality")?.jsonPrimitive?.contentOrNull
             ?.let { runCatching { VideoQuality.valueOf(it) }.getOrNull() } ?: VideoQuality.FULL_HD
         val fps = prefsObj?.get("preferredFps")?.jsonPrimitive?.intOrNull?.takeIf { it in listOf(30, 60, 120) } ?: 60
+        // 兼容旧版本本地 JSON：字段缺失或编码非法时安全回退到默认优先 HEVC。
+        val preferredCodec = prefsObj?.get("preferredCodec")?.let { element ->
+            runCatching { element.jsonPrimitive.contentOrNull }.getOrNull()
+        }?.let { name ->
+            VideoCodec.entries.firstOrNull { it.name == name }
+        } ?: VideoCodec.HEVC
+        // 码率上限缺失或不在合法档位内时回退到自动档（0）。
+        val preferredBitrateMbps = prefsObj?.get("preferredBitrateMbps")?.let { element ->
+            runCatching { element.jsonPrimitive.intOrNull }.getOrNull()
+        }?.takeIf { isValidBitrateLimitMbps(it) } ?: 0
         val prefs = UserPreferences(
             autoAudio = prefsObj?.get("autoAudio")?.jsonPrimitive?.booleanOrNull ?: true,
             autoClipboard = prefsObj?.get("autoClipboard")?.jsonPrimitive?.booleanOrNull ?: true,
             defaultTouchMode = touchMode,
             lanDiscoveryEnabled = prefsObj?.get("lanDiscoveryEnabled")?.jsonPrimitive?.booleanOrNull ?: true,
             preferredQuality = quality,
-            preferredFps = fps
+            preferredFps = fps,
+            preferredCodec = preferredCodec,
+            preferredBitrateMbps = preferredBitrateMbps
         )
 
         return IdentityState(

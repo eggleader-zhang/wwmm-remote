@@ -1,6 +1,7 @@
 #include "internet_dialogs.h"
 #include "dialog_kit.h"
 #include "internet_access.h"
+#include "wwmm_theme.h"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QButtonGroup>
@@ -59,20 +60,20 @@ struct DialogTokens {
 const DialogTokens &tokens(bool night)
 {
     static const DialogTokens light{
-        "#ECEEF2", "#FFFFFF", "#F4F6F9", "#FFFFFF",
-        "#D8DCE3", "#D9DFE7", "#E4E8EF", "#CFD6E1", "#245DB7",
-        "#263247", "#4C596B", "#707B8C", "#245DB7",
-        "#245DB7", "#1E4F9E", "#C34748", "#AC3540",
-        "#DFEEE6", "#197642", "#FDF0DD", "#995200", "#FBE8EB", "#AC3540",
-        "#E3EEFC", "#245DB7", "#707B8C"
+        lightUiTheme.window, lightUiTheme.surface, "#F6F8FC", lightUiTheme.surface,
+        lightUiTheme.divider, lightUiTheme.border, "#E4E8EF", "#C3CEDF", lightUiTheme.accent,
+        lightUiTheme.text, lightUiTheme.secondary, lightUiTheme.muted, lightUiTheme.accent,
+        lightUiTheme.primary, "#194BAE", "#C34748", "#A62C43",
+        "#DDF5EC", "#086649", "#FFF1D9", "#8D5100", "#FFE9ED", "#A62C43",
+        "#E4EFFF", "#205BCD", "#627087"
     };
     static const DialogTokens nightColors{
-        "#1E222A", "#282D36", "#232832", "#1F242D",
-        "#2F3644", "#454D5C", "#343B48", "#454D5C", "#5B96F7",
-        "#E8EDF5", "#9AA6B8", "#7F8A9C", "#8DB8FF",
-        "#346AC4", "#3F76D4", "#C34748", "#AC3540",
-        "#28463D", "#67D391", "#473620", "#FFAF62", "#472C35", "#FFB6BD",
-        "#263B59", "#8DB8FF", "#7F8A9C"
+        darkUiTheme.window, darkUiTheme.surface, "#192437", "#111C2D",
+        darkUiTheme.divider, darkUiTheme.border, "#32425A", darkUiTheme.border, "#74ABFF",
+        "#EAF1FC", darkUiTheme.muted, darkUiTheme.disabled, darkUiTheme.accent,
+        darkUiTheme.primary, "#2758B9", "#C34748", "#A62C43",
+        "#204441", "#67D391", "#473620", "#FFCA83", "#4A2637", "#FFB6C4",
+        "#293F62", "#96C4FF", "#93A5C0"
     };
     return night ? nightColors : light;
 }
@@ -203,7 +204,7 @@ public:
         p.drawText(rect().adjusted(0, 0, -40, 0), Qt::AlignLeft | Qt::AlignVCenter, text());
         const QRectF track(width() - 33, 5, 32, 16);
         p.setPen(Qt::NoPen);
-        const auto base = isChecked() ? QColor(night ? "#346AC4" : "#245DB7")
+        const auto base = isChecked() ? QColor(night ? "#3163CA" : "#205BCD")
                                       : QColor(night ? "#505E71" : "#A5B2C6");
         p.setBrush(disabled ? base.darker(120) : base);
         p.drawRoundedRect(track, 8, 8);
@@ -1993,8 +1994,8 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_DeleteOnClose);
         setFocusPolicy(Qt::StrongFocus);
-        if (anchor)
-            setPalette(anchor->palette());
+        // 账号弹层在切换主题时继续继承锚点调色板，避免固化打开瞬间的窗口颜色。
+        setAttribute(Qt::WA_WindowPropagation);
         setFixedWidth(282);
 
         auto *root = new QVBoxLayout(this);
@@ -2724,13 +2725,13 @@ QString networkBadgeStyle(bool dark, NetworkTone tone, bool button)
     const char *bg, *fg;
     switch (tone) {
     case NetworkTone::Online:
-        bg = dark ? "#30463E" : "#DFEEE6"; fg = dark ? "#B9E7D0" : "#285840"; break;
+        bg = dark ? "#1B433F" : "#DDF5EC"; fg = dark ? "#A2EFD4" : "#106047"; break;
     case NetworkTone::Pending:
-        bg = dark ? "#473620" : "#FDF0DD"; fg = dark ? "#FFAF62" : "#995200"; break;
+        bg = dark ? "#473620" : "#FFF1D9"; fg = dark ? "#FFCA83" : "#8D5100"; break;
     case NetworkTone::Failed:
-        bg = dark ? "#472C35" : "#FBE8EB"; fg = dark ? "#FFB6BD" : "#AC3540"; break;
+        bg = dark ? "#4A2637" : "#FFE9ED"; fg = dark ? "#FFB6C4" : "#A62C43"; break;
     default:
-        bg = dark ? "#263B59" : "#E3EEFC"; fg = dark ? "#8DB8FF" : "#245DB7"; break;
+        bg = dark ? "#293F62" : "#E4EFFF"; fg = dark ? "#96C4FF" : "#205BCD"; break;
     }
     return QStringLiteral("background:%1; color:%2; border-radius:%3px; padding:0 8px; font-size:%4px; font-weight:500;")
         .arg(QLatin1StringView(bg), QLatin1StringView(fg)).arg(button ? 6 : 10).arg(button ? 12 : 11);

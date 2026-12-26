@@ -76,7 +76,8 @@ std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError f
                                                VideoQuality quality = VideoQuality::FullHD, bool showCursor = true,
                                                std::function<void()> cursorUnavailable = {}, int fps = videoFps,
                                                std::function<void(int, QString)> frameRateFallback = {},
-                                               VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420);
+                                               VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420,
+                                               int initialBitrate = 0);
 std::unique_ptr<DesktopPlayer> playDesktop(quintptr nativeView, PresentedFrame presented, MediaError failure,
                                           VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420);
 } // namespace wwmm

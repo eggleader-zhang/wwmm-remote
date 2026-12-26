@@ -678,9 +678,10 @@ class WinCapture final : public DesktopCapture
 
         State(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
               std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
-              VideoCodec codec, VideoChroma chroma, std::function<bool()> lockScreenActive)
+              VideoCodec codec, VideoChroma chroma, int initialBitrate, std::function<bool()> lockScreenActive)
             : display(display), quality(quality), codec(codec), chroma(chroma), showCursor(showCursor),
-              fps(validFrameRate(fps) ? fps : videoFps), output(std::move(output)), failure(std::move(failure)),
+              fps(validFrameRate(fps) ? fps : videoFps), requestedRate(initialBitrate),
+              output(std::move(output)), failure(std::move(failure)),
               cursorUnavailable(std::move(cursorUnavailable)), frameRateFallback(std::move(frameRateFallback)),
               lockScreenActive(std::move(lockScreenActive))
         {
@@ -754,8 +755,11 @@ class WinCapture final : public DesktopCapture
         const auto sourceSize = dup ? QSize(int(rect.right - rect.left), int(rect.bottom - rect.top)) : inputSize;
         const auto size = desktopSize(sourceSize, state.quality);
         DesktopPointer pointer(gpu.device.Get(), gpu.context.Get(), gpu.screen.Rotation);
-        const int bitrateLimit = qualityBitrate(state.quality, actualFps, state.codec, state.chroma);
-        auto encoder = hardwareEncoder(gpu, size, bitrateLimit, actualFps, state.codec, state.chroma);
+        // 采集线程启动期间链路也可能更新目标码率，首帧直接使用最新值。
+        int bitrate = state.requestedRate.exchange(0);
+        if (bitrate <= 0)
+            bitrate = qualityBitrate(state.quality, actualFps, state.codec, state.chroma);
+        auto encoder = hardwareEncoder(gpu, size, bitrate, actualFps, state.codec, state.chroma);
         auto pool = encoderSurfaces(gpu, *encoder, size, actualFps, state.chroma);
         // Let the encoder discard queued samples while their D3D11 allocator is still alive.
         auto endStreaming = qScopeGuard([&] {
@@ -802,7 +806,7 @@ class WinCapture final : public DesktopCapture
         bool dirty = false, havePicture = false;
         while (!state.stopped.load(std::memory_order_acquire)) {
             if (int rate = state.requestedRate.exchange(0))
-                codecValue(encoder->mft.Get(), CODECAPI_AVEncCommonMeanBitRate, ULONG(std::min(rate, bitrateLimit)));
+                codecValue(encoder->mft.Get(), CODECAPI_AVEncCommonMeanBitRate, ULONG(rate));
             encoder->poll();
             encoder->drain([] { throw Failure{QStringLiteral("硬件编码输出格式已变化，请重新共享。")}; },
                            encoded);
@@ -895,10 +899,10 @@ class WinCapture final : public DesktopCapture
   public:
     WinCapture(EncodedFrame output, MediaError failure, quint64 display, VideoQuality quality, bool showCursor,
                std::function<void()> cursorUnavailable, int fps, std::function<void(int, QString)> frameRateFallback,
-               VideoCodec codec, VideoChroma chroma, std::function<bool()> lockScreenActive = {})
+               VideoCodec codec, VideoChroma chroma, int initialBitrate, std::function<bool()> lockScreenActive = {})
         : state_(std::make_shared<State>(std::move(output), std::move(failure), display, quality, showCursor,
                                          std::move(cursorUnavailable), fps, std::move(frameRateFallback),
-                                         codec, chroma, std::move(lockScreenActive))),
+                                         codec, chroma, initialBitrate, std::move(lockScreenActive))),
           thread_([state = state_] {
               const auto done = qScopeGuard([&state] {
                   {
@@ -953,7 +957,7 @@ class ConsoleLockCapture final : public DesktopCapture
 
   public:
     ConsoleLockCapture(EncodedFrame output, MediaError error, quint64 display, VideoQuality quality,
-                       VideoCodec codec, VideoChroma chroma, std::function<bool()> active)
+                       VideoCodec codec, VideoChroma chroma, int initialBitrate, std::function<bool()> active)
         : capture_([callbacks = callbacks_, output = std::move(output)](QByteArray frame, quint32 stamp, bool key) {
               const std::lock_guard lock(callbacks->mutex);
               if (callbacks->enabled && output)
@@ -962,7 +966,7 @@ class ConsoleLockCapture final : public DesktopCapture
               const std::lock_guard lock(callbacks->mutex);
               if (callbacks->enabled && error)
                   error(std::move(reason));
-          }, display, quality, true, {}, videoFps, {}, codec, chroma,
+          }, display, quality, true, {}, videoFps, {}, codec, chroma, initialBitrate,
           [callbacks = callbacks_, active = std::move(active)] {
               const std::lock_guard lock(callbacks->mutex);
               return callbacks->enabled && active && active();
@@ -1772,10 +1776,11 @@ VideoCodecCapabilities localVideoCapabilities()
 std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError error, quint64 display,
                                                VideoQuality quality, bool showCursor, std::function<void()> cursorUnavailable,
                                                int fps, std::function<void(int, QString)> frameRateFallback,
-                                               VideoCodec codec, VideoChroma chroma)
+                                               VideoCodec codec, VideoChroma chroma, int initialBitrate)
 {
     return std::make_unique<WinCapture>(std::move(output), std::move(error), display, quality, showCursor,
-                                        std::move(cursorUnavailable), fps, std::move(frameRateFallback), codec, chroma);
+                                        std::move(cursorUnavailable), fps, std::move(frameRateFallback), codec, chroma,
+                                        initialBitrate);
 }
 std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present, MediaError failure,
                                           VideoCodec codec, VideoChroma chroma)
@@ -1784,10 +1789,10 @@ std::unique_ptr<DesktopPlayer> playDesktop(quintptr view, PresentedFrame present
 }
 
 std::unique_ptr<DesktopCapture> captureConsoleLock(EncodedFrame output, MediaError error, quint64 display,
-                                                  VideoQuality quality, VideoCodec codec, VideoChroma chroma,
+                                                  VideoQuality quality, VideoCodec codec, VideoChroma chroma, int initialBitrate,
                                                   std::function<bool()> active)
 {
     return std::make_unique<ConsoleLockCapture>(std::move(output), std::move(error), display, quality,
-                                                codec, chroma, std::move(active));
+                                                codec, chroma, initialBitrate, std::move(active));
 }
 } // namespace wwmm

@@ -131,15 +131,23 @@ interface NetworkListener {
  *   Android 客户端注册、登录、WSS `start` 上报与桌面请求统一使用 [ANDROID_AGENT_PLATFORM] = 3；
  * - 登录/注册成功后立即落盘双 Token 并发送 `start`；
  * - 定时检查 Token 剩余有效期（小于 10 分钟）或收到 `revoked` 自动刷新并发送 `token.update`，
- *   失败则清理登录态并发出登出通知；
+ *   服务端明确拒绝刷新时清理登录态，暂时断网保留凭据等待重试；
  * - 收到 `devices` 快照时执行 TOFU 公钥一致性校验，公钥变更发出安全告警并拒绝该设备；
  * - 全程不记录、不向 UI/日志暴露任何服务器地址、IP 或端口。
  */
-class NetworkBridge(
-    context: Context,
-    private val identityStore: DeviceIdentityStore
+class NetworkBridge internal constructor(
+    private val identityStore: DeviceIdentityStore,
+    private val startHelper: () -> Process?
 ) {
+    constructor(context: Context, identityStore: DeviceIdentityStore) : this(
+        identityStore, helperLauncher(File(context.applicationInfo.nativeLibraryDir, "libwwmm_network.so"))
+    )
+
     companion object {
+        private fun helperLauncher(file: File): () -> Process? = {
+            if (file.isFile && file.canExecute()) ProcessBuilder(file.absolutePath).start() else null
+        }
+
         private const val TYPE_JSON = 0
         private const val CHANNEL_CONTROL = 1
         private const val CHANNEL_DATA = 2
@@ -163,11 +171,12 @@ class NetworkBridge(
             route == "direct" || route == "direct_port" || route == "relay"
     }
 
-    private val helperFile = File(context.applicationInfo.nativeLibraryDir, "libwwmm_network.so")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val processLock = Mutex()
     private val writeMutex = Mutex()
     private val refreshMutex = Mutex()
+    // 串行提交登录、登出与刷新结果；等待网络响应时不持有此锁。
+    private val accountMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
     @Volatile
@@ -306,41 +315,48 @@ class NetworkBridge(
         return result.mapUnit()
     }
 
-    suspend fun refresh(refreshToken: String): ApiResult<AuthData> {
-        if (refreshToken.isEmpty()) return ApiResult.Failure("invalid_token", "账号登录已失效，请重新登录")
+    suspend fun refresh(refreshToken: String): ApiResult<AuthData> = refreshMutex.withLock {
+        val invalid = ApiResult.Failure("invalid_token", "账号登录已失效，请重新登录")
+        // 定时器和长连撤销事件可能同时触发，后到的任务不能重复使用已轮换的令牌。
+        if (refreshToken.isEmpty() || identityStore.snapshot().account?.refreshToken != refreshToken) {
+            return invalid
+        }
         val result = request("account.refresh") { put("RefreshToken", refreshToken) }
-        return when (result) {
-            is ApiResult.Failure -> {
-                if (isSessionInvalidCode(result.code)) expireAccountSession()
-                result
-            }
-            is ApiResult.Success -> {
-                val auth = parseAuthData(result.value)
-                    ?: return ApiResult.Failure("server_error", "账号服务响应异常")
-                val relayOnly = identityStore.snapshot().account?.relayOnly ?: false
-                val profile = auth.toProfile(relayOnly)
-                identityStore.updateAccount(profile)
-                sendTokenUpdate(auth.accessToken)
-                ApiResult.Success(auth)
+        accountMutex.withLock {
+            val current = identityStore.snapshot().account
+            if (current == null || current.refreshToken != refreshToken) return invalid
+            when (result) {
+                is ApiResult.Failure -> {
+                    if (isSessionInvalidCode(result.code)) expireAccountSession()
+                    result
+                }
+                is ApiResult.Success -> {
+                    val auth = parseAuthData(result.value)
+                        ?: return ApiResult.Failure("server_error", "账号服务响应异常")
+                    identityStore.updateAccount(auth.toProfile(current.relayOnly))
+                    if (sendTokenUpdate(auth.accessToken) && _accountState.value.phase == AccountPhase.ONLINE) {
+                        sendSettings()
+                    }
+                    ApiResult.Success(auth)
+                }
             }
         }
     }
 
-    suspend fun logout(): ApiResult<Unit> {
+    suspend fun logout(): ApiResult<Unit> = refreshMutex.withLock {
         val profile = identityStore.snapshot().account
         val token = profile?.accessToken.orEmpty()
         var result: ApiResult<Unit> = ApiResult.Success(Unit)
         if (token.isNotEmpty()) {
             result = request("account.logout") { put("AccessToken", token) }.mapUnit()
         }
-        identityStore.clearAccount()
-        _accountDevices.value = emptyList()
-        _accountState.value = AccountConnectionState(AccountPhase.LOGGED_OUT)
-        notifyAccountState()
-        notifyDevices()
-        sendJson(buildJsonObject { put("Op", "disconnect") })
-        _accountNotices.tryEmit("账号已退出登录。")
-        return result
+        accountMutex.withLock {
+            // 在退出请求完成前若已经登录其他账号，不能清除该账号的设备和长连。
+            val current = identityStore.snapshot().account
+            if (current != null && current.refreshToken != profile?.refreshToken) return result
+            clearSession("账号已退出登录。")
+        }
+        result
     }
 
     suspend fun fetchDevices(): ApiResult<List<AccountDevice>> {
@@ -475,11 +491,8 @@ class NetworkBridge(
     private suspend fun ensureProcess(): Boolean = processLock.withLock {
         val existing = process
         if (existing != null && existing.isAlive) return true
-        if (!helperFile.isFile || !helperFile.canExecute()) return false
         val proc = try {
-            withContext(Dispatchers.IO) {
-                ProcessBuilder(helperFile.absolutePath).start()
-            }
+            withContext(Dispatchers.IO) { startHelper() } ?: return false
         } catch (_: Exception) {
             return false
         }
@@ -609,7 +622,16 @@ class NetworkBridge(
         val profile = identityStore.snapshot().account ?: return
         val reason = message.str("Message").orEmpty()
         if (reason == "revoked") {
-            handleRevoked()
+            // 回包与签名请求也从本读循环分发，必须异步刷新，避免阻塞自己。
+            scope.launch {
+                if (profile.refreshToken.isNotEmpty()) {
+                    refresh(profile.refreshToken)
+                } else {
+                    accountMutex.withLock {
+                        if (identityStore.snapshot().account == profile) expireAccountSession()
+                    }
+                }
+            }
             return
         }
         _accountState.value = AccountConnectionState(AccountPhase.ERROR, offlineText(reason))
@@ -665,16 +687,6 @@ class NetworkBridge(
         )
     }
 
-    private suspend fun handleRevoked() {
-        val profile = identityStore.snapshot().account ?: return
-        if (profile.refreshToken.isEmpty()) {
-            expireAccountSession()
-            return
-        }
-        val refreshed = performInternalRefresh("revoked")
-        if (!refreshed) expireAccountSession()
-    }
-
     private suspend fun tokenRefreshLoop() {
         while (scope.isActive) {
             delay(REFRESH_CHECK_INTERVAL_MS)
@@ -684,42 +696,20 @@ class NetworkBridge(
             if (profile.accessExpires > 0 &&
                 profile.accessExpires - now >= TOKEN_REFRESH_MARGIN_SECONDS
             ) continue
-            if (!performInternalRefresh("timer")) expireAccountSession()
+            refresh(profile.refreshToken)
         }
     }
 
-    private suspend fun performInternalRefresh(kind: String): Boolean {
-        // 已有刷新在进行时直接跳过本轮，避免定时任务误判刷新失败而清理登录态。
-        if (!refreshMutex.tryLock()) return true
-        try {
-            val profile = identityStore.snapshot().account ?: return false
-            if (profile.refreshToken.isEmpty()) return false
-            val result = request("account.refresh") { put("RefreshToken", profile.refreshToken) }
-            return when (result) {
-                is ApiResult.Failure -> false
-                is ApiResult.Success -> {
-                    val auth = parseAuthData(result.value) ?: return false
-                    val relayOnly = identityStore.snapshot().account?.relayOnly ?: false
-                    val next = auth.toProfile(relayOnly)
-                    identityStore.updateAccount(next)
-                    val sent = sendTokenUpdate(next.accessToken)
-                    if (sent && _accountState.value.phase == AccountPhase.ONLINE) sendSettings()
-                    sent
-                }
-            }
-        } finally {
-            refreshMutex.unlock()
-        }
-    }
+    private suspend fun expireAccountSession() = clearSession("账号登录已失效，请重新登录")
 
-    private suspend fun expireAccountSession() {
+    private suspend fun clearSession(notice: String) {
         identityStore.clearAccount()
         _accountDevices.value = emptyList()
         _accountState.value = AccountConnectionState(AccountPhase.LOGGED_OUT)
         notifyAccountState()
         notifyDevices()
         sendJson(buildJsonObject { put("Op", "disconnect") })
-        _accountNotices.tryEmit("账号登录已失效，请重新登录")
+        _accountNotices.tryEmit(notice)
     }
 
     private suspend fun sendTokenUpdate(accessToken: String): Boolean =
@@ -857,10 +847,12 @@ class NetworkBridge(
             val auth = parseAuthData(value)
             if (auth == null) {
                 ApiResult.Failure("server_error", "账号服务响应异常")
-            } else {
+            } else accountMutex.withLock {
                 val relayOnly = identityStore.snapshot().account?.relayOnly ?: false
                 val profile = auth.toProfile(relayOnly)
                 identityStore.updateAccount(profile)
+                _accountDevices.value = emptyList()
+                notifyDevices()
                 // 切换账号或重新登录前先断开旧的长连状态，避免 Go 侧 start 因已有配置而被忽略。
                 sendJson(buildJsonObject { put("Op", "disconnect") })
                 startAccountSession(profile)
@@ -888,20 +880,22 @@ class NetworkBridge(
         }
         val reqId = "req-${requestCounter.incrementAndGet()}-${randomSessionId().take(16)}"
         val deferred = CompletableDeferred<ApiResult<JsonElement>>()
-        pending[reqId] = deferred
         val command = buildJsonObject {
             put("Op", op)
             put("ReqID", reqId)
             fields()
         }
-        if (!sendJson(command)) {
+        pending[reqId] = deferred
+        try {
+            if (!sendJson(command)) {
+                return ApiResult.Failure("network_error", "无法连接账号服务，请检查网络")
+            }
+            return withTimeoutOrNull(REQUEST_TIMEOUT_MS) { deferred.await() }
+                ?: ApiResult.Failure("network_error", "账号服务请求超时，请检查网络")
+        } finally {
+            // 页面关闭或协程取消时也释放请求关联。
             pending.remove(reqId)
-            return ApiResult.Failure("network_error", "无法连接账号服务，请检查网络")
         }
-        val result = withTimeoutOrNull(REQUEST_TIMEOUT_MS) { deferred.await() }
-            ?: ApiResult.Failure("network_error", "账号服务请求超时，请检查网络")
-        pending.remove(reqId)
-        return result
     }
 
     private suspend fun sendJson(obj: JsonObject): Boolean {
@@ -916,12 +910,15 @@ class NetworkBridge(
 
     private suspend fun writeRawFrame(frame: ByteArray): Boolean = writeMutex.withLock {
         val out = writer ?: return@withLock false
-        try {
-            out.write(frame)
-            out.flush()
-            true
-        } catch (_: Exception) {
-            false
+        // 主线程发起的操作也必须在 IO 线程写管道，仍在同一把锁内保证顺序。
+        withContext(Dispatchers.IO) {
+            try {
+                out.write(frame)
+                out.flush()
+                true
+            } catch (_: java.io.IOException) {
+                false
+            }
         }
     }
 

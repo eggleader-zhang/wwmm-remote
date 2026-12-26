@@ -256,6 +256,23 @@ void DesktopSession::chooseFrameRate(int fps)
         interrupt(tr("帧率设置连接已断开。"));
 }
 
+void DesktopSession::setInitialBitrateLimitMbps(std::optional<int> mbps)
+{
+    // 非法档位直接忽略，避免把不可识别的偏好发送给对端。
+    initialBitrateLimitMbps_ = mbps && validBitrateLimitMbps(*mbps) ? mbps : std::nullopt;
+}
+
+void DesktopSession::chooseBitrateLimitMbps(int mbps)
+{
+    if (!validBitrateLimitMbps(mbps))
+        return;
+    // 仅在查看端会话已建立且对端通告支持码率控制后发送 3 字节 O 扩展帧。
+    if (state_ != Viewing || !bitrateControlSupported_)
+        return;
+    if (!control_ || !control_->send(QByteArray("OM") + char(mbps)))
+        interrupt(tr("码率设置连接已断开。"));
+}
+
 void DesktopSession::applyFrameRate(int fps, bool restartCapture)
 {
     const int active = qMin(fps, hardwareFrameRateLimit_);

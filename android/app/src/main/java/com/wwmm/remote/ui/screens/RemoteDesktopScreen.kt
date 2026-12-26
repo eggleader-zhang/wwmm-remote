@@ -269,8 +269,9 @@ fun RemoteDesktopScreen(
             return
         }
         scope.launch {
-            controller.sendClipboardText(text)
-            showMessage("已推送本机剪贴板到远端。")
+            if (controller.sendClipboardText(text)) {
+                showMessage("已推送本机剪贴板到远端。")
+            }
         }
     }
 

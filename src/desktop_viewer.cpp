@@ -5,6 +5,7 @@
 #include "internet_access.h"
 #include "internet_dialogs.h"
 #include "transfer_bar.h"
+#include "wwmm_theme.h"
 #include <QAbstractButton>
 #include <QAction>
 #include <QActionGroup>
@@ -128,17 +129,17 @@ bool usesDarkTheme(const QPalette &palette)
 const ViewerTheme &viewerTheme(bool dark)
 {
     static const ViewerTheme light{
-        "#ECEEF2", "#D8DCE3", "#FFFFFF", "#263247", "#4C596B",
-        "#F9FAFC", "#E2E6ED", "#DFE5EE", "#707B8C",
-        "#245DB7", "#ABB6C6", "#FFFFFF",
-        "#278566", "#DCEFE6", "#BDC5D0", "#288562", "#B87912", "#C34748",
-        "#AC3540", "#FBE8EB", "#F7D8DD"};
+        lightUiTheme.window, lightUiTheme.divider, lightUiTheme.surface, lightUiTheme.text, lightUiTheme.secondary,
+        lightUiTheme.button, lightUiTheme.hover, lightUiTheme.pressed, lightUiTheme.muted,
+        lightUiTheme.accent, "#ABB6C6", "#FFFFFF",
+        "#08765C", "#DCF5EE", "#BDC5D0", "#08785D", "#B87912", "#C34748",
+        "#A62C43", "#FFE9ED", "#F7D8DD"};
     static const ViewerTheme darkColors{
-        "#1E222A", "#2F3644", "#2B3240", "#E8EDF5", "#9AA6B8",
-        "#272D38", "#343D4D", "#3B4659", "#7F8A9C",
-        "#8DB8FF", "#505E71", "#EDF3FC",
-        "#78CFAC", "#28463D", "#566176", "#78CFAC", "#F0BD65", "#F78E91",
-        "#FFB6BD", "#472C35", "#59343E"};
+        darkUiTheme.window, darkUiTheme.divider, darkUiTheme.button, "#EAF1FC", darkUiTheme.muted,
+        "#26354B", darkUiTheme.hover, darkUiTheme.pressed, darkUiTheme.disabled,
+        darkUiTheme.accent, "#505E71", "#EDF3FC",
+        "#77E4C2", "#204441", "#566176", "#77E4C2", "#F0BD65", "#F78E91",
+        "#FFB6C4", "#4A2637", "#59343E"};
     return dark ? darkColors : light;
 }
 
@@ -1169,6 +1170,46 @@ class ControlCenterPopup final : public QWidget {
         videoFormatLayout->addWidget(videoFormatNotice_);
 
         auto *display = addSection(column, tr("显示"), false);
+        // 码率上限分组视觉上位于「编码」正下方、「显示」上方；作为显示容器首个子块插入，
+        // 保持既有「编码分组下一个兄弟节点仍是显示分组」的布局约定，同时复用分段按钮与浅/深主题。
+        auto *displaySection = display->parentWidget();
+        auto *bitrateSection = new QWidget(displaySection);
+        bitrateSection->setObjectName("videoBitrateSection");
+        auto *bitrateLayout = new QVBoxLayout(bitrateSection);
+        bitrateLayout->setContentsMargins(0, 0, 0, 0);
+        bitrateLayout->setSpacing(4);
+        auto *bitrateTitle = new QLabel(tr("码率上限"), bitrateSection);
+        bitrateTitle->setObjectName("popupSectionTitle");
+        bitrateLayout->addWidget(bitrateTitle);
+        auto *bitrates = addSegments(bitrateLayout);
+        bitrateGroup_ = new QButtonGroup(this);
+        bitrateGroup_->setExclusive(true);
+        struct BitrateOption {
+            int mbps;
+            const char *name;
+            const char *label;
+        };
+        constexpr BitrateOption bitrateOptions[]{
+            {0, "videoBitrateAuto", QT_TR_NOOP("自动")},
+            {4, "videoBitrate4M", QT_TR_NOOP("4M")},
+            {8, "videoBitrate8M", QT_TR_NOOP("8M")},
+            {15, "videoBitrate15M", QT_TR_NOOP("15M")},
+            {30, "videoBitrate30M", QT_TR_NOOP("30M")},
+        };
+        for (const auto &option : bitrateOptions) {
+            auto *button = addButton(bitrates->parentWidget(), option.name);
+            button->setText(tr(option.label));
+            button->setCheckable(true);
+            bitrateGroup_->addButton(button, option.mbps);
+            bitrates->addWidget(button, 1);
+        }
+        // 点击时通过 DesktopViewer 信号转发，保持与画质/帧率/编码一致的连接方式。
+        connect(bitrateGroup_, &QButtonGroup::idClicked, viewer_, [viewer = viewer](int mbps) {
+            emit viewer->bitrateLimitRequested(mbps);
+            viewer->focusVideo();
+        });
+        showBitrateLimit(0, false);
+        display->insertWidget(0, bitrateSection);
         auto *displayRow = new QHBoxLayout;
         displayRow->setSpacing(6);
         display->addLayout(displayRow);
@@ -1363,6 +1404,22 @@ class ControlCenterPopup final : public QWidget {
         videoFormatNotice_->setVisible(fallback);
     }
 
+    void showBitrateLimit(int mbps, bool supported)
+    {
+        // 对端不支持时禁用全部档位并回退到「自动」；非法值同样回退，避免无选中项。
+        if (!supported || !validBitrateLimitMbps(mbps))
+            mbps = 0;
+        const QString tooltip = supported ? QString{} : tr("对端版本暂不支持手动调节码率上限");
+        for (auto *button : bitrateGroup_->buttons()) {
+            button->setEnabled(supported);
+            button->setToolTip(tooltip);
+        }
+        if (auto *selected = bitrateGroup_->button(mbps)) {
+            const QSignalBlocker block(selected);
+            selected->setChecked(true);
+        }
+    }
+
     void setDark(bool dark)
     {
         dark_ = dark;
@@ -1380,11 +1437,13 @@ class ControlCenterPopup final : public QWidget {
             QWidget#popupSegments QPushButton { background: transparent; border-color: transparent; }
             QPushButton:hover, QWidget#popupSegments QPushButton:hover { background: %5; }
             QPushButton:pressed, QWidget#popupSegments QPushButton:pressed { background: %6; }
-            QWidget#popupSegments QPushButton:checked { background: %7; color: %8; border-color: %3; }
+            QWidget#popupSegments QPushButton:checked { background: %7; color: %8; border-color: %10; font-weight: 600; }
             QPushButton:focus, QWidget#popupSegments QPushButton:focus { border-color: %8; }
             QPushButton:disabled, QWidget#popupSegments QPushButton:disabled { color: %9; }
+            QWidget#popupSegments QPushButton:checked:disabled { border-color: %3; }
         )").arg(theme.text, theme.secondary, theme.border, theme.button, theme.hover, theme.pressed,
-                 theme.selected, theme.accent, theme.disabled) + QStringLiteral(R"(
+                 dark ? QString::fromLatin1(darkUiTheme.selected) : theme.selected, theme.accent,
+                 theme.disabled, QString::fromLatin1(uiTheme(dark).selectedBorder)) + QStringLiteral(R"(
             QPushButton#endSessionButton { color: %1; background: %2; border: 1px solid transparent;
                 min-height: 22px; font-weight: 600; }
             QPushButton#endSessionButton:hover, QPushButton#endSessionButton:pressed { background: %3; }
@@ -1546,6 +1605,7 @@ class ControlCenterPopup final : public QWidget {
     QAction *stats_;
     QScrollArea *scroll_;
     QWidget *qualitySection_, *frameRateSection_, *videoFormatSection_;
+    QButtonGroup *bitrateGroup_ = nullptr;
     QLabel *qualityResolution_, *qualityNotice_, *frameRateNotice_, *videoFormatNotice_;
     QButtonGroup *cornerGroup_;
     QList<ActionControl> controls_;
@@ -1790,7 +1850,11 @@ class StatsOverlay final : public QWidget {
             encoder = tr("%1 硬编 (Media Foundation)").arg(format);
         const auto decoder = localOS() == DesktopOS::macOS ? tr("%1 硬解 (VideoToolbox · Metal)").arg(codec)
                                                           : tr("%1 硬解 (Media Foundation · D3D11)").arg(codec);
-        auto video = tr("%1 · %2").arg(formatBitrate(stats.videoBitsPerSecond), qualityText(stats.quality));
+        // 仅当启用人工码率上限时追加展示，自动档保持原有监控文本格式完全不变。
+        auto video = stats.bitrateLimitMbps > 0
+            ? tr("%1 / 上限 %2 Mbps · %3").arg(formatBitrate(stats.videoBitsPerSecond))
+                  .arg(stats.bitrateLimitMbps).arg(qualityText(stats.quality))
+            : tr("%1 · %2").arg(formatBitrate(stats.videoBitsPerSecond), qualityText(stats.quality));
         if (stats.adaptiveReduced)
             video += tr(" · 自适应降档");
         const auto pathText = !wan ? tr("局域网直连 (LAN)")
@@ -2835,6 +2899,12 @@ void DesktopViewer::showFrameRate(int limit, int active, bool supported)
     popup_->setFrameRate(limit, active);
 }
 
+void DesktopViewer::showBitrateLimit(int mbps, bool supported)
+{
+    // 状态由会话层同步，非法值或不支持时由浮窗统一回退为「自动」。
+    popup_->showBitrateLimit(mbps, supported);
+}
+
 void DesktopViewer::showVideoFormat(VideoCodec preferredCodec, VideoChroma preferredChroma,
                                     VideoCodec activeCodec, VideoChroma activeChroma,
                                     bool supported, bool hevcSupported, bool chroma444Supported)
@@ -2868,6 +2938,7 @@ void DesktopViewer::showDesktop(bool rich, bool frameRateControl)
     sound_->setVisible(rich);
     showQuality(VideoQuality::FullHD, VideoQuality::FullHD);
     showFrameRate(videoFps, videoFps, rich && frameRateControl);
+    showBitrateLimit(0, false);
     videoFormat_->menuAction()->setVisible(false);
     setDisplays({}, 0);
     showSound(false, false);
@@ -3110,10 +3181,10 @@ void DesktopViewer::updateTheme()
         QLabel { color:%4; font-size:13px; }
         QLabel#internetRecoveryTitle { color:%5; font-size:16px; font-weight:600; }
         QPushButton { color:%5; background:%6; border:1px solid %3; border-radius:6px; padding:7px 14px; }
-        QPushButton#retryInternet { background:#346AC4; color:white; }
+        QPushButton#retryInternet { background:%8; color:white; }
         QPushButton:focus, QPushButton:hover { border-color:%7; }
-    )").arg(theme.header, dark ? "#282D36" : "#FFFFFF", dark ? "#454D5C" : "#D9DFE7",
-            theme.secondary, theme.text, theme.button, theme.accent));
+    )").arg(theme.header, uiTheme(dark).surface, uiTheme(dark).border,
+            theme.secondary, theme.text, theme.button, theme.accent, uiTheme(dark).primary));
     auto headerPalette = palette();
     headerPalette.setColor(QPalette::Window, QColor(theme.header));
     headerPalette.setColor(QPalette::WindowText, QColor(theme.secondary));
@@ -3154,7 +3225,7 @@ void DesktopViewer::updateTheme()
         QPushButton#headerCapsLockButton[capsLockState="on"]:hover { background: %3; }
         QPushButton#headerCapsLockButton[capsLockState="on"]:pressed { background: %4; }
         QPushButton#headerCapsLockButton[capsLockState="on"]:focus { border-color: %5; }
-    )").arg(dark ? "#59AC79" : "#62AC7A", dark ? "#253B30" : "#E6F5EB", dark ? "#2B4A38" : "#D8F1E1",
+    )").arg(dark ? "#59AC79" : "#62AC7A", dark ? "#253B30" : "#E2F7F0", dark ? "#2B4A38" : "#D8F1E1",
             dark ? "#315541" : "#C9EBD5", dark ? "#8CE5A9" : "#2F8550"));
     if (quickActions_)
         quickActions_->setIcon(headerIcon(HeaderIcon::QuickActions, theme));

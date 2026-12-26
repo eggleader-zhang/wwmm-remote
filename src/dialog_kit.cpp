@@ -1,7 +1,9 @@
 #include "dialog_kit.h"
+#include "wwmm_theme.h"
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QFrame>
+#include <QGraphicsDropShadowEffect>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -58,24 +60,24 @@ bool usesDarkColors(const QPalette &palette)
 const DialogColors &dialogColors(bool dark)
 {
     static constexpr DialogColors light{
-        "#ECEEF2", "#FFFFFF", "#F4F6F9", "#FFFFFF",
-        "#D8DCE3", "#D9DFE7", "#E4E8EF", "#CFD6E1", "#245DB7",
-        "#263247", "#4C596B", "#707B8C", "#245DB7",
-        "#245DB7", "#1E4F9E",
-        "#FFFFFF", "#CFD6E1", "#E2E6ED", "#DFE5EE",
-        "#F9FAFC", "#D8DCE3", "#E2E6ED",
-        "#C34748", "#E2E6ED", "#245DB7",
-        {{{"#E3EEFC", "#245DB7"}, {"#DFEEE6", "#197642"}, {"#FDF0DD", "#995200"}, {"#FBE8EB", "#AC3540"}}}
+        lightUiTheme.window, lightUiTheme.surface, "#F6F8FC", lightUiTheme.surface,
+        lightUiTheme.divider, lightUiTheme.border, "#E4E8EF", "#C3CEDF", lightUiTheme.accent,
+        lightUiTheme.text, lightUiTheme.secondary, lightUiTheme.muted, lightUiTheme.accent,
+        lightUiTheme.primary, "#194BAE",
+        "#FFFFFF", "#C3CEDF", "#DFE7F3", "#D8E3F3",
+        "#F8FAFE", "#D5DFEC", "#DFE7F3",
+        "#C34748", "#DFE7F3", "#205BCD",
+        {{{"#E4EFFF", "#205BCD"}, {"#DDF5EC", "#086649"}, {"#FFF1D9", "#8D5100"}, {"#FFE9ED", "#A62C43"}}}
     };
     static constexpr DialogColors darkColors{
-        "#1E222A", "#282D36", "#232832", "#1F242D",
-        "#2F3644", "#454D5C", "#343B48", "#454D5C", "#5B96F7",
-        "#E8EDF5", "#9AA6B8", "#7F8A9C", "#8DB8FF",
-        "#346AC4", "#3F76D4",
-        "#2E3542", "#454D5C", "#3A4354", "#343D4D",
-        "#272D38", "#454D5C", "#343D4D",
-        "#C34748", "#343B48", "#5B96F7",
-        {{{"#263B59", "#8DB8FF"}, {"#28463D", "#67D391"}, {"#473620", "#FFAF62"}, {"#472C35", "#FFB6BD"}}}
+        darkUiTheme.window, darkUiTheme.surface, "#192437", "#111C2D",
+        darkUiTheme.divider, darkUiTheme.border, "#32425A", darkUiTheme.border, "#74ABFF",
+        "#EAF1FC", darkUiTheme.muted, darkUiTheme.disabled, darkUiTheme.accent,
+        darkUiTheme.primary, "#2758B9",
+        "#2E3542", "#394960", "#3A4354", "#31425C",
+        "#26354B", "#394960", "#31425C",
+        "#C34748", "#32425A", "#74ABFF",
+        {{{"#293F62", "#96C4FF"}, {"#204441", "#67D391"}, {"#473620", "#FFCA83"}, {"#4A2637", "#FFB6C4"}}}
     };
     return dark ? darkColors : light;
 }
@@ -128,7 +130,7 @@ QString dialogStyle(const DialogColors &colors)
         QPushButton[dialogButton="primary"] { background: %5; color: white; }
         QPushButton[dialogButton="primary"]:hover, QPushButton[dialogButton="primary"]:pressed { background: %7; }
         QPushButton[dialogButton="danger"] { background: %8; color: white; }
-        QPushButton[dialogButton="danger"]:hover, QPushButton[dialogButton="danger"]:pressed { background: #AC3540; }
+        QPushButton[dialogButton="danger"]:hover, QPushButton[dialogButton="danger"]:pressed { background: #A62C43; }
     )").arg(colors.input, colors.text, colors.disabledText, colors.inputBorder, colors.primary, colors.focus,
              colors.primaryHover, colors.danger);
     style += QStringLiteral(R"(
@@ -481,8 +483,19 @@ QPushButton *UnifiedDialog::addFooterButton(const QString &text, ButtonRole role
     button->setMinimumWidth(76);
     button->setAutoDefault(side == Side::Right);
     row->addWidget(button);
-    if (role == ButtonRole::Primary && side == Side::Right)
-        button->setDefault(true);
+    if (role == ButtonRole::Primary) {
+        if (side == Side::Right)
+            button->setDefault(true);
+        auto *shadow = new QGraphicsDropShadowEffect(button);
+        shadow->setOffset(0, 2);
+        shadow->setBlurRadius(4);
+        const auto updateShadow = [this, shadow] {
+            shadow->setColor(QColor(dark_.value_or(false) ? "#40040E25" : "#24164BAF"));
+        };
+        connect(this, &UnifiedDialog::themeChanged, shadow, updateShadow);
+        updateShadow();
+        button->setGraphicsEffect(shadow);
+    }
     return button;
 }
 

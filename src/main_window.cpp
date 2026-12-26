@@ -1,4 +1,5 @@
 #include "main_window.h"
+#include "wwmm_theme.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -8,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -100,9 +102,55 @@ MainWindow::MainWindow(LanProbe &probe, QWidget *parent) : QWidget(parent), prob
         const auto elapsed = ms == 0 ? tr("不足 1 ms") : tr("%1 ms").arg(ms);
         status_->setText(tr("已收到 %1 的响应。建连及应答用时 %2。").arg(osName(os), elapsed));
     });
+    refreshTheme();
     updateLocalAddresses();
     resize(480, sizeHint().height());
     peer_->setFocus();
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (darkTheme_.has_value() &&
+        (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange))
+        refreshTheme();
+}
+
+void MainWindow::paintEvent(QPaintEvent *)
+{
+    QPainter(this).fillRect(rect(), QColor(uiTheme(darkTheme_.value_or(false)).window));
+}
+
+void MainWindow::refreshTheme()
+{
+    const bool dark = qGray(palette().window().color().rgb()) < 128;
+    if (darkTheme_ == dark)
+        return;
+    darkTheme_ = dark;
+    const auto &c = uiTheme(dark);
+    // 只给检测面板着色，地址下拉菜单沿用平台原生样式。
+    const auto style = QStringLiteral(R"(
+        QGroupBox { background:%1; border:1px solid %2; border-radius:10px;
+                    color:%3; font-weight:600; margin-top:4px; padding-top:22px; }
+        QGroupBox::title { subcontrol-origin:padding; left:10px; top:6px; }
+        QCheckBox { color:%3; }
+        QLabel { color:%4; }
+        QLineEdit, QComboBox { background:%1; color:%3; border:1px solid %2; border-radius:6px; padding:5px 8px; }
+        QComboBox::drop-down { border:none; width:21px; }
+        QLineEdit:focus, QComboBox:focus { border-color:%8; }
+        QComboBox:disabled { color:%9; }
+        QPushButton { color:%3; background:%5; border:1px solid %2; border-radius:6px; padding:5px 10px; }
+        QPushButton:hover { background:%6; }
+        QPushButton#checkButton:enabled { background:%7; color:white; }
+        QPushButton#checkButton:enabled:focus { border-color:%3; }
+        QPushButton#checkButton:enabled:hover { background:%10; }
+        QPushButton:focus { border-color:%8; }
+        QPushButton:disabled { color:%9; }
+    )").arg(c.surface, c.border, c.text, c.secondary, c.button, c.hover, c.primary, c.accent, c.disabled,
+             dark ? "#2758B9" : "#194BAE");
+    for (auto *box : findChildren<QGroupBox *>(Qt::FindDirectChildrenOnly))
+        box->setStyleSheet(style);
+    update();
 }
 
 void MainWindow::updateLocalAddresses()

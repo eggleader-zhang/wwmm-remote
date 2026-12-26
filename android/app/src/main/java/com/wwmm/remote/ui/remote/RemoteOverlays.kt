@@ -89,8 +89,11 @@ import com.wwmm.remote.core.HidKeys
 import com.wwmm.remote.core.RemoteSessionController
 import com.wwmm.remote.core.RemoteSessionUiState
 import com.wwmm.remote.core.SessionMetrics
+import com.wwmm.remote.core.SUPPORTED_BITRATE_LIMITS_MBPS
 import com.wwmm.remote.core.TouchMode
+import com.wwmm.remote.core.VideoCodec
 import com.wwmm.remote.core.VideoQuality
+import com.wwmm.remote.core.bitrateLimitLabel
 import com.wwmm.remote.ui.components.SegmentedOptions
 import com.wwmm.remote.ui.components.SettingRow
 import com.wwmm.remote.ui.components.SmallActionButton
@@ -100,6 +103,7 @@ import com.wwmm.remote.ui.input.RemotePointerState
 import com.wwmm.remote.ui.input.RemoteZoomState
 import com.wwmm.remote.ui.input.detectRemoteViewerGestures
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import com.wwmm.remote.ui.theme.wwmmElevation
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -183,23 +187,32 @@ fun MonitorDetailsCard(stats: SessionMetrics, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .width(236.dp)
+            .wwmmElevation(colors, 12.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.surface.copy(alpha = 0.97f))
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.borderCard, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Text(
             text = "实时连接监控",
-            color = colors.textPrimary,
+            color = colors.controlText,
             fontSize = 12.sp,
+            lineHeight = 16.sp,
             fontWeight = FontWeight.SemiBold
         )
         MonitorRow("连接路径", safe.routeLabel.ifBlank { safe.routeKind.label })
         MonitorRow("传输协议", safe.tlsVersion.ifBlank { "TLS 1.3" })
         MonitorRow("加密套件", safe.cipherSuite.ifBlank { "—" })
         MonitorRow("实时帧率", "${safe.fps} FPS")
-        MonitorRow("视频码率", String.format(Locale.ROOT, "%.1f Mbps", safe.videoBitrateMbps))
+        MonitorRow("当前编码", if (safe.videoCodec == VideoCodec.HEVC) "H.265" else "H.264")
+        val bitrateText = String.format(Locale.ROOT, "%.1f Mbps", safe.videoBitrateMbps)
+        val bitrateWithLimit = if (safe.bitrateLimitMbps > 0) {
+            "$bitrateText (上限 ${bitrateLimitLabel(safe.bitrateLimitMbps)})"
+        } else {
+            bitrateText
+        }
+        MonitorRow("视频码率", bitrateWithLimit)
         MonitorRow("目标画质", "${safe.quality.label} · 目标 ${safe.frameRate} fps")
         MonitorRow("音频状态", if (safe.audioEnabled) "已开启" else "已关闭")
     }
@@ -211,15 +224,18 @@ private fun MonitorRow(label: String, value: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = label,
-            color = colors.textSecondary,
+            color = colors.controlLabel,
             fontSize = 11.sp,
+            lineHeight = 15.sp,
             modifier = Modifier.width(64.dp)
         )
         Text(
             text = value,
-            color = colors.textPrimary,
+            color = colors.controlText,
             fontSize = 11.sp,
+            lineHeight = 15.sp,
             fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
@@ -281,7 +297,7 @@ fun FloatingControlBall(
                 .offset { IntOffset(pos.x.roundToInt(), pos.y.roundToInt()) }
                 .size(48.dp)
                 .clip(CircleShape)
-                .background(colors.primary.copy(alpha = 0.78f))
+                .background(colors.buttonPrimary.copy(alpha = 0.78f))
                 .border(1.dp, colors.onPrimary.copy(alpha = 0.35f), CircleShape)
                 .pointerInput(containerSize, rightInsetPx) {
                     detectDragGestures(
@@ -416,6 +432,61 @@ fun RemoteControlCenterContent(
                     scope.launch { controller.chooseFrameRate(fps) }
                 },
                 modifier = Modifier.fillMaxWidth()
+            )
+        }
+        ControlSection("编码") {
+            SegmentedOptions(
+                options = listOf("H.264", "H.265"),
+                selectedIndex = if (uiState.videoCodec == VideoCodec.HEVC) 1 else 0,
+                onSelect = { index ->
+                    val codec = if (index == 1) VideoCodec.HEVC else VideoCodec.H264
+                    scope.launch { controller.chooseVideoCodec(codec) }
+                },
+                enabled = uiState.hevcSupported && !uiState.viewOnly,
+                modifier = Modifier.fillMaxWidth()
+            )
+            when {
+                !uiState.hevcSupported -> Text(
+                    text = "当前设备或对端暂不支持 H.265",
+                    color = colors.textMuted,
+                    fontSize = 11.sp
+                )
+                uiState.viewOnly -> Text(
+                    text = "仅观看模式下不可切换编码。",
+                    color = colors.textMuted,
+                    fontSize = 11.sp
+                )
+                else -> Text(
+                    text = "优先使用硬件 H.265 解码，设备不支持时自动回退 H.264",
+                    color = colors.controlLabel,
+                    lineHeight = 15.sp,
+                    fontSize = 11.sp
+                )
+            }
+        }
+        ControlSection("码率上限") {
+            val bitrateIndex = SUPPORTED_BITRATE_LIMITS_MBPS
+                .indexOf(uiState.bitrateLimitMbps)
+                .takeIf { it >= 0 } ?: 0
+            SegmentedOptions(
+                options = SUPPORTED_BITRATE_LIMITS_MBPS.map { bitrateLimitLabel(it) },
+                selectedIndex = bitrateIndex,
+                onSelect = { index ->
+                    val mbps = SUPPORTED_BITRATE_LIMITS_MBPS.getOrNull(index) ?: 0
+                    scope.launch { controller.chooseBitrateLimitMbps(mbps) }
+                },
+                enabled = uiState.bitrateControlSupported,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = if (uiState.bitrateControlSupported) {
+                    "“自动”按画质/帧率/编码动态调节；公网受限时可手动封顶"
+                } else {
+                    "对端版本暂不支持手动调节码率上限"
+                },
+                color = if (uiState.bitrateControlSupported) colors.controlLabel else colors.textMuted,
+                lineHeight = 15.sp,
+                fontSize = 11.sp
             )
         }
         ControlSection("远端显示器") {
@@ -625,16 +696,18 @@ private fun ControlSection(title: String, content: @Composable () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .wwmmElevation(colors, 12.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.surfaceElevated)
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.borderCard, RoundedCornerShape(12.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Text(
             text = title,
-            color = colors.textSecondary,
-            fontSize = 11.sp,
+            color = colors.controlText,
+            fontSize = 13.sp,
+            lineHeight = 17.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = 0.3.sp
         )
@@ -888,7 +961,7 @@ fun TextInputPanel(
             modifier = Modifier.height(46.dp),
             shape = RoundedCornerShape(10.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = colors.primary,
+                containerColor = colors.buttonPrimary,
                 contentColor = colors.onPrimary
             )
         ) {
@@ -1266,7 +1339,7 @@ private fun TabletopKeyboardTab(
                 modifier = Modifier.height(46.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.primary,
+                    containerColor = colors.buttonPrimary,
                     contentColor = colors.onPrimary
                 )
             ) {
@@ -1493,7 +1566,7 @@ fun RemoteInterruptedView(
                 modifier = Modifier.fillMaxWidth().height(44.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.primary,
+                    containerColor = colors.buttonPrimary,
                     contentColor = colors.onPrimary
                 )
             ) {
@@ -1519,8 +1592,8 @@ fun RemoteInterruptedView(
 
 @Composable
 private fun overlaySwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = LocalWwmmColors.current.onPrimary,
-    checkedTrackColor = LocalWwmmColors.current.primary,
+    checkedThumbColor = LocalWwmmColors.current.switchThumb,
+    checkedTrackColor = LocalWwmmColors.current.buttonPrimary,
     uncheckedThumbColor = LocalWwmmColors.current.textSecondary,
     uncheckedTrackColor = LocalWwmmColors.current.border,
     uncheckedBorderColor = LocalWwmmColors.current.border

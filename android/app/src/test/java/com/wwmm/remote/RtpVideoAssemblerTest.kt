@@ -90,6 +90,23 @@ class RtpVideoAssemblerTest {
     }
 
     @Test
+    fun sessionResetAllowsEarlierTimestampAndIndependentSequence() {
+        val assembler = RtpVideoAssembler()
+        val idr = byteArrayOf(0x65, 0x01, 0x02)
+        val first = rtpVideoPacket(idr, 96, 900, 900_000, first = true, last = true, key = true)
+        val next = rtpVideoPacket(idr, 96, 1, 3_000, first = true, last = true, key = true)
+        assertEquals(1, assembler.push(first).size)
+        // 同一条流应丢弃旧帧。换到另一台主机时，其独立时钟可能显著更早。
+        assertTrue(assembler.push(next).isEmpty())
+        assembler.reset()
+        val frame = assembler.push(next).single()
+        assertEquals(3_000L, frame.timestamp)
+        assertTrue(frame.keyframe)
+        assertFalse(frame.hadPacketLoss)
+        assertFalse(assembler.consumePacketLossFlag())
+    }
+
+    @Test
     fun h264StapAAndFuAReassembledIntoOneAccessUnit() {
         val assembler = RtpVideoAssembler()
         val sps = byteArrayOf(0x67, 0x42, 0x00, 0x1f)

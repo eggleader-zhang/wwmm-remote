@@ -25,13 +25,16 @@ class ConsoleBridge final : public QObject {
     bool needsVirtualDisplay() const { return needsVirtual_; }
     QString error() const { return error_; }
     void input(const InputEvent &event);
-    std::unique_ptr<DesktopCapture> capture(EncodedFrame frame, VideoQuality quality, VideoCodec codec, VideoChroma chroma);
+    std::unique_ptr<DesktopCapture> capture(EncodedFrame frame, VideoQuality quality, VideoCodec codec, VideoChroma chroma,
+                                            int initialBitrate = 0);
     void send(char op, QByteArray payload = {});
   private:
     friend struct DesktopTransportTest;
     ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode mode, QSize requested,
                   std::function<void()> changed, QString endpoint, std::function<bool(qintptr, QString *)> verify);
     void receive();
+    void sendSetup();
+    void setBitrate(int rate);
     QLocalSocket socket_;
     QString endpoint_;
     QElapsedTimer started_;
@@ -41,7 +44,8 @@ class ConsoleBridge final : public QObject {
     std::function<void()> changed_;
     std::function<bool(qintptr, QString *)> verify_;
     EncodedFrame frame_;
-    bool connected_ = false, needsVirtual_ = false;
+    bool connected_ = false, needsVirtual_ = false, supportsBitrate_ = false;
+    int bitrate_ = 0;
     quint32 generation_ = 0;
 };
 }

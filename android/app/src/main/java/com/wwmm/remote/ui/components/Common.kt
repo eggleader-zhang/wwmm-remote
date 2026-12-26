@@ -47,6 +47,8 @@ import com.wwmm.remote.core.AccessModes
 import com.wwmm.remote.core.ConnectionRouteKind
 import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import com.wwmm.remote.ui.theme.WwmmElevation
+import com.wwmm.remote.ui.theme.wwmmElevation
 
 /** 通用圆角卡片容器：通过语义色板控制背景、描边与选中态。 */
 @Composable
@@ -58,15 +60,14 @@ fun WwmmCard(
     content: @Composable () -> Unit
 ) {
     val colors = LocalWwmmColors.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(12.dp)
+    val fill = if (selected) colors.surfaceSelected else colors.surface
+    val layer = if (selected) WwmmElevation.Active else WwmmElevation.Card
     var boxModifier = modifier
+        .wwmmElevation(colors, 12.dp, layer, fill)
         .clip(shape)
-        .background(if (selected) colors.surfaceSelected else colors.surface)
-        .border(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) colors.borderSelected else colors.border,
-            shape = shape
-        )
+        .background(fill)
+        .border(1.dp, if (selected) colors.borderSelected else colors.borderCard, shape)
     if (onClick != null) boxModifier = boxModifier.clickable(onClick = onClick)
     Box(modifier = boxModifier.padding(contentPadding)) {
         content()
@@ -142,8 +143,8 @@ fun OsIcon(
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (isAndroid) colors.lanBadgeBg else colors.surfaceSelected),
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isAndroid) colors.lanBadgeBg else colors.p2pBadgeBg),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -160,7 +161,7 @@ fun OsIcon(
 fun AccessModeBadge(mode: String, modifier: Modifier = Modifier) {
     val colors = LocalWwmmColors.current
     val (label, bg, fg) = when (mode) {
-        AccessModes.FIXED_PASSWORD -> Triple("安全密码", colors.p2pBadgeBg, colors.p2pBadgeFg)
+        AccessModes.FIXED_PASSWORD -> Triple("安全密码", colors.relayBadgeBg, colors.relayBadgeFg)
         AccessModes.ONE_TIME_PASSWORD -> Triple("动态密码", colors.relayBadgeBg, colors.relayBadgeFg)
         AccessModes.DIRECT -> Triple("免密码", colors.lanBadgeBg, colors.lanBadgeFg)
         else -> Triple("待确认", colors.surfaceElevated, colors.textSecondary)
@@ -214,8 +215,8 @@ fun SegmentedOptions(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(colors.surfaceElevated)
-            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+            .background(colors.segmentTrack)
+            .border(1.dp, colors.borderCard, RoundedCornerShape(10.dp))
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
@@ -224,20 +225,25 @@ fun SegmentedOptions(
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .then(
+                        if (selected) Modifier.wwmmElevation(colors, 8.dp, fill = colors.segmentSelected)
+                        else Modifier
+                    )
                     .clip(RoundedCornerShape(8.dp))
-                    .background(if (selected) colors.surfaceSelected else Color.Transparent)
+                    .background(if (selected) colors.segmentSelected else Color.Transparent)
                     .then(
                         if (selected) Modifier.border(1.dp, colors.borderSelected, RoundedCornerShape(8.dp))
                         else Modifier
                     )
                     .clickable(enabled = enabled) { onSelect(index) }
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                    .padding(horizontal = if (options.size >= 5) 4.dp else 8.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
-                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                    color = if (selected) colors.primary else colors.controlLabel,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -289,8 +295,8 @@ fun WwmmTextField(
             focusedTextColor = colors.textPrimary,
             unfocusedTextColor = colors.textPrimary,
             disabledTextColor = colors.textMuted,
-            focusedBorderColor = colors.borderSelected,
-            unfocusedBorderColor = colors.border,
+            focusedBorderColor = colors.primary,
+            unfocusedBorderColor = colors.borderInput,
             disabledBorderColor = colors.border,
             errorBorderColor = colors.dangerFg,
             focusedLabelColor = colors.primary,
@@ -363,7 +369,7 @@ fun SmallActionButton(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(1.dp, if (danger) colors.dangerFg.copy(alpha = 0.35f) else colors.border, RoundedCornerShape(8.dp))
+            .border(1.dp, if (danger) colors.dangerFg.copy(alpha = 0.35f) else colors.borderCard, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center

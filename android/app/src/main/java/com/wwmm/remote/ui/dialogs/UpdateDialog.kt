@@ -241,7 +241,7 @@ fun UpdateDialog(
                         onClick = onCheckAgain,
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.primary,
+                            containerColor = colors.buttonPrimary,
                             contentColor = colors.onPrimary
                         )
                     ) {
@@ -270,7 +270,7 @@ fun UpdateDialog(
                             onClick = { onDownload(state.info) },
                             shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.primary,
+                                containerColor = colors.buttonPrimary,
                                 contentColor = colors.onPrimary
                             )
                         ) {
@@ -288,7 +288,7 @@ fun UpdateDialog(
                         onClick = { onInstall(state.apkFile) },
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.primary,
+                            containerColor = colors.buttonPrimary,
                             contentColor = colors.onPrimary
                         )
                     ) {
@@ -300,7 +300,7 @@ fun UpdateDialog(
                         onClick = onCheckAgain,
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.primary,
+                            containerColor = colors.buttonPrimary,
                             contentColor = colors.onPrimary
                         )
                     ) {

@@ -27,7 +27,7 @@ struct MacCaptureState : std::enable_shared_from_this<MacCaptureState> {
     SCStream *stream = nil;
     WWMMScreenOutput *sink = nil;
     std::unique_ptr<MacVideoEncoder> encoder;
-    int actualFps = videoFps, bitrateLimit = videoBitrate, requestedRate = videoBitrate;
+    int actualFps = videoFps, requestedRate = videoBitrate;
     CVPixelBufferRef latest = nullptr;
     std::atomic_bool stopped{false};
     bool force = true, dirty = false, retryScheduled = false;
@@ -73,12 +73,12 @@ class MacCapture final : public DesktopCapture
 
   public:
     MacCapture(EncodedFrame output, MediaError failure, CGDirectDisplayID selected, VideoQuality quality,
-               bool showCursor, int actualFps, VideoCodec codec, VideoChroma chroma)
+               bool showCursor, int actualFps, VideoCodec codec, VideoChroma chroma, int initialBitrate)
     {
         s_->output = std::move(output);
         s_->failure = std::move(failure);
         s_->actualFps = actualFps;
-        s_->requestedRate = s_->bitrateLimit = qualityBitrate(quality, actualFps, codec, chroma);
+        s_->requestedRate = initialBitrate > 0 ? initialBitrate : qualityBitrate(quality, actualFps, codec, chroma);
         const std::weak_ptr<MacCaptureState> owner = s_;
         [SCShareableContent
             getShareableContentExcludingDesktopWindows:NO
@@ -158,7 +158,8 @@ class MacCapture final : public DesktopCapture
     {
         auto s = s_;
         dispatch_async(s->queue, ^{
-          s->requestedRate = qMin(rate, s->bitrateLimit);
+          // 链路已经按当前手动或自动上限裁剪，不能再套用采集启动时的自动值。
+          s->requestedRate = rate;
           if (!s->stopped && s->encoder)
               s->encoder->setBitrate(s->requestedRate);
         });
@@ -236,7 +237,7 @@ static double displayRefreshRate(CGDirectDisplayID display)
 std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError error, quint64 display,
                                                VideoQuality quality, bool showCursor, std::function<void()>,
                                                int fps, std::function<void(int, QString)> frameRateFallback,
-                                               VideoCodec codec, VideoChroma chroma)
+                                               VideoCodec codec, VideoChroma chroma, int initialBitrate)
 {
     const auto selected = display ? CGDirectDisplayID(display) : CGMainDisplayID();
     int actualFps = validFrameRate(fps) ? fps : videoFps;
@@ -249,7 +250,7 @@ std::unique_ptr<DesktopCapture> captureDesktop(EncodedFrame output, MediaError e
         }
     }
     return std::make_unique<MacCapture>(std::move(output), std::move(error), selected, quality, showCursor,
-                                        actualFps, codec, chroma);
+                                        actualFps, codec, chroma, initialBitrate);
 }
 } // namespace wwmm
 @implementation WWMMScreenOutput

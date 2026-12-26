@@ -82,6 +82,20 @@ enum class VideoCodec(val wireValue: Int, val mimeType: String) {
 /** 视频色度采样格式。 */
 enum class VideoChroma { YUV420, YUV444 }
 
+/** 支持的视频码率上限档位（Mbps，0 表示自动）。 */
+val SUPPORTED_BITRATE_LIMITS_MBPS = listOf(0, 4, 8, 15, 30)
+
+/** 校验码率上限档位是否合法。 */
+fun isValidBitrateLimitMbps(mbps: Int): Boolean = mbps in SUPPORTED_BITRATE_LIMITS_MBPS
+
+/** 码率上限档位对应的界面文案。 */
+fun bitrateLimitLabel(mbps: Int): String = when (mbps) {
+    0 -> "自动"
+    4, 8, 15, 30 -> "${mbps}M"
+    // 兜底：合法正数保持可读的 Mbps 简写，其余非法值回退为自动档。
+    else -> if (mbps > 0) "${mbps}M" else "自动"
+}
+
 /** 桌面端 Format 单字节标识（Avc420 = 0，Hevc420 = 1，Hevc444 = 2）。 */
 enum class VideoFormat(val wireValue: Byte, val codec: VideoCodec, val chroma: VideoChroma) {
     AVC_420(0, VideoCodec.H264, VideoChroma.YUV420),
@@ -214,7 +228,11 @@ data class UserPreferences(
     val defaultTouchMode: TouchMode = TouchMode.TRACKPAD,
     val lanDiscoveryEnabled: Boolean = true,
     val preferredQuality: VideoQuality = VideoQuality.FULL_HD,
-    val preferredFps: Int = 60
+    val preferredFps: Int = 60,
+    /** 默认视频编码偏好：仅允许 H264/HEVC，本机或对端不支持 HEVC 时自动回退 H264。 */
+    val preferredCodec: VideoCodec = VideoCodec.HEVC,
+    /** 默认视频码率上限（Mbps，0=自动，合法值 0/4/8/15/30）。 */
+    val preferredBitrateMbps: Int = 0
 )
 
 /** 身份与状态仓库对外暴露的不可变快照。 */

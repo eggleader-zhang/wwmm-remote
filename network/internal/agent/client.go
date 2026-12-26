@@ -357,6 +357,10 @@ func (a *Client) policy() {
 func (a *Client) refresh() {
 	a.pendingPresence = a.pendingPresence[:0]
 	for id, key := range a.config.Peers {
+		// 账号目录分别通告在线和接收状态；旧 presence 仅表示能否接收连接。
+		if _, inDirectory := a.accountPeers[id]; inDirectory {
+			continue
+		}
 		if p.ValidID(id) && len(key) == 32 {
 			a.pendingPresence = append(a.pendingPresence, id)
 		}
@@ -677,6 +681,10 @@ func (a *Client) handle(e p.Envelope) {
 		a.io.Notify(Event{Op: "online", ID: a.config.ID, Hub: a.config.Hub})
 		return
 	case "presence":
+		// 目录同步前发出的旧查询也可能在快照之后返回，不得覆盖账号在线状态。
+		if _, inDirectory := a.accountPeers[m.To]; inDirectory {
+			return
+		}
 		if len(a.config.Peers[m.To]) == 32 {
 			a.io.Notify(Event{Op: "presence", ID: m.To, Online: m.Body == "online"})
 		}

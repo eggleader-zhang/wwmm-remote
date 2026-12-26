@@ -60,6 +60,7 @@ import com.wwmm.remote.ui.components.OutlineBox
 import com.wwmm.remote.ui.components.SegmentedOptions
 import com.wwmm.remote.ui.components.WwmmTextField
 import com.wwmm.remote.ui.theme.LocalWwmmColors
+import com.wwmm.remote.ui.theme.actionElevation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -335,10 +336,10 @@ fun AuthScreen(
                                 }
                             },
                             enabled = !loginBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !loginBusy),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.primary,
+                                containerColor = colors.buttonPrimary,
                                 contentColor = colors.onPrimary
                             )
                         ) {
@@ -514,10 +515,10 @@ fun AuthScreen(
                                 }
                             },
                             enabled = !registerBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !registerBusy),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.primary,
+                                containerColor = colors.buttonPrimary,
                                 contentColor = colors.onPrimary
                             )
                         ) {
@@ -685,10 +686,10 @@ fun AuthScreen(
                                 }
                             },
                             enabled = !resetBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !resetBusy),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.primary,
+                                containerColor = colors.buttonPrimary,
                                 contentColor = colors.onPrimary
                             )
                         ) {

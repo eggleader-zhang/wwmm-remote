@@ -3,6 +3,7 @@
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
+#include <optional>
 
 class QAction;
 class QCheckBox;
@@ -37,9 +38,12 @@ class DevicesPanel final : public QWidget
     void openLastDevice();
 
   protected:
+    void changeEvent(QEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
     void hideEvent(QHideEvent *event) override;
 
   private:
+    void refreshTheme();
     void refreshList();
     void updateActions();
     void updateOffer();
@@ -64,7 +68,8 @@ class DevicesPanel final : public QWidget
     InternetAccess *internet_;
     QMenu *settingsMenu_, *aboutMenu_;
     DeviceList *list_;
-    QFrame *pairCodeCard_;
+    QFrame *divider_, *pairCodeCard_;
+    std::optional<bool> darkTheme_;
     QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_;
     QLineEdit *code_;
     QComboBox *localEndpoints_;

@@ -9,7 +9,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
@@ -20,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -54,7 +54,9 @@ import java.security.SecureRandom
  */
 class RemoteSessionController(
     private val identityStore: DeviceIdentityStore,
-    private val networkBridge: NetworkBridge
+    private val networkBridge: NetworkBridge,
+    /** 本机 H.265 解码能力探测入口，默认调用 VideoDecoder；单测可注入固定结果。 */
+    private val hevcSupportProvider: () -> Boolean = { VideoDecoder.supportsHevcDecoding() }
 ) {
     companion object {
         private const val LAN_TIMEOUT_MS = 3500L
@@ -134,8 +136,10 @@ class RemoteSessionController(
             } else {
                 u16Be(payload.size) + payload
             }
-            if (!session.writeClear(framed)) return@withLock false
-            flushLocked()
+            // 主线程的按键和剪贴板操作可能直接到达这里。先持锁定序，再切到 IO 线程写入完整帧。
+            withContext(Dispatchers.IO) {
+                session.writeClear(framed) && flushLocked()
+            }
         }
 
         private suspend fun flushLocked(): Boolean {
@@ -194,6 +198,7 @@ class RemoteSessionController(
 
     private val internalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
+    private val sessionMutex = Mutex()
     private val clipboardMutex = Mutex()
     private val random = SecureRandom()
 
@@ -203,8 +208,14 @@ class RemoteSessionController(
     private val _notices = MutableSharedFlow<SessionNotice>(extraBufferCapacity = 64)
     val notices: SharedFlow<SessionNotice> = _notices.asSharedFlow()
 
-    private val _clipboardText = MutableSharedFlow<String>(extraBufferCapacity = 16)
-    val clipboardText: SharedFlow<String> = _clipboardText.asSharedFlow()
+    private data class ClipboardDelivery(val generation: Long, val text: String)
+
+    private val clipboardGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val _clipboardText = MutableSharedFlow<ClipboardDelivery>(extraBufferCapacity = 16)
+    // UI 恢复收集前可能已关掉同步或切换设备，已排队的旧内容不得写入系统剪贴板。
+    val clipboardText = _clipboardText.mapNotNull { delivery ->
+        delivery.text.takeIf { delivery.generation == clipboardGeneration.get() && clipboardActive() }
+    }
 
     private val _safetyAlerts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val safetyAlerts: SharedFlow<String> = _safetyAlerts.asSharedFlow()
@@ -221,6 +232,7 @@ class RemoteSessionController(
     @Volatile
     private var stopRequested: Boolean = false
     private var sessionChildren: Job? = null
+    @Volatile
     private var sessionScope: CoroutineScope? = null
 
     @Volatile
@@ -312,6 +324,22 @@ class RemoteSessionController(
     @Volatile
     private var expectedFormatLimit: VideoFormat = VideoFormat.AVC_420
     @Volatile
+    private var localHevcSupported: Boolean = false
+    @Volatile
+    private var negotiatedFormatLimit: VideoFormat = VideoFormat.AVC_420
+    @Volatile
+    private var activeFormat: VideoFormat = VideoFormat.AVC_420
+    @Volatile
+    private var hevcSupported: Boolean = false
+    @Volatile
+    private var bitrateControlSupported: Boolean = false
+    @Volatile
+    private var bitrateLimitMbps: Int = 0
+    @Volatile
+    private var codecFallbackPending: Boolean = false
+    @Volatile
+    private var requestedCodec: VideoCodec? = null
+    @Volatile
     private var expectedQualityLimit: VideoQuality = VideoQuality.FULL_HD
     @Volatile
     private var expectedFrameRateLimit: Int = 60
@@ -338,10 +366,11 @@ class RemoteSessionController(
     @Volatile
     private var capsLockProtocol: Boolean = false
     @Volatile
+    private var initialMediaPrefsProtocol: Boolean = false
+    @Volatile
     private var stopReasonProtocol: Boolean = false
 
     // 媒体与输入状态
-    private val assembler = RtpVideoAssembler()
     @Volatile
     private var videoDecoderConfigured: Boolean = false
     @Volatile
@@ -440,13 +469,13 @@ class RemoteSessionController(
         lastViewOnly = viewOnly
         stopRequested = false
         val epoch = ++sessionEpoch
-        val previous = sessionJob
-        val job = internalScope.launch {
-            previous?.cancelAndJoin()
-            if (epoch != sessionEpoch) return@launch
-            runOne(device, viewOnly, epoch)
+        // 连续切换三台设备时，中间任务可能尚未启动便被取消。清理完上一会话才可复用资源。
+        sessionJob?.cancel()
+        sessionJob = internalScope.launch {
+            sessionMutex.withLock {
+                if (epoch == sessionEpoch) runOne(device, viewOnly, epoch)
+            }
         }
-        sessionJob = job
     }
 
     /** 重试最近一次会话。 */
@@ -484,7 +513,7 @@ class RemoteSessionController(
             return
         }
         val response = RemoteProtocol.buildAuthResponse(secret) ?: return
-        internalScope.launch {
+        sessionScope?.launch {
             val io = controlIo
             if (io == null || !controlAuthenticated) {
                 requestEnd(SessionEnd("桌面连接已断开。", true, true, false))
@@ -520,12 +549,45 @@ class RemoteSessionController(
         sendControl(RemoteProtocol.buildFrameRateMessage(fps))
     }
 
-    /** 切换编解码格式（当前仅支持 H.264 420 与 HEVC 420/444 协商）。 */
+    /** 切换编解码格式（Android 仅支持 H.264 420 与 HEVC 420 协商）。 */
     suspend fun chooseVideoFormat(format: VideoFormat) {
-        if (uiState.value.phase != SessionPhase.Viewing || !codecProtocol) return
-        if (format.wireValue > expectedFormatLimit.wireValue) return
-        expectedFormatLimit = format
-        sendControl(RemoteProtocol.buildFormatMessage(format))
+        if (format.chroma != VideoChroma.YUV420) return
+        chooseVideoCodec(format.codec)
+    }
+
+    /**
+     * 会话中实时切换视频编码（H.264 / H.265）。
+     * 仅在连接中、非仅观看、目标格式处于协商允许范围内时发送 'E' 请求。
+     */
+    suspend fun chooseVideoCodec(codec: VideoCodec) {
+        val state = uiState.value
+        if (state.phase != SessionPhase.Viewing || state.viewOnly || !codecProtocol) return
+        val target = when (codec) {
+            VideoCodec.H264 -> VideoFormat.AVC_420
+            VideoCodec.HEVC -> {
+                if (!hevcSupported) return
+                VideoFormat.HEVC_420
+            }
+        }
+        if (target.wireValue > negotiatedFormatLimit.wireValue) return
+        if (target == activeFormat) return
+        requestedCodec = codec
+        codecFallbackPending = false
+        if (!sendControl(RemoteProtocol.buildCodecRequest(target))) {
+            requestedCodec = activeFormat.codec
+        }
+    }
+
+    /**
+     * 会话中调整视频码率上限（0=自动，合法档位 4/8/15/30 Mbps）。
+     * 仅在连接中且对端已确认支持动态码率控制时发送 'O' 'M' 请求。
+     */
+    suspend fun chooseBitrateLimitMbps(mbps: Int) {
+        if (!isValidBitrateLimitMbps(mbps)) return
+        if (uiState.value.phase != SessionPhase.Viewing) return
+        if (!bitrateControlSupported) return
+        if (mbps == bitrateLimitMbps) return
+        sendControl(RemoteProtocol.buildBitrateLimitRequest(mbps))
     }
 
     /** 切换远端显示器。 */
@@ -559,16 +621,19 @@ class RemoteSessionController(
 
     /** 开启/关闭剪贴板同步。 */
     suspend fun setClipboardSyncEnabled(enabled: Boolean) {
+        val io = dataIo
         updateState { it.copy(clipboardSyncEnabled = enabled) }
-        if (dataBound) {
-            val sent = clipboardMutex.withLock {
-                dataLocalClip = enabled
-                if (!enabled) clearClipboardStateLocked()
-                sendDataFrame(if (enabled) "E".toByteArray(StandardCharsets.US_ASCII) else "e".toByteArray(StandardCharsets.US_ASCII))
+        // 写协程可能正持锁等待网络，先使在途任务失效，防止快速重新开启后继续发送。
+        if (!enabled) clipboardGeneration.incrementAndGet()
+        clipboardMutex.withLock {
+            if (io !== dataIo) return
+            if (!enabled) clearClipboardStateLocked()
+            if (io == null || !dataBound || enabled != uiState.value.clipboardSyncEnabled) return
+            dataLocalClip = enabled
+            val message = if (enabled) "E" else "e"
+            if (!io.sendFrame(message.toByteArray(Charsets.US_ASCII)) && io === dataIo) {
+                closeDataChannel("剪贴板连接已中断。")
             }
-            if (!sent) closeDataChannel("剪贴板连接已中断。")
-        } else if (!enabled) {
-            clipboardMutex.withLock { clearClipboardStateLocked() }
         }
     }
 
@@ -589,25 +654,34 @@ class RemoteSessionController(
         }
     }
 
+    private fun clipboardActive(): Boolean =
+        dataBound && dataLocalClip && dataPeerClip && uiState.value.clipboardSyncEnabled
+
     /** 发送剪贴板文字（数据通道已就绪且双方均开启剪贴板时）。 */
-    suspend fun sendClipboardText(text: String) {
+    suspend fun sendClipboardText(text: String): Boolean {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > RemoteProtocol.MAX_CLIPBOARD_TEXT_BYTES) {
             _notices.tryEmit(SessionNotice.Info("文字超过 1 MiB，无法通过剪贴板发送。"))
-            return
+            return false
         }
-        if (!dataBound || !clipboardMutex.withLock { dataLocalClip && dataPeerClip }) {
-            _notices.tryEmit(SessionNotice.Info("剪贴板同步尚未就绪。"))
-            return
-        }
-        clipboardMutex.withLock {
+        val io = dataIo
+        val generation = clipboardGeneration.get()
+        return clipboardMutex.withLock {
+            if (io == null || io !== dataIo || generation != clipboardGeneration.get() || !clipboardActive()) {
+                _notices.tryEmit(SessionNotice.Info("剪贴板同步尚未就绪。"))
+                return@withLock false
+            }
+            // 整段文本只发送到发起时的通道，换设备或关闭同步时停止剩余分片。
+            suspend fun send(frame: ByteArray): Boolean =
+                io === dataIo && generation == clipboardGeneration.get() && clipboardActive() && io.sendFrame(frame)
+
             if (clipboardPendingRevision != 0L) {
-                sendDataFrame("w".toByteArray(Charsets.US_ASCII) + u64Be(clipboardPendingRevision))
+                send("w".toByteArray(Charsets.US_ASCII) + u64Be(clipboardPendingRevision))
                 clipboardPendingRevision = 0L
                 clipboardPendingData = null
             }
             if (clipboardReceivingRevision != 0L) {
-                sendDataFrame("x".toByteArray(Charsets.US_ASCII) + u64Be(clipboardReceivingRevision))
+                send("x".toByteArray(Charsets.US_ASCII) + u64Be(clipboardReceivingRevision))
                 clipboardReceivingRevision = 0L
                 clipboardIncoming.reset()
             }
@@ -618,24 +692,25 @@ class RemoteSessionController(
             clipboardPendingData = bytes
             clipboardPendingOffset = 0
             val header = byteArrayOf('b'.code.toByte()) + u64Be(revision) + u32Be(bytes.size)
-            if (!sendDataFrame(header)) {
+            if (!send(header)) {
                 clipboardPendingRevision = 0L
                 clipboardPendingData = null
-                return@withLock
+                return@withLock false
             }
             val chunkSize = RemoteProtocol.DATA_CHUNK_BYTES
             var offset = 0
             while (offset < bytes.size) {
                 val partSize = minOf(chunkSize, bytes.size - offset)
                 val part = bytes.copyOfRange(offset, offset + partSize)
-                if (!sendDataFrame(byteArrayOf('t'.code.toByte()) + u64Be(revision) + part)) {
+                if (!send(byteArrayOf('t'.code.toByte()) + u64Be(revision) + part)) {
                     clipboardPendingRevision = 0L
                     clipboardPendingData = null
-                    return@withLock
+                    return@withLock false
                 }
                 offset += partSize
                 clipboardPendingOffset = offset
             }
+            true
         }
     }
 
@@ -814,6 +889,10 @@ class RemoteSessionController(
                     viewOnly = false,
                     touchMode = current.touchMode,
                     clipboardSyncEnabled = current.clipboardSyncEnabled,
+                    videoCodec = VideoCodec.H264,
+                    hevcSupported = false,
+                    bitrateLimitMbps = 0,
+                    bitrateControlSupported = false,
                     remoteDisplays = emptyList(),
                     deviceName = "",
                     peerOs = 0,
@@ -825,7 +904,18 @@ class RemoteSessionController(
             updateState { current ->
                 current.copy(
                     phase = SessionPhase.Interrupted(end.reason, end.canRetry),
-                    stats = current.stats.copy(fps = 0, videoBitrateMbps = 0.0).sanitized()
+                    stats = current.stats.copy(
+                        fps = 0,
+                        videoBitrateMbps = 0.0,
+                        videoCodec = VideoCodec.H264,
+                        hevcSupported = false,
+                        bitrateLimitMbps = 0,
+                        bitrateControlSupported = false
+                    ).sanitized(),
+                    videoCodec = VideoCodec.H264,
+                    hevcSupported = false,
+                    bitrateLimitMbps = 0,
+                    bitrateControlSupported = false
                 )
             }
         }
@@ -858,6 +948,10 @@ class RemoteSessionController(
                 deviceName = device.name,
                 touchMode = prefs.defaultTouchMode,
                 clipboardSyncEnabled = prefs.autoClipboard,
+                videoCodec = VideoCodec.H264,
+                hevcSupported = false,
+                bitrateLimitMbps = 0,
+                bitrateControlSupported = false,
                 stats = SessionMetrics.safe(
                     routeKind = ConnectionRouteKind.LAN_DIRECT,
                     quality = if (prefs.preferredQuality >= VideoQuality.HD) prefs.preferredQuality else VideoQuality.HD,
@@ -957,6 +1051,15 @@ class RemoteSessionController(
         wanBinding = null
         internet = false
         routeKind = ConnectionRouteKind.LAN_DIRECT
+        localHevcSupported = false
+        expectedFormatLimit = VideoFormat.AVC_420
+        negotiatedFormatLimit = VideoFormat.AVC_420
+        activeFormat = VideoFormat.AVC_420
+        hevcSupported = false
+        bitrateControlSupported = false
+        bitrateLimitMbps = 0
+        codecFallbackPending = false
+        requestedCodec = null
         displayReady = true
         needDisplayIdr = false
         displayBoundary = 0
@@ -1335,11 +1438,11 @@ class RemoteSessionController(
         if (authOk == null) {
             throw SessionAbort(SessionEnd("公网加密握手超时。", true, true, false))
         }
+        // 对端可能同步确认桌面请求，发送前就要准备好媒体队列。
+        pendingWanMediaIncoming = mediaIncoming
         if (!sendViewerRequest(0, null, viewOnly, abort)) {
             throw SessionAbort(SessionEnd("无法发送桌面请求。", true, true, false))
         }
-        // 媒体通道读取协程在进入 Viewing 后启动（此时 SRTP 密钥已就绪）。
-        pendingWanMediaIncoming = mediaIncoming
         startMaintenance(abort)
     }
 
@@ -1368,6 +1471,23 @@ class RemoteSessionController(
         cursorShapeProtocol = if (internet) true else (lan?.cursorShape ?: true)
         capsLockProtocol = if (internet) true else (lan?.capsLockState ?: false)
         stopReasonProtocol = version >= 23
+        // 本机 HEVC 能力仅在探测通过时宣告 HEVC_420；Android 不宣告 HEVC_444。
+        val localHevc = runCatching { hevcSupportProvider() }.getOrDefault(false)
+        val formatLimit = if (localHevc) VideoFormat.HEVC_420 else VideoFormat.AVC_420
+        val preferredFormat = if (localHevc && prefs.preferredCodec == VideoCodec.HEVC) {
+            VideoFormat.HEVC_420
+        } else {
+            VideoFormat.AVC_420
+        }
+        localHevcSupported = localHevc
+        expectedFormatLimit = formatLimit
+        negotiatedFormatLimit = VideoFormat.AVC_420
+        activeFormat = VideoFormat.AVC_420
+        hevcSupported = false
+        bitrateControlSupported = false
+        bitrateLimitMbps = 0
+        codecFallbackPending = false
+        requestedCodec = null
         val options = RemoteProtocol.ViewerRequestOptions(
             interactive = interactive,
             internet = internet,
@@ -1375,8 +1495,8 @@ class RemoteSessionController(
             platform = ANDROID_AGENT_PLATFORM,
             version = version,
             captureCursor = true,
-            formatLimit = VideoFormat.AVC_420,
-            preferredFormat = VideoFormat.AVC_420,
+            formatLimit = formatLimit,
+            preferredFormat = preferredFormat,
             qualityLimit = qualityLimit,
             frameRateLimit = frameRateLimit,
             macKeyboard = false,
@@ -1389,16 +1509,23 @@ class RemoteSessionController(
             richMedia = richMedia,
             extendedDesktop = extendedDesktop
         )
-        expectedFormatLimit = VideoFormat.AVC_420
         // 先切换状态再发送，避免对端响应先于状态更新到达时被丢弃。
         updateState {
             it.copy(
                 phase = SessionPhase.WaitingApproval,
+                videoCodec = VideoCodec.H264,
+                hevcSupported = false,
+                bitrateLimitMbps = 0,
+                bitrateControlSupported = false,
                 stats = it.stats.copy(
                     routeKind = routeKind,
                     routeLabel = routeKind.label,
                     quality = qualityLimit,
-                    frameRate = frameRateLimit
+                    frameRate = frameRateLimit,
+                    videoCodec = VideoCodec.H264,
+                    hevcSupported = false,
+                    bitrateLimitMbps = 0,
+                    bitrateControlSupported = false
                 ).sanitized()
             )
         }
@@ -1482,9 +1609,6 @@ class RemoteSessionController(
                         val mbps = bytes * 8.0 / 1_000_000.0 / elapsedSeconds
                         updateMetrics { it.copy(fps = fps, videoBitrateMbps = mbps) }
                     }
-                }
-                if (assembler.consumePacketLossFlag()) {
-                    requestKeyframeThrottled()
                 }
                 if (uiState.value.phase != SessionPhase.Viewing && dataIo != null && !dataBound) {
                     // 数据通道在 Viewing 前不会建立；此处仅防御。
@@ -1573,9 +1697,34 @@ class RemoteSessionController(
         val op = frame[0].toInt().toChar()
         when (op) {
             'O' -> {
-                if (frame.size >= 2 && frame[1] in 0..1) {
+                // 严格收紧为 2 字节 CapsLock 帧，避免 3 字节 'O' 'm' 码率确认帧被误判。
+                if (frame.size == 2 && frame[1] in 0..1) {
                     val caps = frame[1].toInt() != 0
                     _notices.tryEmit(SessionNotice.Info(if (caps) "对方大写锁定已开启。" else "对方大写锁定已关闭。"))
+                    return
+                }
+                // 与桌面端一致，只有协商了 v22 及以上媒体偏好且收到有效通告才可回复扩展帧。
+                if (!initialMediaPrefsProtocol) return
+                val mbps = RemoteProtocol.parseBitrateLimitAck(frame) ?: return
+                val first = !bitrateControlSupported
+                bitrateControlSupported = true
+                bitrateLimitMbps = mbps
+                updateState { current ->
+                    current.copy(
+                        bitrateControlSupported = true,
+                        bitrateLimitMbps = mbps,
+                        stats = current.stats.copy(
+                            bitrateControlSupported = true,
+                            bitrateLimitMbps = mbps
+                        ).sanitized()
+                    )
+                }
+                if (first) {
+                    // 对端首次确认支持码率控制时，自动应用用户默认的非自动档位偏好一次。
+                    val preferred = identityStore.snapshot().preferences.preferredBitrateMbps
+                    if (isValidBitrateLimitMbps(preferred) && preferred != 0 && preferred != mbps) {
+                        sendControl(RemoteProtocol.buildBitrateLimitRequest(preferred))
+                    }
                 }
                 return
             }
@@ -1616,13 +1765,26 @@ class RemoteSessionController(
                 return
             }
             'e' -> {
-                if (frame.size == 3) {
-                    val active = VideoFormat.fromWire(frame[1]) ?: return
-                    val preferred = VideoFormat.fromWire(frame[2]) ?: return
-                    if (preferred < active || preferred > expectedFormatLimit) return
-                    if (active.codec != currentDecoderCodec()) {
-                        // 解码器在收到首批新格式帧时会自动重建。
-                    }
+                val parsed = RemoteProtocol.parseCodecAck(frame) ?: return
+                val (active, preferred) = parsed
+                if (preferred.wireValue > negotiatedFormatLimit.wireValue) return
+                if (active.wireValue > negotiatedFormatLimit.wireValue) return
+                if (active.wireValue > VideoFormat.HEVC_420.wireValue) return
+                val previousCodec = activeFormat.codec
+                val pendingCodec = requestedCodec
+                val fellBackFromHevc = active.codec == VideoCodec.H264 &&
+                    (previousCodec == VideoCodec.HEVC || pendingCodec == VideoCodec.HEVC)
+                activeFormat = active
+                requestedCodec = active.codec
+                if (active.codec == VideoCodec.H264) codecFallbackPending = false
+                updateState { current ->
+                    current.copy(
+                        videoCodec = active.codec,
+                        stats = current.stats.copy(videoCodec = active.codec).sanitized()
+                    )
+                }
+                if (fellBackFromHevc) {
+                    _notices.tryEmit(SessionNotice.Info("当前设备或对端暂不支持 H.265，已自动回退到 H.264。"))
                 }
                 return
             }
@@ -1804,15 +1966,34 @@ class RemoteSessionController(
         cursorProtocol = reply.cursorProtocol
         cursorShapeProtocol = reply.cursorShapeProtocol
         capsLockProtocol = reply.capsLockProtocol
+        initialMediaPrefsProtocol = reply.initialMediaPrefsProtocol
         stopReasonProtocol = reply.stopReasonProtocol
-        expectedFormatLimit = reply.formatLimit
+        // Android 仅协商到 HEVC 4:2:0，记录会话实际协商上限与生效格式。
+        val negotiatedLimit = if (reply.formatLimit.wireValue > VideoFormat.HEVC_420.wireValue) {
+            VideoFormat.HEVC_420
+        } else {
+            reply.formatLimit
+        }
+        negotiatedFormatLimit = negotiatedLimit
+        activeFormat = reply.format
+        hevcSupported = localHevcSupported && reply.codecProtocol &&
+            reply.formatLimit.wireValue >= VideoFormat.HEVC_420.wireValue
+        bitrateControlSupported = false
+        bitrateLimitMbps = 0
+        codecFallbackPending = false
+        requestedCodec = activeFormat.codec
+        expectedFormatLimit = negotiatedLimit
         negotiatedQualityLimit = reply.qualityLimit
         negotiatedFrameRateLimit = reply.frameRateLimit
         if (!internet) {
             remoteUdpPort = reply.hostUdpPort
         }
-        val codec = reply.format.codec
-        val videoDecoder = VideoDecoder(codec, currentSurface)
+        val codec = activeFormat.codec
+        val videoDecoder = VideoDecoder(
+            initialCodec = codec,
+            surface = currentSurface,
+            onCodecError = { failedCodec, _ -> handleDecoderCodecError(failedCodec) }
+        )
         if (reply.format.chroma == VideoChroma.YUV444) {
             // 当前策略默认仅协商 4:2:0；4:4:4 仍需 MediaCodec 支持，保持解码器自动重建。
         }
@@ -1846,6 +2027,10 @@ class RemoteSessionController(
                 phase = SessionPhase.Viewing,
                 routeKind = routeKind,
                 peerOs = resolvedPeerOs,
+                videoCodec = activeFormat.codec,
+                hevcSupported = hevcSupported,
+                bitrateLimitMbps = 0,
+                bitrateControlSupported = false,
                 stats = it.stats.copy(
                     routeKind = routeKind,
                     routeLabel = routeKind.label,
@@ -1853,6 +2038,10 @@ class RemoteSessionController(
                     cipherSuite = controlTls?.info()?.getOrNull(1).orEmpty(),
                     quality = reply.quality,
                     frameRate = reply.frameRate,
+                    videoCodec = activeFormat.codec,
+                    hevcSupported = hevcSupported,
+                    bitrateLimitMbps = 0,
+                    bitrateControlSupported = false,
                     remoteDisplays = it.remoteDisplays,
                     selectedDisplayId = it.stats.selectedDisplayId
                 ).sanitized()
@@ -1869,13 +2058,15 @@ class RemoteSessionController(
 
     private fun startMedia(abort: CompletableDeferred<SessionEnd>) {
         if (mediaStarted) return
-        mediaStarted = true
         val scope = sessionScope ?: return
+        // 不同主机的 RTP 时间戳和序列号相互独立，重组器只由当前接收协程持有。
+        val assembler = RtpVideoAssembler()
+        mediaStarted = true
         if (internet) {
             val mediaIncoming = pendingWanMediaIncoming ?: return
             scope.launch {
                 for (packet in mediaIncoming) {
-                    handleMediaPacket(packet)
+                    handleMediaPacket(packet, assembler)
                 }
             }
         } else {
@@ -1887,7 +2078,7 @@ class RemoteSessionController(
                         val packet = DatagramPacket(buffer, buffer.size)
                         udp.receive(packet)
                         val wire = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
-                        handleMediaPacket(wire)
+                        handleMediaPacket(wire, assembler)
                     }
                 } catch (_: Throwable) {
                 }
@@ -1900,7 +2091,7 @@ class RemoteSessionController(
 
     // ============================ 媒体解密与解码 ============================
 
-    private suspend fun handleMediaPacket(wire: ByteArray) {
+    private suspend fun handleMediaPacket(wire: ByteArray, assembler: RtpVideoAssembler) {
         if (wire.size < 14 || wire.size > 2048) return
         val b0 = wire[0].toInt() and 0xff
         val b1 = wire[1].toInt() and 0xff
@@ -1923,15 +2114,12 @@ class RemoteSessionController(
         if (assembler.consumePacketLossFlag()) requestKeyframeThrottled()
         for (frame in frames) {
             framesCounter.incrementAndGet()
-            if (extendedDesktop && !displayReady) {
-                if (!needDisplayIdr) {
-                    // 等待切换确认。
-                }
-                val signedDelta = (frame.timestamp - displayBoundary.toLong() and 0xffffffffL).toInt()
-                if (needDisplayIdr) {
-                    if (!frame.keyframe || signedDelta < 0) continue
-                    needDisplayIdr = false
-                }
+            // 切屏请求发出后先等控制端给出边界，编码切换也必须从该边界后的关键帧开始。
+            if (extendedDesktop && !displayReady && !needDisplayIdr) continue
+            if (extendedDesktop && needDisplayIdr) {
+                val signedDelta = (frame.timestamp - displayBoundary.toLong()).toInt()
+                if (!frame.keyframe || signedDelta < 0) continue
+                needDisplayIdr = false
             }
             decoder?.decode(frame)
             // 解码器输出格式可能随首帧或码流变化更新，实时同步到 UI 状态用于纵横比与坐标映射。
@@ -1994,7 +2182,36 @@ class RemoteSessionController(
         audioPlayer = null
     }
 
-    private fun currentDecoderCodec(): VideoCodec = decoder?.let { VideoCodec.H264 } ?: VideoCodec.H264
+    /**
+     * 处理解码器上报的编解码错误：HEVC 解码失败时自动请求被控端降级回 H.264。
+     * 通过 codecFallbackPending 防重入，避免每帧失败重复发送导致控制通道刷屏。
+     */
+    private fun handleDecoderCodecError(codec: VideoCodec) {
+        if (codec != VideoCodec.HEVC) return
+        if (uiState.value.phase != SessionPhase.Viewing || !codecProtocol) return
+        if (activeFormat.codec != VideoCodec.HEVC && requestedCodec != VideoCodec.HEVC) return
+        val shouldSend = synchronized(stateLock) {
+            if (codecFallbackPending) {
+                false
+            } else {
+                codecFallbackPending = true
+                true
+            }
+        }
+        if (!shouldSend) return
+        sessionScope?.launch {
+            if (uiState.value.phase != SessionPhase.Viewing) {
+                codecFallbackPending = false
+                return@launch
+            }
+            val sent = sendControl(RemoteProtocol.buildCodecFallback(VideoFormat.HEVC_420))
+            if (!sent) {
+                codecFallbackPending = false
+            } else {
+                _notices.tryEmit(SessionNotice.Info("H.265 解码失败，正在请求回退到 H.264。"))
+            }
+        }
+    }
 
     private fun randomOddSoundId(): Int {
         while (true) {
@@ -2030,6 +2247,7 @@ class RemoteSessionController(
                 if (status < 0) return
             }
             if (status != TlsRpkSession.FEED_READY) return
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) return
             socket.soTimeout = 0
             dataSocket = socket
             dataTls = tls
@@ -2054,6 +2272,7 @@ class RemoteSessionController(
                     val buffer = ByteArray(16384)
                     while (isActive) {
                         val n = reader.read(buffer)
+                        if (io !== dataIo || !isActive) return@launch
                         if (n < 0) break
                         if (n == 0) continue
                         val result = io.receive(buffer.copyOfRange(0, n))
@@ -2061,11 +2280,14 @@ class RemoteSessionController(
                             closeDataChannel("剪贴板与文件连接已中断。")
                             return@launch
                         }
-                        for (frame in result.frames) handleDataFrame(frame)
+                        for (frame in result.frames) {
+                            if (io !== dataIo || !isActive) return@launch
+                            handleDataFrame(frame)
+                        }
                     }
                 } catch (_: Throwable) {
                 }
-                closeDataChannel("剪贴板与文件连接已中断。")
+                if (io === dataIo) closeDataChannel("剪贴板与文件连接已中断。")
             }
             if (!io.sendFrame("h".toByteArray(StandardCharsets.US_ASCII) + token)) {
                 closeDataChannel("剪贴板与文件连接已中断。")
@@ -2136,7 +2358,9 @@ class RemoteSessionController(
                     }
                 }
                 for (bytes in incoming) {
+                    if (io !== dataIo || !isActive) return@launch
                     val result = io.receive(bytes)
+                    if (io !== dataIo || !isActive) return@launch
                     if (result.status < 0) {
                         closeDataChannel("剪贴板与文件连接已中断。")
                         return@launch
@@ -2168,7 +2392,7 @@ class RemoteSessionController(
                 }
             } catch (_: Throwable) {
             }
-            closeDataChannel("剪贴板与文件连接已中断。")
+            if (io === dataIo) closeDataChannel("剪贴板与文件连接已中断。")
         }
     }
 
@@ -2181,8 +2405,8 @@ class RemoteSessionController(
                 dataBound = true
                 dataLocalClip = false
                 dataPeerClip = false
-                val enabled = uiState.value.clipboardSyncEnabled
                 clipboardMutex.withLock {
+                    val enabled = uiState.value.clipboardSyncEnabled
                     dataLocalClip = enabled
                     sendDataFrame(if (enabled) "E".toByteArray(StandardCharsets.US_ASCII) else "e".toByteArray(StandardCharsets.US_ASCII))
                 }
@@ -2194,7 +2418,10 @@ class RemoteSessionController(
         if (frame.size == 1 && (frame[0] == 'E'.code.toByte() || frame[0] == 'e'.code.toByte())) {
             clipboardMutex.withLock {
                 dataPeerClip = frame[0] == 'E'.code.toByte()
-                if (!dataPeerClip) clearClipboardStateLocked()
+                if (!dataPeerClip) {
+                    clipboardGeneration.incrementAndGet()
+                    clearClipboardStateLocked()
+                }
             }
             return
         }
@@ -2208,6 +2435,7 @@ class RemoteSessionController(
 
     private suspend fun handleClipboardFrame(frame: ByteArray) {
         clipboardMutex.withLock {
+            if (!clipboardActive()) return@withLock
             val op = frame[0].toInt().toChar()
             if (frame.size < 9) return@withLock
             val revision = frame.readU64Be(1)
@@ -2288,7 +2516,8 @@ class RemoteSessionController(
             closeDataChannel("剪贴板数据编码无效。")
             return
         }
-        _clipboardText.tryEmit(text)
+        if (!clipboardActive()) return
+        _clipboardText.tryEmit(ClipboardDelivery(clipboardGeneration.get(), text))
         _notices.tryEmit(SessionNotice.ClipboardReceived(text))
         sendDataFrame(byteArrayOf('k'.code.toByte()) + u64Be(revision))
     }
@@ -2402,13 +2631,12 @@ class RemoteSessionController(
     private fun closeDataChannel(notice: String = "", emitNotice: Boolean = false) {
         dataJob?.cancel()
         dataJob = null
-        val io = dataIo
         dataIo = null
         val tls = dataTls
         dataTls = null
         val socket = dataSocket
         dataSocket = null
-        val dataIncoming = wanDataIncoming
+        wanDataIncoming?.cancel()
         wanDataIncoming = null
         dataToken = null
         dataReady = false
@@ -2416,11 +2644,13 @@ class RemoteSessionController(
         dataBound = false
         dataLocalClip = false
         dataPeerClip = false
+        clipboardGeneration.incrementAndGet()
         clipboardRevision = 0L
         clipboardPendingRevision = 0L
         clipboardReceivingRevision = 0L
         clipboardIncoming.reset()
         clipboardPendingData = null
+        clearFileStatus()
         runCatching { socket?.close() }
         runCatching { tls?.close() }
         if (notice.isNotEmpty()) {
@@ -2500,17 +2730,20 @@ class RemoteSessionController(
     }
 
     private suspend fun cleanupResources(transportLost: Boolean) {
-        closeDataChannel()
         lanReaderActive = false
-        sessionChildren?.cancel()
+        val children = sessionChildren
+        children?.cancel()
         sessionChildren = null
         sessionScope = null
+        closeDataChannel()
         closeControlResources()
         val udp = udpSocket
         udpSocket = null
         runCatching { udp?.close() }
         remoteUdpAddress = null
         remoteUdpPort = 0
+        // 先关闭套接字唤醒阻塞读，再等待旧读写协程退出，避免误清下一次会话的资源。
+        children?.join()
         runCatching { videoSrtp?.close() }
         runCatching { feedbackSrtp?.close() }
         runCatching { audioSrtp?.close() }
@@ -2524,6 +2757,16 @@ class RemoteSessionController(
         closeAudioPlayer()
         localSound = 0
         peerSound = 0
+        // 会话结束时重置编码协商与码率控制状态，避免下次连接残留旧值。
+        localHevcSupported = false
+        expectedFormatLimit = VideoFormat.AVC_420
+        negotiatedFormatLimit = VideoFormat.AVC_420
+        activeFormat = VideoFormat.AVC_420
+        hevcSupported = false
+        bitrateControlSupported = false
+        bitrateLimitMbps = 0
+        codecFallbackPending = false
+        requestedCodec = null
         pendingWanMediaIncoming = null
         val sid = wanSid
         wanSid = null

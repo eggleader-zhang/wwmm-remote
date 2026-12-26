@@ -27,6 +27,21 @@ bool validFrameRate(int fps)
     return fps == 30 || fps == 60 || fps == 120;
 }
 
+bool validBitrateLimitMbps(int mbps)
+{
+    // 0 表示自动；其余档位与旧版 v3.2.0 / protocol v23 的扩展约定保持一致。
+    return mbps == 0 || mbps == 4 || mbps == 8 || mbps == 15 || mbps == 30;
+}
+
+int effectiveBitrateCeiling(VideoQuality quality, int fps, VideoCodec codec, VideoChroma chroma,
+                            int manualLimitMbps)
+{
+    // 自动档或非法值必须完全走原查表逻辑，避免改变既有会话的码率行为。
+    if (!manualLimitMbps || !validBitrateLimitMbps(manualLimitMbps))
+        return qualityBitrate(quality, fps, codec, chroma);
+    return manualLimitMbps * 1000000;
+}
+
 int qualityBitrate(VideoQuality quality, int fps, VideoCodec codec, VideoChroma chroma)
 {
     // 每行依次为 720p、1080p、1440p 和 4K 的码率上限。

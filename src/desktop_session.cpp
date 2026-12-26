@@ -376,6 +376,7 @@ ConnectionStats DesktopSession::connectionStats() const
     stats.chroma = chroma();
     stats.targetFrameRate = frameRate_;
     stats.frameRateLimit = frameRateLimit_;
+    stats.bitrateLimitMbps = bitrateLimitMbps_;
     stats.adaptiveReduced = quality_ < qualityLimit_;
     if (state_ == Viewing) {
         stats.peerOS = peerOS();
@@ -582,6 +583,10 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
     ++epoch_;
     resetCursorShapes();
     remoteCapsLock_.reset();
+    const bool hadBitrateLimit = bitrateLimitMbps_ != 0 || bitrateControlSupported_;
+    bitrateLimitMbps_ = 0;
+    targetBitrate_ = 0;
+    bitrateControlSupported_ = false;
     host_ = internet() ? route_.host : expected.isEmpty();
     interactive_ = withInput;
     format_ = preferredFormat_ = formatLimit_ = Avc420;
@@ -652,6 +657,8 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
     keepalive_.start();
     timer_.start();
     setState(Connecting);
+    if (hadBitrateLimit)
+        emit bitrateLimitChanged();
 }
 
 bool DesktopSession::prepareNetwork()
@@ -719,8 +726,11 @@ bool DesktopSession::prepareNetwork()
     connect(
         n->link, &VideoLink::bitrateChanged, this,
         [this, e](int rate) {
-            if (epoch_ == e)
-                emit bitrateChanged(rate);
+            if (epoch_ == e) {
+                // 切屏、帧率调整或锁屏交接都会重建采集器，此时链路不一定再次通知码率。
+                targetBitrate_ = rate;
+                emit bitrateChanged(captureBitrate());
+            }
         },
         Qt::QueuedConnection);
     connect(
@@ -845,6 +855,34 @@ void DesktopSession::handle(const QByteArray &data)
         if (capsLockProtocol_ && state_ == Viewing && interactive_ && data.size() == 2 && quint8(data[1]) <= 1) {
             remoteCapsLock_ = data[1] != 0;
             emit capsLockReceived(*remoteCapsLock_);
+        }
+        // 3 字节 O 扩展子指令与 2 字节 CapsLock 帧严格区分，绝不能误触发 capsLockReceived。
+        if (initialMediaPrefsProtocol_ && data.size() == 3) {
+            const int mbps = quint8(data[2]);
+            if (state_ == Sharing && data[1] == 'M') {
+                // 被控端收到主控端码率档位请求：校验后立即应用并回发确认，保持与旧版兼容。
+                if (validBitrateLimitMbps(mbps)) {
+                    bitrateLimitMbps_ = mbps;
+                    updateVideoBitrate(false);
+                    if (!control_ || !control_->send(QByteArray("Om") + char(mbps)))
+                        return interrupt(tr("码率设置连接已断开。"));
+                    emit bitrateLimitChanged();
+                    emit connectionStatsChanged();
+                }
+            } else if (state_ == Viewing && data[1] == 'm') {
+                // 查看端收到被控端能力通告或档位确认。
+                if (validBitrateLimitMbps(mbps)) {
+                    const bool first = !bitrateControlSupported_;
+                    bitrateControlSupported_ = true;
+                    bitrateLimitMbps_ = mbps;
+                    emit bitrateLimitChanged();
+                    emit connectionStatsChanged();
+                    // 首次确认对端支持后，自动下发本机为该设备记忆的偏好档位。
+                    if (first && initialBitrateLimitMbps_ && validBitrateLimitMbps(*initialBitrateLimitMbps_) &&
+                        *initialBitrateLimitMbps_ != mbps)
+                        chooseBitrateLimitMbps(*initialBitrateLimitMbps_);
+                }
+            }
         }
         return;
     }
@@ -1053,6 +1091,10 @@ void DesktopSession::startSharing(bool rememberDevice)
     if (codecProtocol_)
         updateVideoBitrate();
     setState(Sharing);
+    // 只向 v22 及以上通告扩展。更早的客户端可能将未知 O 帧当作非法握手并断开。
+    if (initialMediaPrefsProtocol_ && control_ &&
+        !control_->send(QByteArray("Om") + char(bitrateLimitMbps_)))
+        return stop(tr("码率设置连接已断开。"));
     offerHostData();
 }
 
@@ -1303,11 +1345,21 @@ void DesktopSession::applyQuality(VideoQuality quality, bool keepEstimate)
     emit connectionStatsChanged();
 }
 
+int DesktopSession::captureBitrate() const
+{
+    // 网络线程可能尚未回报新档位。先按当前设置收紧，避免首帧沿用切换前的高码率。
+    const int ceiling = effectiveBitrateCeiling(quality_, frameRate_, codec(), chroma(), bitrateLimitMbps_);
+    return targetBitrate_ > 0 ? qMin(targetBitrate_, ceiling) : ceiling;
+}
+
 void DesktopSession::updateVideoBitrate(bool keepEstimate)
 {
+    if (!network_)
+        return;
     auto *link = network_->link;
-    QMetaObject::invokeMethod(link, [link, quality = quality_, fps = frameRate_, keepEstimate, codec = codec(), chroma = chroma()] {
-        link->setQuality(quality, keepEstimate, fps, codec, chroma);
+    QMetaObject::invokeMethod(link, [link, quality = quality_, fps = frameRate_, keepEstimate,
+                                     codec = codec(), chroma = chroma(), bitrate = bitrateLimitMbps_] {
+        link->setQuality(quality, keepEstimate, fps, codec, chroma, bitrate);
     }, Qt::QueuedConnection);
 }
 
@@ -1473,7 +1525,11 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     display_ = 0;
     rememberOnPresent_.clear();
     const bool hadFrameRateControl = frameRateProtocol_;
+    const bool hadBitrateLimit = bitrateLimitMbps_ != 0 || bitrateControlSupported_;
     frameRateProtocol_ = frameRateFallbackPending_ = false;
+    bitrateLimitMbps_ = 0;
+    targetBitrate_ = 0;
+    bitrateControlSupported_ = false;
     codecProtocol_ = formatFallbackPending_ = awaitFormatBoundary_ = false;
     format_ = preferredFormat_ = formatLimit_ = Avc420;
     frameRate_ = frameRateLimit_ = videoFps;
@@ -1497,6 +1553,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
         route_ = {};
         initialQuality_.reset();
         initialFrameRate_.reset();
+        initialBitrateLimitMbps_.reset();
         selected_.clear();
         peerName_.clear();
         interactive_ = false;
@@ -1510,6 +1567,8 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
         emit internetEnded(closingRoute.sessionId, recover, transportLost);
     if (hadFrameRateControl)
         emit frameRateChanged();
+    if (hadBitrateLimit)
+        emit bitrateLimitChanged();
     if (!resume)
         emit ended(targetUnreachable);
     emit notice(noticeText);

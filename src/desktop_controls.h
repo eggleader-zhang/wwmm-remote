@@ -47,10 +47,16 @@ class DesktopControls final : public QWidget {
     DesktopViewer *viewer() const;
     void setAccessPasswordPrompt(AccessPasswordPrompt prompt) { passwordPrompt_ = std::move(prompt); }
 
+  protected:
+    void changeEvent(QEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
+
   private:
     friend struct DesktopTransportTest;
     struct Callbacks;
     void updateState();
+    void refreshTheme();
+    void refreshRequestStyle();
     void handleAccessPasswordRequired(const QByteArray &peerKey, const QString &peerName,
                                       const QString &mode, bool retryAfterError);
     void loadPeerInitialPreferences();
@@ -138,5 +144,6 @@ class DesktopControls final : public QWidget {
     QByteArray autoTriedKey_;
     QString autoTriedMode_;
     bool autoTried_ = false;
+    std::optional<bool> darkTheme_;
 };
 } // namespace wwmm

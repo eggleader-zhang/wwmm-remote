@@ -173,7 +173,7 @@ fun AccessPasswordDialog(
                             checked = remember,
                             onCheckedChange = { remember = it },
                             colors = CheckboxDefaults.colors(
-                                checkedColor = colors.primary,
+                                checkedColor = colors.buttonPrimary,
                                 uncheckedColor = colors.borderSelected,
                                 checkmarkColor = colors.onPrimary
                             )

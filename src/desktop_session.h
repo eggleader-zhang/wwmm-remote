@@ -26,6 +26,8 @@ struct ConnectionStats {
     VideoQuality quality = VideoQuality::FullHD;
     int framesPerSecond = 0;
     int targetFrameRate = videoFps, frameRateLimit = videoFps;
+    // 当前会话生效的手动视频码率上限，0 表示自动。
+    int bitrateLimitMbps = 0;
     QSize frameSize;
     std::optional<DesktopOS> peerOS;
     bool audioEnabled = false;
@@ -109,6 +111,13 @@ class DesktopSession final : public QObject {
     bool reduceFrameRate(const QString &reason = {});
     void reportFrameRateFallback(int activeFps, const QString &reason = {});
 
+    // 视频码率上限控制：仅对支持 O 扩展子指令的会话生效，0=自动，或 4/8/15/30 Mbps。
+    int bitrateLimitMbps() const { return bitrateLimitMbps_; }
+    int captureBitrate() const;
+    bool supportsBitrateControl() const { return bitrateControlSupported_; }
+    void setInitialBitrateLimitMbps(std::optional<int> mbps);
+    void chooseBitrateLimitMbps(int mbps);
+
     bool localSound() const { return localSound_ != 0; }
 
     bool peerSound() const { return peerSound_ != 0; }
@@ -167,6 +176,7 @@ class DesktopSession final : public QObject {
     void beforePaste();
     void qualityChanged();
     void frameRateChanged();
+    void bitrateLimitChanged();
     void soundChanged();
     void connectionStatsChanged();
     void notice(const QString &message);
@@ -275,6 +285,12 @@ class DesktopSession final : public QObject {
     QTimer cursorSendTimer_;
     bool rttProtocol_ = false;
     bool frameRateProtocol_ = false, frameRateFallbackPending_ = false;
+    // 码率上限状态在会话/流重置时清空，避免旧连接档位泄漏到下一次会话。
+    int bitrateLimitMbps_ = 0;
+    int targetBitrate_ = 0;
+    bool bitrateControlSupported_ = false;
+    // 连接建立前由桌面控制界面写入的每设备偏好，收到首个能力通告后自动下发。
+    std::optional<int> initialBitrateLimitMbps_;
     bool codecProtocol_ = false, formatFallbackPending_ = false, awaitFormatBoundary_ = false;
     Format format_ = Avc420, preferredFormat_ = Avc420, formatLimit_ = Avc420;
     std::optional<Format> initialFormat_;

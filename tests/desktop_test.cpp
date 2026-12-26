@@ -28,6 +28,7 @@
 #include <QPalette>
 #include <QPointer>
 #include <QProcess>
+#include <QPushButton>
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QSemaphore>
@@ -1021,6 +1022,46 @@ class DesktopTest final : public QObject
         auto unspecified = DesktopTransportTest::mockBridge(server, [](qintptr, QString *) { return false; }, {});
         QVERIFY(unspecified);
         QTRY_COMPARE(unspecified->error(), QStringLiteral("Windows 会话服务身份校验失败。"));
+    }
+
+    void windowsConsoleBitrate_data()
+    {
+        QTest::addColumn<bool>("supported");
+        QTest::newRow("legacy") << false;
+        QTest::newRow("bitrate") << true;
+    }
+
+    void windowsConsoleBitrate()
+    {
+        QFETCH(bool, supported);
+        std::unique_ptr<QLocalSocket> server;
+        auto client = DesktopTransportTest::mockBridge(server, [](qintptr, QString *) { return true; }, [] {});
+        QVERIFY(client);
+        QTRY_COMPARE(server->bytesAvailable(), 12);
+        QCOMPARE(server->readAll()[4], 'H');
+        auto capture = client->capture({}, VideoQuality::HD, VideoCodec::HEVC, VideoChroma::YUV420, 4000000);
+        const auto dimensions = consolePacket('D', QByteArray::fromHex("07800438"));
+        if (supported)
+            server->write(consolePacket('B'));
+        server->write(dimensions);
+        auto config = QByteArray::fromHex("00000001ff0100");
+        if (supported)
+            config.append(QByteArray::fromHex("003d0900"));
+        QTRY_COMPARE(server->bytesAvailable(), consolePacket('C', config).size());
+        QCOMPARE(server->readAll(), consolePacket('C', config));
+
+        // 旧进程必须仍然只收到原来的启动和刷新命令。新进程再次报告屏幕时沿用最新目标。
+        capture->setBitrate(30000000);
+        capture->refresh();
+        const auto rate = QByteArray::fromHex("01c9c380");
+        const auto update = (supported ? consolePacket('B', rate) : QByteArray{}) + consolePacket('R');
+        QTRY_COMPARE(server->bytesAvailable(), update.size());
+        QCOMPARE(server->readAll(), update);
+        server->write(dimensions);
+        if (supported)
+            config.replace(7, 4, rate);
+        QTRY_COMPARE(server->bytesAvailable(), consolePacket('C', config).size());
+        QCOMPARE(server->readAll(), consolePacket('C', config));
     }
 
     void windowsConsolePipeRetriesTransientVerifyErrors_data()
@@ -3282,6 +3323,238 @@ class DesktopTest final : public QObject
         }
     }
 
+    void bitrateLimitCeiling()
+    {
+        for (int mbps : {0, 4, 8, 15, 30})
+            QVERIFY(validBitrateLimitMbps(mbps));
+        for (int mbps : {-30, -1, 1, 2, 3, 5, 7, 10, 16, 20, 29, 31, 60})
+            QVERIFY(!validBitrateLimitMbps(mbps));
+        const QList<VideoQuality> qualities{VideoQuality::HD, VideoQuality::FullHD, VideoQuality::QHD,
+                                            VideoQuality::UHD};
+        for (auto quality : qualities) {
+            for (int fps : {30, 60, 120}) {
+                for (auto codec : {VideoCodec::H264, VideoCodec::HEVC}) {
+                    for (auto chroma : {VideoChroma::YUV420, VideoChroma::YUV444}) {
+                        const int original = qualityBitrate(quality, fps, codec, chroma);
+                        // 自动档与非法档位必须完全保持原查表结果。
+                        QCOMPARE(effectiveBitrateCeiling(quality, fps, codec, chroma, 0), original);
+                        QCOMPARE(effectiveBitrateCeiling(quality, fps, codec, chroma, 7), original);
+                        QCOMPARE(effectiveBitrateCeiling(quality, fps, codec, chroma, -4), original);
+                        for (int limit : {4, 8, 15, 30})
+                            QCOMPARE(effectiveBitrateCeiling(quality, fps, codec, chroma, limit),
+                                     limit * 1000000);
+                    }
+                }
+            }
+        }
+    }
+
+    void videoLinkBitrateLimit()
+    {
+        VideoLink link(true);
+        QSignalSpy bitrates(&link, &VideoLink::bitrateChanged);
+        link.setQuality(VideoQuality::FullHD, false, 60, VideoCodec::H264, VideoChroma::YUV420, 8);
+        QCOMPARE(bitrates.size(), 1);
+        QCOMPARE(bitrates.last().first().toInt(), 8000000);
+        link.setQuality(VideoQuality::FullHD, false, 60, VideoCodec::H264, VideoChroma::YUV420, 15);
+        QCOMPARE(bitrates.last().first().toInt(), 15000000);
+        // 保留估计时切换低档位立即收紧；切回高档位不会无端抬高当前估计。
+        link.setQuality(VideoQuality::FullHD, true, 60, VideoCodec::H264, VideoChroma::YUV420, 4);
+        QCOMPARE(bitrates.last().first().toInt(), 4000000);
+        link.setQuality(VideoQuality::FullHD, true, 60, VideoCodec::H264, VideoChroma::YUV420, 30);
+        QCOMPARE(bitrates.last().first().toInt(), 4000000);
+        link.setQuality(VideoQuality::FullHD, false, 60, VideoCodec::H264, VideoChroma::YUV420, 0);
+        QCOMPARE(bitrates.last().first().toInt(),
+                 qualityBitrate(VideoQuality::FullHD, 60, VideoCodec::H264, VideoChroma::YUV420));
+    }
+
+    void desktopBitrateControl()
+    {
+        Node viewer, host;
+        viewer.trust(host);
+        host.trust(viewer);
+        auto peer = host.target();
+        peer.extendedDesktop = peer.richMedia = peer.adaptiveVideo = peer.cursorVisibility = true;
+        peer.rttProbe = peer.frameRateControl = peer.codecNegotiation = true;
+        peer.capsLockState = peer.initialMediaPrefs = peer.stopReason = true;
+        auto &view = viewer.session;
+        auto &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 23, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_VERIFY(view.supportsBitrateControl());
+        QCOMPARE(view.bitrateLimitMbps(), 0);
+        QCOMPARE(view.connectionStats().bitrateLimitMbps, 0);
+        QSignalSpy viewChanges(&view, &DesktopSession::bitrateLimitChanged);
+        QSignalSpy hostChanges(&share, &DesktopSession::bitrateLimitChanged);
+        QSignalSpy hostBitrates(&share, &DesktopSession::bitrateChanged);
+        view.chooseBitrateLimitMbps(8);
+        QTRY_COMPARE(view.bitrateLimitMbps(), 8);
+        QTRY_COMPARE(share.bitrateLimitMbps(), 8);
+        QCOMPARE(view.connectionStats().bitrateLimitMbps, 8);
+        QCOMPARE(share.connectionStats().bitrateLimitMbps, 8);
+        QVERIFY(!viewChanges.isEmpty());
+        QVERIFY(!hostChanges.isEmpty());
+        QTRY_VERIFY(hostBitrates.contains({8000000}));
+        // 非法档位必须被忽略，不改变当前生效值。
+        view.chooseBitrateLimitMbps(7);
+        QTest::qWait(50);
+        QCOMPARE(view.bitrateLimitMbps(), 8);
+        QCOMPARE(share.bitrateLimitMbps(), 8);
+        view.chooseBitrateLimitMbps(0);
+        QTRY_COMPARE(view.bitrateLimitMbps(), 0);
+        QTRY_COMPARE(share.bitrateLimitMbps(), 0);
+        QTRY_VERIFY(hostBitrates.contains({20000000}));
+
+        // 3 字节 O 扩展帧不能误触发原有 CapsLock 信号，2 字节 CapsLock 仍保持兼容。
+        QSignalSpy capsView(&view, &DesktopSession::capsLockReceived);
+        QSignalSpy capsShare(&share, &DesktopSession::capsLockReceived);
+        QVERIFY(DesktopTransportTest::control(share)->send(QByteArray("Om") + char(0)));
+        QVERIFY(DesktopTransportTest::control(view)->send(QByteArray("OM") + char(8)));
+        QTRY_COMPARE(share.bitrateLimitMbps(), 8);
+        QTRY_COMPARE(view.bitrateLimitMbps(), 8);
+        QTest::qWait(50);
+        QVERIFY(capsView.isEmpty());
+        QVERIFY(capsShare.isEmpty());
+        QVERIFY(!view.remoteCapsLock());
+        QVERIFY(!share.remoteCapsLock());
+        share.reportCapsLock(true);
+        QTRY_COMPARE(capsView.size(), 1);
+        QCOMPARE(capsView.first().first().toBool(), true);
+        QVERIFY(capsShare.isEmpty());
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QVERIFY(!view.supportsBitrateControl());
+        QCOMPARE(view.bitrateLimitMbps(), 0);
+        QCOMPARE(share.bitrateLimitMbps(), 0);
+    }
+
+    void bitrateAfterCaptureRestart()
+    {
+        QList<int> captureRates;
+        const auto capabilities = [] { return VideoCodecCapabilities{true, true, false, false}; };
+        Node viewer(loop(), capabilities), host(loop(), capabilities);
+        viewer.trust(host);
+        host.trust(viewer);
+        auto peer = host.target(true);
+        peer.stopReason = true;
+        auto &view = viewer.session;
+        auto &share = host.session;
+        view.chooseVideoFormat(VideoCodec::H264, VideoChroma::YUV420);
+        view.setInitialBitrateLimitMbps(4);
+        connect(&share, &DesktopSession::displaySwitched, &share,
+                [&] { captureRates.append(share.captureBitrate()); });
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 23, false));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.bitrateLimitMbps(), 4);
+        QTRY_COMPARE(share.captureBitrate(), 4000000);
+        share.updateHostDisplays({{1, "Main", {1920, 1080}, true, "main"}});
+        QTRY_COMPARE(view.displayId(), 1u);
+        // 仅改帧率时手动上限保持不变，链路不会重发 bitrateChanged。
+        view.chooseFrameRate(30);
+        QTRY_COMPARE(view.frameRate(), 30);
+        QCOMPARE(captureRates, QList<int>({4000000, 4000000}));
+        view.chooseBitrateLimitMbps(30);
+        QTRY_COMPARE(share.captureBitrate(), 30000000);
+        view.chooseVideoFormat(VideoCodec::HEVC, VideoChroma::YUV420);
+        QTRY_COMPARE(view.codec(), VideoCodec::HEVC);
+        QCOMPARE(captureRates.last(), 30000000);
+        view.chooseBitrateLimitMbps(0);
+        QTRY_COMPARE(view.bitrateLimitMbps(), 0);
+        QTRY_COMPARE(share.captureBitrate(), qualityBitrate(VideoQuality::FullHD, 30, VideoCodec::HEVC));
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+        QCOMPARE(share.captureBitrate(), videoBitrate);
+    }
+
+    void initialBitrateLimitAutoApply()
+    {
+        Node viewer, host;
+        viewer.trust(host);
+        host.trust(viewer);
+        auto peer = host.target();
+        peer.extendedDesktop = peer.richMedia = peer.adaptiveVideo = peer.cursorVisibility = true;
+        peer.rttProbe = peer.frameRateControl = peer.codecNegotiation = true;
+        peer.capsLockState = peer.initialMediaPrefs = peer.stopReason = true;
+        auto &view = viewer.session;
+        auto &share = host.session;
+        view.setInitialBitrateLimitMbps(8);
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, peer, 23, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        share.accept();
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QTRY_VERIFY(view.supportsBitrateControl());
+        QTRY_COMPARE(share.bitrateLimitMbps(), 8);
+        QTRY_COMPARE(view.bitrateLimitMbps(), 8);
+        QCOMPARE(view.connectionStats().bitrateLimitMbps, 8);
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
+    void bitrateLimitControlCenter()
+    {
+        DesktopViewer viewer;
+        auto *autoButton = viewer.findChild<QPushButton *>("videoBitrateAuto");
+        auto *button4 = viewer.findChild<QPushButton *>("videoBitrate4M");
+        auto *button8 = viewer.findChild<QPushButton *>("videoBitrate8M");
+        auto *button15 = viewer.findChild<QPushButton *>("videoBitrate15M");
+        auto *button30 = viewer.findChild<QPushButton *>("videoBitrate30M");
+        QVERIFY(autoButton && button4 && button8 && button15 && button30);
+        QCOMPARE(autoButton->text(), QStringLiteral("自动"));
+        QCOMPARE(button4->text(), QStringLiteral("4M"));
+        QCOMPARE(button8->text(), QStringLiteral("8M"));
+        QCOMPARE(button15->text(), QStringLiteral("15M"));
+        QCOMPARE(button30->text(), QStringLiteral("30M"));
+        const QList<QPushButton *> buttons{autoButton, button4, button8, button15, button30};
+        for (auto *button : buttons)
+            QVERIFY(button->isCheckable());
+
+        const QString unsupportedTooltip = QStringLiteral("对端版本暂不支持手动调节码率上限");
+        viewer.showBitrateLimit(8, false);
+        for (auto *button : buttons) {
+            QVERIFY(!button->isEnabled());
+            QCOMPARE(button->toolTip(), unsupportedTooltip);
+        }
+        QVERIFY(autoButton->isChecked());
+        for (auto *button : {button4, button8, button15, button30})
+            QVERIFY(!button->isChecked());
+
+        QSignalSpy requested(&viewer, &DesktopViewer::bitrateLimitRequested);
+        button8->click();
+        QVERIFY(requested.isEmpty());
+
+        viewer.showBitrateLimit(8, true);
+        for (auto *button : buttons) {
+            QVERIFY(button->isEnabled());
+            QVERIFY(button->toolTip().isEmpty());
+        }
+        QVERIFY(button8->isChecked());
+        QVERIFY(!autoButton->isChecked());
+        button15->click();
+        QCOMPARE(requested.size(), 1);
+        QCOMPARE(requested.last().first().toInt(), 15);
+        QVERIFY(button15->isChecked());
+        QVERIFY(!button8->isChecked());
+        button30->click();
+        QCOMPARE(requested.last().first().toInt(), 30);
+        button4->click();
+        QCOMPARE(requested.last().first().toInt(), 4);
+        autoButton->click();
+        QCOMPARE(requested.last().first().toInt(), 0);
+        // 非合法档位应回退高亮「自动」。
+        viewer.showBitrateLimit(7, true);
+        QVERIFY(autoButton->isChecked());
+        for (auto *button : {button4, button8, button15, button30})
+            QVERIFY(!button->isChecked());
+        // 从已选档位切回不支持状态时也必须选中「自动」。
+        viewer.showBitrateLimit(4, false);
+        QVERIFY(autoButton->isChecked());
+        QVERIFY(!button4->isChecked());
+    }
+
     void hevcDiscoveryHints()
     {
         class Browser final : public DnsSdBackend {
@@ -3476,6 +3749,14 @@ class DesktopTest final : public QObject
         share.sendCursorShape(shape);
         share.enableSound(true);
         QTRY_VERIFY(view.peerSound());
+        // v17–v20 的真实客户端不认识 O，收到额外帧可能直接断开，必须检查线上帧序列。
+        QVERIFY(!wire.contains({QByteArray("Om") + char(0)}));
+        QVERIFY(!view.supportsBitrateControl());
+        const auto request = QByteArray("OM") + char(8);
+        QSignalSpy requests(DesktopTransportTest::control(share), &TrustedChannel::message);
+        QVERIFY(DesktopTransportTest::control(view)->send(request));
+        QTRY_VERIFY(requests.contains({request}));
+        QCOMPARE(share.bitrateLimitMbps(), 0);
         if (withHint && withInput) {
             QCOMPARE(received.size(), 1);
             QCOMPARE(cursorFrames(wire), encodeCursorShape(shape));
@@ -3762,6 +4043,8 @@ class DesktopTest final : public QObject
         const auto reply = replies.first().first().toByteArray();
         QCOMPARE(reply.at(0), withInput ? 'a' : 'y');
         QCOMPARE(reply.mid(baseSize), options);
+        QCOMPARE(view.supportsBitrateControl(), negotiated);
+        QCOMPARE(replies.contains({QByteArray("Om") + char(0)}), negotiated);
         for (auto *session : {&view, &share}) {
             QCOMPARE(session->supportsInitialMediaPrefs(), negotiated);
             QVERIFY(session->supportsCapsLockState() && session->supportsCursorShape());

@@ -7,6 +7,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QFrame>
 #include <QJsonArray>
@@ -371,6 +372,131 @@ private slots:
         QVERIFY(!a.internet.dial(QByteArray(32, 'x'), true));
     }
 
+    void logoutDiscardsLateRefresh()
+    {
+        Device d;
+        auto &access = d.internet;
+        access.helper_ = networkTestHelper();
+        QVERIFY(access.ensureProcess());
+        QVERIFY(access.process_->waitForStarted(5000));
+        // 固定返回顺序，辅助进程只承接请求，不把真实响应与模拟响应交错投递。
+        access.process_->closeReadChannel(QProcess::StandardOutput);
+        QJsonObject auth{{"device", QJsonObject{{"id", "001234567890"}}},
+                         {"user", QJsonObject{{"email", "test@example.invalid"}}},
+                         {"hub", QString(32, u'a')}, {"access_token", "old-access"},
+                         {"refresh_token", "old-refresh"}};
+        QVERIFY(access.applyAuthResponse(auth));
+        QVERIFY(access.loggedIn());
+        access.requestRefresh(QStringLiteral("revoked"));
+        QString request;
+        for (auto it = access.pending_.cbegin(); it != access.pending_.cend(); ++it)
+            if (it->op == QStringLiteral("account.refresh"))
+                request = it.key();
+        QVERIFY(!request.isEmpty());
+
+        access.logoutAccount();
+        QVERIFY(!access.loggedIn());
+        auth["access_token"] = "late-access";
+        auth["refresh_token"] = "late-refresh";
+        access.eventMessage({{"Op", "response"}, {"ReqID", request}, {"OK", true}, {"Data", auth}});
+        QVERIFY(!access.loggedIn());
+        QVERIFY(access.accountEmail().isEmpty());
+        QVERIFY(!d.store.accountProfile().contains("accessToken"));
+        QVERIFY(!d.store.accountProfile().contains("refreshToken"));
+    }
+
+    void activeAccountRefreshAndRetry()
+    {
+        Device d;
+        auto &access = d.internet;
+        access.helper_ = networkTestHelper();
+        QVERIFY(access.ensureProcess());
+        QVERIFY(access.process_->waitForStarted(5000));
+        access.process_->closeReadChannel(QProcess::StandardOutput);
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        QJsonObject auth{{"device", QJsonObject{{"id", "001234567890"}}},
+                         {"hub", QString(32, u'a')}, {"access_token", "old-access"},
+                         {"access_expires", now + 7200}, {"refresh_token", "old-refresh"}};
+        QVERIFY(access.applyAuthResponse(auth));
+        access.startAccountConnection();
+        access.eventMessage({{"Op", "online"}, {"ID", "001234567890"}, {"Hub", QString(32, u'a')}});
+        QVERIFY(access.accountOnline());
+        QVERIFY(access.accountRefreshTimer_.isActive());
+        QSignalSpy expired(&access, &InternetAccess::accountSessionExpired);
+        auto pendingRefresh = [&] {
+            QStringList ids;
+            for (auto it = access.pending_.cbegin(); it != access.pending_.cend(); ++it)
+                if (it->op == QStringLiteral("account.refresh"))
+                    ids.append(it.key());
+            return ids;
+        };
+
+        // 远未到期不续期，临近到期时定时检查和重复通知只发送一个刷新请求。
+        access.checkAccountRefresh();
+        QVERIFY(pendingRefresh().isEmpty());
+        auth["access_expires"] = now + 300;
+        QVERIFY(access.applyAuthResponse(auth));
+        access.checkAccountRefresh();
+        access.checkAccountRefresh();
+        QCOMPARE(pendingRefresh().size(), 1);
+        const auto first = pendingRefresh().first();
+        QCOMPARE(access.pending_.value(first).kind, QStringLiteral("timer"));
+        access.eventMessage({{"Op", "response"}, {"ReqID", first}, {"OK", false}, {"Code", "network_error"}});
+        QVERIFY(access.loggedIn());
+        QVERIFY(access.accountOnline());
+        QVERIFY(expired.isEmpty());
+        QVERIFY(access.refreshRetryPending_);
+
+        // 网络恢复后更新令牌，不重新发起连接，也不让上轮迟到的错误覆盖新令牌。
+        access.checkAccountRefresh();
+        QCOMPARE(pendingRefresh().size(), 1);
+        const auto retry = pendingRefresh().first();
+        QVERIFY(first != retry);
+        auth["access_token"] = "new-access";
+        auth["refresh_token"] = "new-refresh";
+        auth["access_expires"] = now + 7200;
+        access.eventMessage({{"Op", "response"}, {"ReqID", retry}, {"OK", true}, {"Data", auth}});
+        access.eventMessage({{"Op", "response"}, {"ReqID", first}, {"OK", false}, {"Code", "invalid_token"}});
+        QVERIFY(access.accountOnline());
+        QVERIFY(!access.starting());
+        QCOMPARE(access.accountAccessToken(), QStringLiteral("new-access"));
+        QCOMPARE(access.accountRefreshToken(), QStringLiteral("new-refresh"));
+        access.checkAccountRefresh();
+        QVERIFY(pendingRefresh().isEmpty());
+        QVERIFY(expired.isEmpty());
+
+        // 服务端明确吊销刷新令牌则退出并停止巡检。
+        access.handleRevoked();
+        QCOMPARE(pendingRefresh().size(), 1);
+        access.eventMessage({{"Op", "response"}, {"ReqID", pendingRefresh().first()},
+                             {"OK", false}, {"Code", "session_revoked"}});
+        QCOMPARE(expired.size(), 1);
+        QVERIFY(!access.loggedIn());
+        QVERIFY(!access.accountRefreshTimer_.isActive());
+    }
+
+    void helperFailureCompletesAccountAction()
+    {
+        Device d;
+        auto &access = d.internet;
+        access.helper_ = networkTestHelper();
+        QSignalSpy finished(&access, &InternetAccess::accountActionFinished);
+        // 模拟登录尚无回包时辅助进程退出，用户随后应当能再次发起登录。
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            QVERIFY(access.ensureProcess());
+            QVERIFY(access.process_->waitForStarted(5000));
+            access.process_->closeReadChannel(QProcess::StandardOutput);
+            access.loginAccount(QStringLiteral("test@example.invalid"), QStringLiteral("test-password"));
+            QCOMPARE(finished.size(), attempt - 1);
+            access.process_->kill();
+            QTRY_VERIFY_WITH_TIMEOUT(!access.process_, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(finished.size(), attempt, 1000);
+            QCOMPARE(finished.last().at(0).toString(), QStringLiteral("account.login"));
+            QVERIFY(!finished.last().at(1).toBool());
+            QVERIFY(access.pending_.isEmpty());
+        }
+    }
+
     void directPortConfigPersistence()
     {
         QTemporaryDir dir;
@@ -630,6 +756,10 @@ private slots:
                         {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", false}}};
         net->handleDevices(devices);
         net->accountOnline_ = true;
+        // 兼容旧版辅助进程：仅主控设备收到不可接收通知后仍在线，且不能作为被控目标。
+        net->eventMessage({{"Op", "presence"}, {"ID", controlId}, {"Online", false}});
+        QVERIFY(net->accountDevice(controlKey) && net->accountDevice(controlKey)->online);
+        QVERIFY(!net->canDialInternet(controlKey));
         emit net->changed();
         QTRY_VERIFY(list->count() == 4);
         QSet<QByteArray> keys;

@@ -1,6 +1,7 @@
 package com.wwmm.remote.core
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
@@ -20,8 +21,38 @@ import java.nio.ByteBuffer
 class VideoDecoder(
     initialCodec: VideoCodec = VideoCodec.H264,
     surface: Surface? = null,
-    private val onFrameRendered: (() -> Unit)? = null
+    private val onFrameRendered: (() -> Unit)? = null,
+    /** 解码器创建、配置或解码失败时通知上层（供 HEVC 自动降级）。 */
+    private val onCodecError: ((VideoCodec, Throwable) -> Unit)? = null
 ) : AutoCloseable {
+    companion object {
+        /**
+         * 探测本机是否存在支持 HEVC（video/hevc）的解码器，优先硬件加速解码器。
+         * 纯 JVM 单元测试缺少 Android 媒体框架时捕获 Throwable 并安全返回 false。
+         */
+        fun supportsHevcDecoding(): Boolean {
+            return try {
+                val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                var hasSoftwareDecoder = false
+                for (info in infos) {
+                    if (info == null || info.isEncoder) continue
+                    val types = info.supportedTypes
+                    if (types.none { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) continue
+                    // API 29 以下没有硬件加速标记，保守视为可用候选。
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+                    val hardware = runCatching { info.isHardwareAccelerated }.getOrElse {
+                        runCatching { !info.isSoftwareOnly }.getOrDefault(true)
+                    }
+                    if (hardware) return true
+                    hasSoftwareDecoder = true
+                }
+                hasSoftwareDecoder
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
     private val lock = Any()
     private var requestedCodec: VideoCodec = initialCodec
     private var currentSurface: Surface? = surface
@@ -93,7 +124,8 @@ class VideoDecoder(
             val mc = mediaCodec ?: return
             val inputIndex = try {
                 mc.dequeueInputBuffer(10_000L)
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                notifyCodecError(codec, error)
                 rebuildLocked(currentSurface)
                 return
             }
@@ -112,7 +144,13 @@ class VideoDecoder(
             }
             inputBuffer.put(annexB)
             val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            mc.queueInputBuffer(inputIndex, 0, annexB.size, timestampUs, flags)
+            try {
+                mc.queueInputBuffer(inputIndex, 0, annexB.size, timestampUs, flags)
+            } catch (error: Throwable) {
+                notifyCodecError(codec, error)
+                rebuildLocked(currentSurface)
+                return
+            }
             drainOutputLocked(mc)
         }
     }
@@ -201,10 +239,16 @@ class VideoDecoder(
         releaseCodec(old)
         if (surface == null || closed) return
         val codec = requestedCodec
-        val format = buildFormatLocked(codec)
+        val format = try {
+            buildFormatLocked(codec)
+        } catch (error: Throwable) {
+            notifyCodecError(codec, error)
+            return
+        }
         val created = try {
             MediaCodec.createDecoderByType(codec.mimeType)
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            notifyCodecError(codec, error)
             null
         } ?: return
         try {
@@ -212,8 +256,9 @@ class VideoDecoder(
             created.start()
             mediaCodec = created
             configuredCodec = codec
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
             releaseCodec(created)
+            notifyCodecError(codec, error)
         }
     }
 
@@ -240,12 +285,19 @@ class VideoDecoder(
 
     private fun withStartCode(nal: ByteArray): ByteArray = AnnexB.START_CODE + nal
 
+    /** 通知上层编解码器错误；回调异常不得影响解码线程。 */
+    private fun notifyCodecError(codec: VideoCodec, error: Throwable) {
+        val callback = onCodecError ?: return
+        runCatching { callback(codec, error) }
+    }
+
     private fun drainOutputLocked(mc: MediaCodec) {
         var rendered = false
         while (true) {
             val index = try {
                 mc.dequeueOutputBuffer(bufferInfo, 0L)
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                notifyCodecError(configuredCodec ?: requestedCodec, error)
                 return
             }
             when {

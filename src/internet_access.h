@@ -120,7 +120,6 @@ class InternetAccess final : public QObject {
         QString op;
         QString kind;
         QString deviceId;
-        bool retried = false;
     };
     void launch(const QString &url, const QString &code = {});
     QProcess *startProcess();
@@ -142,7 +141,8 @@ class InternetAccess final : public QObject {
     void startIfEnabled();
     void startAccountConnection();
     void sendStartAccount(const QJsonObject &profile);
-    void refreshAccountForStart();
+    void checkAccountRefresh();
+    void invalidateAccountRequests();
     void requestRefresh(const QString &kind);
     void handleResponse(const QJsonObject &message);
     void handleDevices(const QJsonValue &data);
@@ -179,12 +179,13 @@ class InternetAccess final : public QObject {
     QList<AccountDevice> accountDevices_;
     QString oneTimePassword_;
     QDeadlineTimer oneTimeDeadline_;
-    QTimer oneTimeTimer_;
+    QTimer oneTimeTimer_, accountRefreshTimer_;
     bool cloudConfigured_ = false;
     bool accountOnline_ = false;
     bool accountActive_ = false;
     bool loggingOut_ = false;
     bool refreshInFlight_ = false;
+    bool refreshRetryPending_ = false;
     bool revokedRetryUsed_ = false;
     bool syncingProfile_ = false;
     bool updatingDevices_ = false;

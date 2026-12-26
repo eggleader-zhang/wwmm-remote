@@ -26,7 +26,8 @@ public:
     void useSessionTransport();
     void receiveMedia(QByteArray wire);
     void setQuality(VideoQuality quality, bool keepEstimate = false, int fps = videoFps,
-                    VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420);
+                    VideoCodec codec = VideoCodec::H264, VideoChroma chroma = VideoChroma::YUV420,
+                    int manualBitrateMbps = 0);
     void setAudio(std::shared_ptr<AudioStream> stream);
     void submit(const QByteArray &annexB, quint32 timestamp, VideoCodec codec = VideoCodec::H264);
     void requestKeyframe();

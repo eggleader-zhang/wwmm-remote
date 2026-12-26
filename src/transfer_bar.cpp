@@ -2,6 +2,7 @@
 #include "clipboard_images.h"
 #include "desktop_viewer.h"
 #include "native_input.h"
+#include "wwmm_theme.h"
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -15,10 +16,14 @@
 #include <QLabel>
 #include <QLocale>
 #include <QMimeData>
+#include <QPainter>
 #include <QProcess>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStyleHints>
+#include <QStyleOptionButton>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -27,6 +32,7 @@
 namespace wwmm {
 namespace {
 constexpr auto autoSyncSetting = "clipboard/autoSync";
+constexpr int compactOfferWidth = 480;
 
 QString downloadDirectory()
 {
@@ -34,6 +40,76 @@ QString downloadDirectory()
     return dir.isEmpty() ? QDir::homePath() : dir;
 }
 } // 匿名命名空间
+
+bool sessionDarkTheme(const QWidget &widget)
+{
+    // 不从已经套用样式表的按钮、标签取色，避免切换时读到上一个主题。
+    const auto scheme = QGuiApplication::styleHints()->colorScheme();
+    return scheme == Qt::ColorScheme::Unknown ? qGray(widget.palette().window().color().rgb()) < 128
+                                               : scheme == Qt::ColorScheme::Dark;
+}
+
+QString sessionButtonStyle(bool dark, SessionButton role)
+{
+    const auto &c = uiTheme(dark);
+    const bool viewer = role == SessionButton::Viewer;
+    const bool primary = role == SessionButton::Primary;
+    const bool danger = role == SessionButton::Danger;
+    const auto *hover = danger ? (dark ? "#59343E" : "#F7D8DD")
+                      : primary ? (dark ? "#2758B9" : "#194BAE") : c.hover;
+    return QStringLiteral(R"(
+        QPushButton {
+            font-size: 12px; font-weight: 500; color: %1; background: %2;
+            border: 1px solid %3; border-radius: %4px; min-height: %5px; padding: 0 %6px;
+        }
+        QPushButton:hover { background: %7; }
+        QPushButton:pressed { background: %8; }
+        QPushButton:focus { border-color: %9; }
+        QPushButton:disabled { color: %10; border-color: %11; background: %12; }
+    )").arg(danger ? c.danger : primary ? "#FFFFFF" : c.text,
+            danger ? c.dangerFill : primary ? c.primary : c.button,
+            danger || primary ? "transparent" : viewer ? c.divider : c.border,
+            viewer ? "6" : "7", viewer ? "21" : "25", viewer ? "10" : role == SessionButton::Compact ? "4" : "12",
+            hover, danger || primary ? hover : c.pressed, primary ? c.text : c.accent,
+            c.disabled, c.border, c.button);
+}
+
+QCheckBox *sessionCheckBox(QWidget *parent)
+{
+    // 原生复选框仍负责快捷键、焦点、可访问性与点击区域，仅绘制设计稿中的方框与勾。
+    class Check final : public QCheckBox {
+      public:
+        using QCheckBox::QCheckBox;
+
+      protected:
+        void paintEvent(QPaintEvent *) override
+        {
+            QStyleOptionButton option;
+            initStyleOption(&option);
+            const auto area = style()->subElementRect(QStyle::SE_CheckBoxIndicator, &option, this);
+            const auto &c = uiTheme(sessionDarkTheme(*parentWidget()));
+            option.palette.setColor(QPalette::WindowText, QColor(isEnabled() ? c.text : c.disabled));
+            QPainter p(this);
+            style()->drawControl(QStyle::CE_CheckBox, &option, &p, this);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.translate(area.topLeft());
+            p.setPen(QPen(QColor(hasFocus() ? c.accent : isChecked() ? c.primary : c.disabled), 1));
+            p.setBrush(QColor(!isEnabled() ? c.hover : isChecked() ? c.primary : c.button));
+            p.drawRoundedRect(QRectF(0.5, 0.5, 14, 14), 3.5, 3.5);
+            if (isChecked()) {
+                p.setPen(QPen(QColor(isEnabled() ? "#FFFFFF" : c.disabled), 1.8,
+                              Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                p.drawPolyline(QPolygonF{{3.7, 7.8}, {6.4, 10.4}, {11.2, 4.2}});
+            }
+        }
+    };
+    auto *check = new Check(parent);
+    check->setStyleSheet(QStringLiteral(R"(
+        QCheckBox { font-size: 12px; spacing: 6px; }
+        QCheckBox::indicator { width: 15px; height: 15px; border: none; background: transparent; }
+    )"));
+    return check;
+}
 
 QStringList droppedFiles(const QMimeData *mime)
 {
@@ -105,9 +181,9 @@ TransferBar::TransferBar(SessionData &data, QWidget *parent, DesktopViewer *view
             if (dialog_)
                 connect(dialog_, &QFileDialog::finished, viewer, &DesktopViewer::focusVideo);
         });
-        row->setContentsMargins(10, 0, 10, 4);
+        row->setContentsMargins(12, 6, 12, 6);
     } else {
-        auto *check = new QCheckBox(this);
+        auto *check = sessionCheckBox(this);
         row->addWidget(check);
         connect(check, &QCheckBox::clicked, &data, &SessionData::enableClipboard);
         connect(clipboard_, &QAction::changed, check, [this, check] {
@@ -121,6 +197,9 @@ TransferBar::TransferBar(SessionData &data, QWidget *parent, DesktopViewer *view
     status_->setObjectName("transferStatus");
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
+    // 允许长文件名随可用宽度缩短，避免最小尺寸被文件名反向撑开。
+    if (!viewer)
+        status_->setMinimumWidth(40);
     row->addWidget(status_, 1);
     file_ = new QPushButton(tr("发送文件"), this);
     file_->setObjectName("chooseTransferFile");
@@ -193,7 +272,61 @@ TransferBar::TransferBar(SessionData &data, QWidget *parent, DesktopViewer *view
         applying_ = false;
         emit clipboardSynced(tr("已同步远端文字"));
     });
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &TransferBar::refreshTheme);
+    refreshTheme();
     update();
+}
+
+void TransferBar::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (darkTheme_ && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange))
+        refreshTheme();
+}
+
+void TransferBar::refreshTheme()
+{
+    const bool dark = sessionDarkTheme(*this);
+    if (darkTheme_ == dark)
+        return;
+    darkTheme_ = dark;
+    const auto &c = uiTheme(dark);
+    status_->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;").arg(send_ ? c.text : c.secondary));
+    refreshButtons();
+    QWidget::update();
+}
+
+void TransferBar::refreshButtons()
+{
+    // 仅在被控端窄窗同时出现另存、下载和取消时收紧留白，保留原有顺序及点击目标。
+    const bool compact = !send_ && data_.fileState() == SessionData::Offered && width() < compactOfferWidth;
+    layout()->setSpacing(send_ ? 10 : compact ? 4 : 9);
+    file_->setMinimumWidth(send_ || compact ? 0 : 82);
+    const auto role = send_ ? SessionButton::Viewer : compact ? SessionButton::Compact : SessionButton::Normal;
+    const auto buttons = sessionButtonStyle(darkTheme_.value_or(false), role);
+    for (auto *button : {file_, download_, cancel_, reveal_, close_})
+        button->setStyleSheet(buttons);
+}
+
+void TransferBar::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    if (!send_ && data_.fileState() == SessionData::Offered) {
+        if ((event->oldSize().width() < compactOfferWidth) != (width() < compactOfferWidth))
+            refreshButtons();
+        updateTransferStatus();
+    }
+}
+
+void TransferBar::paintEvent(QPaintEvent *)
+{
+    if (!send_)
+        return; // 被控端继承会话卡片的背景。
+    const auto &c = uiTheme(darkTheme_.value_or(false));
+    QPainter p(this);
+    p.fillRect(rect(), QColor(c.window));
+    p.setPen(QColor(c.divider));
+    p.drawLine(rect().topLeft(), rect().topRight());
 }
 
 void TransferBar::pollClipboard()
@@ -265,6 +398,8 @@ void TransferBar::update()
         receivePath_.clear();
         receiveNotice_.clear();
     }
+    if (!send_ && (lastFileState_ == SessionData::Offered) != (state == SessionData::Offered))
+        refreshButtons();
     lastFileState_ = state;
     if (!ready) {
         queueTimer_.stop();
@@ -324,7 +459,17 @@ void TransferBar::updateTransferStatus()
                         : data_.localClipboard() && !watching_ ? tr("等待对方开启剪贴板") : tr("可拖入文件发送"));
         return;
     }
-    const auto fileName = fontMetrics().elidedText(data_.fileName(), Qt::ElideMiddle, 175);
+    int nameWidth = 175;
+    if (!send_ && state == SessionData::Offered) {
+        int available = width();
+        for (int i = 0; i < layout()->count(); ++i) {
+            const auto item = layout()->itemAt(i);
+            if (item->widget() != status_ && !item->isEmpty())
+                available -= item->sizeHint().width() + layout()->spacing();
+        }
+        nameWidth = qBound(40, available, nameWidth);
+    }
+    const auto fileName = status_->fontMetrics().elidedText(data_.fileName(), Qt::ElideMiddle, nameWidth);
     const QLocale locale;
     const auto total = data_.fileSize();
     const auto size = locale.formattedDataSize(total);
@@ -412,6 +557,13 @@ void TransferBar::sendNextFile()
     if (!sendQueue_.isEmpty()) {
         ++batchIndex_;
         data_.offerFile(sendQueue_.takeFirst());
+        // 不兼容的文件名会同步拒绝，未进入 Offering 就不会有 changed 信号推动队列。
+        if (data_.ready() && data_.fileState() == SessionData::NoFile) {
+            if (sendQueue_.isEmpty())
+                batchTotal_ = batchIndex_ = 0;
+            else
+                queueTimer_.start(0);
+        }
     }
 }
 

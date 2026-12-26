@@ -306,9 +306,11 @@ bool VideoLink::connectPeer(const Endpoint &peer, const QByteArray &keys, const 
     return true;
 }
 
-void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, VideoCodec codec, VideoChroma chroma)
+void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, VideoCodec codec,
+                           VideoChroma chroma, int manualBitrateMbps)
 {
-    const auto ceiling = qualityBitrate(quality, fps, codec, chroma);
+    // 手动码率上限优先于画质/帧率/编码查表；自动档保持原行为不变。
+    const auto ceiling = effectiveBitrateCeiling(quality, fps, codec, chroma, manualBitrateMbps);
     if (ceiling == p_->ceiling && quality == p_->quality && codec == p_->codec && chroma == p_->chroma)
         return;
     if (codec != p_->codec || chroma != p_->chroma)
@@ -317,9 +319,12 @@ void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, Vid
     p_->codec = codec;
     p_->chroma = chroma;
     p_->ceiling = ceiling;
-    p_->bitrate = keepEstimate ? std::min(p_->bitrate, ceiling) : ceiling;
+    // 保留原有估计时只收紧不超过新上限，同时确保不低于 AIMD 的 3 Mbps 下限。
+    p_->bitrate = keepEstimate ? std::max(3000000, std::min(p_->bitrate, ceiling)) : ceiling;
+    // 立即把新目标同步给 AIMD 估计器；上限约束同时保存在 p_->ceiling，供下次 RTCP 回调裁剪。
     p_->rate.SetEstimate(webrtc::DataRate::BitsPerSec(p_->bitrate),
                          webrtc::Timestamp::Millis(nowMs()));
+    p_->rate.SetMinBitrate(webrtc::DataRate::KilobitsPerSec(3000));
     p_->budget.set_target_rate_kbps(pacingRateKbps(p_->bitrate));
     p_->pendingFrames.clear();
     p_->pendingPackets.clear();
@@ -331,6 +336,7 @@ void VideoLink::setQuality(VideoQuality quality, bool keepEstimate, int fps, Vid
     p_->backlogged = false;
     if (p_->sending)
         p_->stopPacing();
+    // 发送端切换档位必须立刻通知编码器调用 setBitrate()，不依赖下一轮 RTCP 反馈。
     emit bitrateChanged(p_->bitrate);
 }
 
