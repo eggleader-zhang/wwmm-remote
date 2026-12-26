@@ -600,6 +600,24 @@ class RemoteRouteStateTest {
     }
 
     @Test
+    fun videoNackMatchesDesktopWireFormatAcrossSequenceWrap() {
+        // 对应 VideoLink::onFeedback 的 PID=65535，位图的最低位和最高位请求序号 0、15。
+        assertArrayEquals(
+            byteArrayOf(
+                0x81.toByte(), 205.toByte(), 0, 3,
+                0x57, 0x56, 0x52, 0x33, 0x57, 0x56, 0x4d, 0x33,
+                0xff.toByte(), 0xff.toByte(), 0x80.toByte(), 1
+            ),
+            RemoteProtocol.buildNackRtcp(0xffff, 0x8001)
+        )
+        val single = RemoteProtocol.buildNackRtcp(0, 0)
+        assertEquals(0, single.readU16Be(12))
+        assertEquals(0, single.readU16Be(14))
+        assertTrue(runCatching { RemoteProtocol.buildNackRtcp(-1, 0) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { RemoteProtocol.buildNackRtcp(0, 65536) }.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
     fun hdQualityNegotiationAndMacKeyboardOnAndroidPlatform() {
         // 默认平台号应为 Android 独立编号 3，且 720p（HD = -1）可作为初始画质上限协商。
         val options = RemoteProtocol.ViewerRequestOptions(

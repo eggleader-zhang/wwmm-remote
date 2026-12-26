@@ -1,7 +1,6 @@
 package com.wwmm.remote.core
 
 import java.io.ByteArrayOutputStream
-import java.util.TreeMap
 
 /**
  * 桌面端 RTP 视频/音频报文解析与视频访问单元重组。
@@ -68,7 +67,6 @@ object RtpParser {
     const val AUDIO_HEADER_BYTES = 20
 
     private const val EXT_PROFILE_ONE_BYTE = 0xBEDE
-    private const val EXT_FRAME_MARKING_ID = 1
 
     /** 解析桌面端视频 RTP 报文；任何头部或字段不符都返回 null。 */
     fun parseVideoPacket(packet: ByteArray): ParsedVideoRtp? {
@@ -89,11 +87,10 @@ object RtpParser {
         val marker = (b1 and 0x80) != 0
         val extProfile = packet.readU16Be(12)
         if (extProfile != EXT_PROFILE_ONE_BYTE) return null
-        val extWords = packet.readU16Be(14)
-        if (extWords < 1) return null
-        val extEnd = 16 + extWords * 4
-        if (extEnd > packet.size) return null
-        val frameMarking = parseFrameMarking(packet, 16, extEnd) ?: return null
+        // 协议固定使用一个扩展字，其他长度不能按 20 字节头解析。
+        if (packet.readU16Be(14) != 1 || packet[16].toInt() != 0x10) return null
+        val frameMarking = packet[17].toInt() and 0xff
+        if ((frameMarking and 0x1f) != 0 || packet[18].toInt() != 0 || packet[19].toInt() != 0) return null
         val first = (frameMarking and 0x80) != 0
         val last = (frameMarking and 0x40) != 0
         val keyHint = (frameMarking and 0x20) != 0
@@ -146,32 +143,10 @@ object RtpParser {
         val payload = packet.copyOfRange(AUDIO_HEADER_BYTES, packet.size)
         return ParsedAudioRtp(header, generation, payload)
     }
-
-    private fun parseFrameMarking(packet: ByteArray, start: Int, end: Int): Int? {
-        var pos = start
-        while (pos < end) {
-            val header = packet[pos].toInt() and 0xff
-            if (header == 0) {
-                // 对齐填充，后续必须全为 0。
-                for (i in pos + 1 until end) if (packet[i].toInt() != 0) return null
-                return null
-            }
-            val id = header ushr 4
-            if (id == 15) return null
-            val len = (header and 0x0f) + 1
-            if (pos + 1 + len > end) return null
-            if (id == EXT_FRAME_MARKING_ID) {
-                if (len != 1) return null
-                val flags = packet[pos + 1].toInt() and 0xff
-                // 仅低 3 位（S/E/I）有定义，其余位必须为 0。
-                if ((flags and 0x1f) != 0) return null
-                return flags
-            }
-            pos += 1 + len
-        }
-        return null
-    }
 }
+
+/** 一组 RTCP 通用重传请求。base 是首个缺失序号，mask 的第 i 位代表其后第 i+1 个包。 */
+data class RtpNack(val base: Int, val mask: Int)
 
 /**
  * 单路视频 RTP 重组器。
@@ -182,254 +157,218 @@ object RtpParser {
  */
 class RtpVideoAssembler(
     private val maxAccessUnit: Int = 4 * 1024 * 1024,
-    private val maxFragments: Int = 4096
+    private val maxFragments: Int = 4096,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 }
 ) {
-    private data class CurrentFrame(
-        val timestamp: Long,
-        val codec: VideoCodec,
-        val startSequence: Int,
-        val hadGapBefore: Boolean
-    )
+    private companion object {
+        // 桌面端保留 100ms 发送历史。为补包留出一个往返，持续到达的大帧另设总时限。
+        const val MAX_FRAMES = 8
+        const val IDLE_MS = 65L
+        const val MAX_AGE_MS = 180L
+        // 直连冷启动时大关键帧可能需要多轮拥塞窗口增长，不能按普通帧总时长截断。
+        const val KEYFRAME_IDLE_MS = 125L
+        const val KEYFRAME_MAX_AGE_MS = 750L
+        const val REORDER_MS = 4L
+        const val NACK_INTERVAL_MS = 12L
+        const val MAX_NACK_GROUPS = 4
+    }
 
-    private val parts = TreeMap<Int, ByteArray>()
-    private var current: CurrentFrame? = null
-    private var firstSequence: Int = -1
-    private var lastSequence: Int = -1
-    private var frameEnded: Boolean = false
+    private class PendingFrame(packet: ParsedVideoRtp, val arrived: Long) {
+        val timestamp = packet.header.timestamp
+        val codec = packet.codec
+        val keyHint = packet.keyframeHint
+        val parts = HashMap<Int, ByteArray>()
+        var bytes = 0
+        var lastPart = arrived
+        private var endAt: Long? = null
+        var invalid = false
+
+        // 相对第一个到达的包做有符号序号展开，首片和末片都可以后到，也允许跨过 65535。
+        private val anchor = packet.header.sequenceNumber
+        private var low = 0
+        private var high = 0
+        var hasStart = false
+        val hasEnd get() = endAt != null
+        val first get() = (anchor + low) and 0xffff
+        val last get() = (anchor + high) and 0xffff
+        val complete get() = hasStart && hasEnd && parts.size == high - low + 1
+
+        fun expired(now: Long, hasNext: Boolean): Boolean {
+            val receivingKey = keyHint && !hasEnd && !hasNext
+            if (now - lastPart >= (if (receivingKey) KEYFRAME_IDLE_MS else IDLE_MS)) return true
+            if (!keyHint) return now - arrived >= MAX_AGE_MS
+            if (now - arrived >= KEYFRAME_MAX_AGE_MS) return true
+            // 大帧的末片晚于普通帧时限到达时，仍给在途补包一个有限的追赶窗口。
+            val end = endAt ?: return false
+            return now - arrived >= MAX_AGE_MS && now - end >= IDLE_MS
+        }
+
+        fun add(packet: ParsedVideoRtp, now: Long, maxFragments: Int, byteLimit: Int) {
+            if (invalid) return
+            val seq = packet.header.sequenceNumber
+            val offset = (seq - anchor).toShort().toInt()
+            val existing = parts[seq]
+            if (packet.codec != codec || packet.keyframeHint != keyHint) {
+                invalid = true
+            } else if (existing != null) {
+                // 重复包不能延长帧寿命，同一序号的内容或边界不一致则不能交付。
+                invalid = !existing.contentEquals(packet.payload) ||
+                    packet.firstFragment != (hasStart && seq == first) ||
+                    packet.lastFragment != (hasEnd && seq == last)
+            } else if (bytes + packet.payload.size > byteLimit ||
+                maxOf(high, offset) - minOf(low, offset) >= maxFragments ||
+                (packet.firstFragment && (hasStart || offset > low)) ||
+                (packet.lastFragment && (hasEnd || offset < high)) ||
+                (hasStart && offset < low) || (hasEnd && offset > high)
+            ) {
+                invalid = true
+            } else {
+                low = minOf(low, offset)
+                high = maxOf(high, offset)
+                hasStart = hasStart || packet.firstFragment
+                if (packet.lastFragment) endAt = now
+                parts[seq] = packet.payload
+                bytes += packet.payload.size
+                lastPart = now
+            }
+        }
+    }
+
+    private val pending = ArrayList<PendingFrame>(MAX_FRAMES + 1)
     private var expectedNextSequence: Int? = null
-    private var frameSizeBytes: Int = 0
     private var lastFinalizedTimestamp: Long? = null
+    private var lastNackMs: Long? = null
+    private val byteLimit = maxAccessUnit + 3 * maxFragments
 
-    /** 任意时刻检测到丢包/缺片/乱序丢弃均置位；可由 [consumePacketLossFlag] 读取并清除。 */
+    val hasPendingFrames: Boolean get() = pending.isNotEmpty()
+
+    /** 已经丢失参考图像，直到交付下一张完整关键帧才解除。 */
+    var needsKeyframe: Boolean = false
+        private set
+
+    /** 仅在无法恢复时置位，正常乱序和已补齐的分片不触发关键帧请求。 */
     var packetLossDetected: Boolean = false
         private set
 
-    /** 因缺片、混合或丢失被丢弃的访问单元数量。 */
     var droppedFrames: Int = 0
         private set
 
-    /** 读取并清除丢包标记。 */
     fun consumePacketLossFlag(): Boolean {
         val value = packetLossDetected
         packetLossDetected = false
         return value
     }
 
-    /** 清空重组状态（保留统计）。 */
+    /** 清空重组状态和旧反馈，保留累计丢帧数。 */
     fun reset() {
-        clearCurrent()
+        pending.clear()
         expectedNextSequence = null
         lastFinalizedTimestamp = null
+        lastNackMs = null
+        needsKeyframe = false
+        packetLossDetected = false
     }
 
-    /**
-     * 喂入一个 SRTP 解密后的视频 RTP 包。
-     * 返回本次调用完成的访问单元列表（通常 0 或 1 个）。
-     */
+    /** 逐包重组，在缺片补到时一次按序交付被阻塞的后续帧。 */
     fun push(packet: ByteArray): List<AssembledVideoFrame> {
         val parsed = RtpParser.parseVideoPacket(packet) ?: return emptyList()
         val timestamp = parsed.header.timestamp
-        val seq = parsed.header.sequenceNumber
-        val codec = parsed.codec
-        val out = mutableListOf<AssembledVideoFrame>()
-        // 与桌面端 delivered 时间戳一致：已交付或更早时间戳的迟到包直接忽略。
         val finalized = lastFinalizedTimestamp
         if (finalized != null && signed32(timestamp - finalized) <= 0) return emptyList()
+        val now = nowMs()
+        val frame = pending.find { it.timestamp == timestamp } ?: PendingFrame(parsed, now).also {
+            val pos = pending.indexOfFirst { other -> signed32(timestamp - other.timestamp) < 0 }
+            pending.add(if (pos < 0) pending.size else pos, it)
+        }
+        if (!frame.expired(now, frame !== pending.last())) frame.add(parsed, now, maxFragments, byteLimit)
+        return drain(now)
+    }
 
-        val active = current
-        if (active != null) {
-            if (timestamp != active.timestamp) {
-                // 上一帧未收到结束分片或缺少分片，按丢包丢弃。
-                abandonCurrent()
-                val frame = startFrame(parsed)
-                current = frame
-                // 上一帧最后序号与当前帧首片不连续时标记丢包。
-                val expected = expectedNextSequence
-                if (expected != null && seq != expected) {
-                    packetLossDetected = true
-                    current = frame.copy(hadGapBefore = true)
+    /** 无新包时也需要推进缺片超时。调用者与 push 共用同一个媒体接收协程。 */
+    fun poll(): List<AssembledVideoFrame> = drain(nowMs())
+
+    fun flush(): List<AssembledVideoFrame> = drain(nowMs(), flush = true)
+
+    private fun drain(now: Long, flush: Boolean = false): List<AssembledVideoFrame> {
+        if (pending.isEmpty()) return emptyList()
+        var result: MutableList<AssembledVideoFrame>? = null
+        while (pending.isNotEmpty()) {
+            val f = pending.first()
+            val gap = expectedNextSequence?.let { it != f.first } ?: false
+            val ready = f.complete && !f.invalid
+            // 后到的完整关键帧不依赖旧帧。其余情况给乱序和 NACK 留出时间，包括整帧迟到。
+            val waiting = !ready || (gap && !f.keyHint && !needsKeyframe)
+            if (waiting && !f.invalid && !flush && !f.expired(now, pending.size > 1) &&
+                pending.size <= MAX_FRAMES && pending.sumOf { it.bytes } <= 2 * byteLimit &&
+                pending.none { it !== f && it.keyHint && it.complete && !it.invalid }
+            ) break
+
+            pending.removeAt(0)
+            lastFinalizedTimestamp = f.timestamp
+            expectedNextSequence = if (f.hasEnd) (f.last + 1) and 0xffff else null
+            if (ready && (f.keyHint || (!gap && !needsKeyframe))) {
+                val ordered = List(f.parts.size) { f.parts.getValue((f.first + it) and 0xffff) }
+                val data = assemble(ordered, f.codec)
+                if (data != null && data.isNotEmpty() && scanKeyframe(data, f.codec) == f.keyHint) {
+                    if (gap) packetLossDetected = true
+                    if (result == null) result = mutableListOf()
+                    result.add(AssembledVideoFrame(data, f.timestamp, f.codec, f.keyHint,
+                        gap || needsKeyframe, f.first, f.last))
+                    needsKeyframe = false
+                    continue
                 }
-            } else if (parsed.firstFragment && parts.isNotEmpty()) {
-                // 同一时间戳出现新的首分片，说明上一访问单元未正常结束。
-                abandonCurrent()
-                val frame = startFrame(parsed)
-                current = frame
-                val expected = expectedNextSequence
-                if (expected != null && seq != expected) {
-                    packetLossDetected = true
-                    current = frame.copy(hadGapBefore = true)
-                }
-            } else if (codec != active.codec) {
-                // 同一访问单元混入不同编码格式，丢弃并标记混合。
-                packetLossDetected = true
-                current = active.copy(codec = active.codec) // 保留原格式，交由后续缺片丢弃
-                abandonCurrent()
-                return emptyList()
             }
-        } else {
-            var hadGap = false
-            val expected = expectedNextSequence
-            if (expected != null && seq != expected) {
-                packetLossDetected = true
-                hadGap = true
-            }
-            current = startFrame(parsed).copy(hadGapBefore = hadGap)
+            // 已丢失参考图像，持续接收普通帧也不能恢复；避免对每个依赖帧反复发 PLI。
+            if (!needsKeyframe || f.keyHint) packetLossDetected = true
+            needsKeyframe = true
+            droppedFrames++
         }
-
-        val frame = current ?: return emptyList()
-        if (parts.containsKey(seq)) return emptyList() // 重复包
-        if (parts.size >= maxFragments) {
-            packetLossDetected = true
-            abandonCurrent()
-            return emptyList()
-        }
-        val payload = parsed.payload
-        if (frameSizeBytes + payload.size > maxAccessUnit + (if (codec == VideoCodec.HEVC) 3 else 2) * maxFragments) {
-            packetLossDetected = true
-            abandonCurrent()
-            return emptyList()
-        }
-        parts[seq] = payload
-        frameSizeBytes += payload.size
-        if (parsed.firstFragment) {
-            if (firstSequence >= 0 && firstSequence != seq) {
-                packetLossDetected = true
-                abandonCurrent()
-                return emptyList()
-            }
-            firstSequence = seq
-        } else if (firstSequence < 0 && parts.size == 1) {
-            // 兼容未置首分片标志的单包访问单元：以第一个到达的包作为起始序号。
-            firstSequence = seq
-        }
-        if (parsed.lastFragment) {
-            if (frameEnded) {
-                packetLossDetected = true
-                abandonCurrent()
-                return emptyList()
-            }
-            frameEnded = true
-            lastSequence = seq
-        } else if (frameEnded) {
-            // 已收到末分片后又出现后续分片，属于异常混合。
-            packetLossDetected = true
-            abandonCurrent()
-            return emptyList()
-        }
-
-        if (frameEnded) {
-            val assembled = finalizeCurrent()
-            if (assembled != null) out += assembled
-        }
-        return out
+        return result ?: emptyList()
     }
 
-    /** 会话结束或超时刷新：未完整接收的当前访问单元按丢包丢弃。 */
-    fun flush(): List<AssembledVideoFrame> {
-        if (current == null) return emptyList()
-        val out = finalizeCurrent()
-        return if (out != null) listOf(out) else emptyList()
-    }
-
-    private fun startFrame(parsed: ParsedVideoRtp): CurrentFrame {
-        val seq = parsed.header.sequenceNumber
-        parts.clear()
-        frameSizeBytes = 0
-        firstSequence = if (parsed.firstFragment) seq else -1
-        lastSequence = -1
-        frameEnded = false
-        return CurrentFrame(parsed.header.timestamp, parsed.codec, seq, false)
-    }
-
-    private fun clearCurrent() {
-        parts.clear()
-        current = null
-        firstSequence = -1
-        lastSequence = -1
-        frameEnded = false
-        frameSizeBytes = 0
-    }
-
-    /** 放弃当前访问单元并更新期望的下一个序列号。 */
-    private fun abandonCurrent() {
-        val frame = current
-        if (frame != null) {
-            // 收到末分片但仍缺片或末分片未到达，均视为一次丢帧。
-            droppedFrames++
-            packetLossDetected = true
-            val endSeq = if (lastSequence >= 0) lastSequence else parts.lastKey()
-            expectedNextSequence = (endSeq + 1) and 0xffff
-            lastFinalizedTimestamp = frame.timestamp
+    /** 只为队首阻塞的帧请求补包。使用最新的缺口生成位图，避免已补齐的包被重复请求。 */
+    fun consumeNacks(): List<RtpNack> {
+        val f = pending.firstOrNull() ?: return emptyList()
+        val now = nowMs()
+        if (f.invalid || f.expired(now, pending.size > 1) || now - f.arrived < REORDER_MS ||
+            (lastNackMs?.let { now - it < NACK_INTERVAL_MS } == true)
+        ) return emptyList()
+        // 缺首片时优先用上帧末序号推断；第一帧没有基准时，只回溯一个确定缺失的前序包。
+        val prior = expectedNextSequence
+        val start = when {
+            prior != null && ((f.last - prior) and 0xffff) < maxFragments && !(f.hasStart && f.keyHint) -> prior
+            !f.hasStart -> (f.first - 1) and 0xffff
+            else -> f.first
         }
-        clearCurrent()
-    }
-
-    private fun finalizeCurrent(): AssembledVideoFrame? {
-        val frame = current ?: return null
-        if (!frameEnded || firstSequence < 0 || lastSequence < 0) {
-            abandonCurrent()
-            return null
-        }
-        val count = ((lastSequence - firstSequence) and 0xffff) + 1
-        val complete = count in 1..maxFragments && parts.size == count
-        if (parts.size > count) {
-            packetLossDetected = true
-        }
-        if (!complete) {
-            packetLossDetected = true
-            droppedFrames++
-            expectedNextSequence = (lastSequence + 1) and 0xffff
-            lastFinalizedTimestamp = frame.timestamp
-            clearCurrent()
-            return null
-        }
-        val ordered = ArrayList<ByteArray>(count)
-        var missing = false
-        for (i in 0 until count) {
-            val seq = (firstSequence + i) and 0xffff
-            val payload = parts[seq]
-            if (payload == null) {
-                missing = true
-                break
+        var extent = (f.last - start) and 0xffff
+        if (!f.hasEnd) {
+            val next = pending.getOrNull(1)
+            if (next != null && next.hasStart) {
+                val span = (next.first - start) and 0xffff
+                if (span in (extent + 1)..maxFragments) extent = span - 1
+            } else if (now - f.lastPart >= REORDER_MS) {
+                // 末片丢失且屏幕静止时没有下一帧可参照，至少还能确定紧邻的一包。
+                extent++
             }
-            ordered += payload
         }
-        if (missing) {
-            packetLossDetected = true
-            droppedFrames++
-            expectedNextSequence = (lastSequence + 1) and 0xffff
-            lastFinalizedTimestamp = frame.timestamp
-            clearCurrent()
-            return null
+        if (extent >= maxFragments || extent + 1 == f.parts.size) return emptyList()
+        lastNackMs = now
+        val requests = mutableListOf<RtpNack>()
+        var i = 0
+        while (i <= extent && requests.size < MAX_NACK_GROUPS) {
+            val base = (start + i) and 0xffff
+            if (base in f.parts) {
+                i++
+                continue
+            }
+            var mask = 0
+            for (j in 1..minOf(16, extent - i)) {
+                if (((base + j) and 0xffff) !in f.parts) mask = mask or (1 shl (j - 1))
+            }
+            requests.add(RtpNack(base, mask))
+            i += 17
         }
-        val annexB = assemble(ordered, frame.codec)
-        val hadLoss = frame.hadGapBefore
-        val startSeq = firstSequence
-        val endSeq = lastSequence
-        expectedNextSequence = (endSeq + 1) and 0xffff
-        lastFinalizedTimestamp = frame.timestamp
-        clearCurrent()
-        if (annexB == null || annexB.isEmpty()) {
-            packetLossDetected = true
-            droppedFrames++
-            return null
-        }
-        val keyframe = scanKeyframe(annexB, frame.codec)
-        if (!keyframe && hadLoss) {
-            // 丢包后无法确认非关键帧可独立解码，丢弃并等待关键帧。
-            packetLossDetected = true
-            droppedFrames++
-            return null
-        }
-        return AssembledVideoFrame(
-            annexB = annexB,
-            timestamp = frame.timestamp,
-            codec = frame.codec,
-            keyframe = keyframe,
-            hadPacketLoss = hadLoss,
-            firstSequence = startSeq,
-            lastSequence = endSeq
-        )
+        return requests
     }
 
     private fun assemble(payloads: List<ByteArray>, codec: VideoCodec): ByteArray? =
@@ -444,6 +383,7 @@ class RtpVideoAssembler(
             if (p.isEmpty()) return null
             if ((p[0].toInt() and 0x80) != 0) return null
             val type = p[0].toInt() and 0x1f
+            if (fuHeader >= 0 && type != 28) return null
             when {
                 type in 1..23 -> {
                     if (!validH264Nal(p)) return null

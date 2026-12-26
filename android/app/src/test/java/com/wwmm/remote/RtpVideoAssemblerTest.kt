@@ -1,6 +1,7 @@
 package com.wwmm.remote
 
 import com.wwmm.remote.core.ProtocolConstants
+import com.wwmm.remote.core.RtpNack
 import com.wwmm.remote.core.RtpParser
 import com.wwmm.remote.core.RtpVideoAssembler
 import com.wwmm.remote.core.writeU16Be
@@ -248,6 +249,205 @@ class RtpVideoAssemblerTest {
         assertTrue(assembler.packetLossDetected)
     }
 
+    private fun single(seq: Int, ts: Long, key: Boolean = false) =
+        rtpVideoPacket(byteArrayOf(if (key) 0x65 else 0x41, 0x11), 96, seq, ts, true, true, key)
+
+    private fun fragment(seq: Int, ts: Long, first: Boolean = false, last: Boolean = false) =
+        rtpVideoPacket(byteArrayOf(0x65, 0x11), 96, seq, ts, first, last, true)
+
+    @Test
+    fun largeIdrToleratesEarlyEndLateStartAndDuplicatesForBothCodecs() {
+        for (pt in listOf(96, 97)) {
+            val assembler = RtpVideoAssembler(nowMs = { 0 })
+            // 每帧 120 个满载 FU 分片，实际收包顺序为末片、中间片、首片，且跨越序号回绕点。
+            val firstSeq = 65520
+            val packets = List(120) { i ->
+                val flags = when (i) { 0 -> 0x80; 119 -> 0x40; else -> 0 }
+                val header = if (pt == 96) byteArrayOf(0x7c, (flags or 5).toByte())
+                    else byteArrayOf(0x62, 1, (flags or 19).toByte())
+                val payload = header + ByteArray(1150 - header.size) { (i + 1).toByte() }
+                rtpVideoPacket(payload, pt, (firstSeq + i) and 0xffff, 42, i == 0, i == 119, true)
+            }
+            val ordered = packets.flatMap(RtpVideoAssembler(nowMs = { 0 })::push).single()
+            assertTrue(assembler.push(packets.last()).isEmpty())
+            val frame = packets.reversed().flatMap(assembler::push).single()
+            assertTrue(frame.keyframe)
+            assertArrayEquals(ordered.annexB, frame.annexB)
+            assertEquals(firstSeq, frame.firstSequence)
+            assertEquals(103, frame.lastSequence)
+            assertFalse(assembler.hasPendingFrames)
+            assertTrue(assembler.push(packets.first()).isEmpty())
+            assertFalse(assembler.consumePacketLossFlag())
+        }
+    }
+
+    @Test
+    fun missingFragmentsAreNackedAcrossWrapThenReleaseQueuedFramesInOrder() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        val ts = 0xfffffff0L
+        assertTrue(assembler.push(fragment(65534, ts, first = true)).isEmpty())
+        assertTrue(assembler.push(fragment(2, ts, last = true)).isEmpty())
+        assertTrue(assembler.push(fragment(0, ts)).isEmpty())
+        assertTrue(assembler.push(single(3, 100)).isEmpty())
+        assertTrue(assembler.hasPendingFrames)
+        assertTrue(assembler.consumeNacks().isEmpty())
+        assertFalse(assembler.packetLossDetected)
+        now = 5
+        assertEquals(listOf(RtpNack(65535, 2)), assembler.consumeNacks())
+        assertTrue(assembler.push(fragment(1, ts)).isEmpty())
+        assertTrue(assembler.consumeNacks().isEmpty())
+        now = 20
+        assertEquals(listOf(RtpNack(65535, 0)), assembler.consumeNacks())
+        val frames = assembler.push(fragment(65535, ts))
+        assertEquals(listOf(ts, 100L), frames.map { it.timestamp })
+        assertTrue(frames.first().keyframe)
+        assertFalse(frames.last().keyframe)
+        assertFalse(assembler.hasPendingFrames)
+        assertTrue(assembler.consumeNacks().isEmpty())
+        assertFalse(assembler.consumePacketLossFlag())
+        assertEquals(0, assembler.droppedFrames)
+    }
+
+    @Test
+    fun missingFirstAndLastAreRecoveredEvenWhenNoMorePacketsArrive() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        assembler.push(fragment(0, 100, last = true))
+        now = 10
+        assertTrue(assembler.poll().isEmpty())
+        assertEquals(listOf(RtpNack(65535, 0)), assembler.consumeNacks())
+        assertTrue(assembler.push(fragment(65535, 100, first = true)).single().keyframe)
+        assembler.push(fragment(1, 200, first = true))
+        now = 30
+        assertEquals(listOf(RtpNack(2, 0)), assembler.consumeNacks())
+        assertTrue(assembler.push(fragment(2, 200, last = true)).single().keyframe)
+        assertFalse(assembler.packetLossDetected)
+    }
+
+    @Test
+    fun lateWholeFrameIsRequestedBeforeDeliveringDependentFrames() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        assembler.push(single(5, 100, true))
+        assertTrue(assembler.push(single(7, 300)).isEmpty())
+        now = 10
+        assertEquals(listOf(RtpNack(6, 0)), assembler.consumeNacks())
+        assertEquals(listOf(200L, 300L), assembler.push(single(6, 200)).map { it.timestamp })
+        assertFalse(assembler.consumePacketLossFlag())
+    }
+
+    @Test
+    fun missingTailUsesNextFrameBoundaryAndTimeoutRequiresKeyframe() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        val start = fragment(7, 100, first = true)
+        assembler.push(start)
+        assembler.push(single(11, 200))
+        now = 6
+        assertEquals(listOf(RtpNack(8, 3)), assembler.consumeNacks())
+        now = 60
+        assembler.push(start) // 重复包不应重置缺片超时。
+        assertFalse(assembler.consumePacketLossFlag())
+        now = 70
+        assertTrue(assembler.poll().isEmpty())
+        assertFalse(assembler.hasPendingFrames)
+        assertTrue(assembler.consumePacketLossFlag())
+        assertEquals(2, assembler.droppedFrames)
+        assertTrue(assembler.needsKeyframe)
+        assertTrue(assembler.push(fragment(10, 100, last = true)).isEmpty())
+        assertTrue(assembler.push(single(12, 300)).isEmpty())
+        assertTrue(assembler.push(single(13, 400, true)).single().keyframe)
+        assertFalse(assembler.needsKeyframe)
+        assertFalse(assembler.push(single(14, 500)).single().hadPacketLoss)
+    }
+
+    @Test
+    fun coldStartDoesNotExpireLargeKeyframeWhilePacketsAreArriving() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        // 模拟 50ms 反馈延迟下的冷启动。末片在第 263ms 到达，再等一次乱序补包。
+        for (i in 0..120) {
+            if (i == 112) continue
+            now = i * 263L / 120
+            val part = rtpVideoPacket(byteArrayOf(0x65) + ByteArray(1149) { 1 }, 96, i, 42,
+                first = i == 0, last = i == 120, key = true)
+            assertTrue(assembler.push(part).isEmpty())
+            assertTrue(assembler.poll().isEmpty())
+            assertFalse(assembler.needsKeyframe)
+        }
+        now = 270
+        assertEquals(listOf(RtpNack(112, 0)), assembler.consumeNacks())
+        now = 310
+        assertTrue(assembler.push(fragment(112, 42)).single().keyframe)
+        assertFalse(assembler.hasPendingFrames)
+        assertFalse(assembler.consumePacketLossFlag())
+    }
+
+    @Test
+    fun stalledOrUnboundedKeyframeStillExpires() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        assembler.push(fragment(1, 100, first = true))
+        now = 100
+        assertTrue(assembler.poll().isEmpty())
+        assertTrue(assembler.hasPendingFrames)
+        now = 130
+        assembler.poll()
+        assertFalse(assembler.hasPendingFrames)
+        assertTrue(assembler.consumePacketLossFlag())
+        assembler.reset()
+        for (i in 0..7) {
+            now = 200 + 100L * i
+            assembler.push(fragment(i, 200, first = i == 0))
+            assertTrue(assembler.hasPendingFrames)
+        }
+        now = 960
+        assembler.poll()
+        assertTrue(assembler.needsKeyframe)
+        assertFalse(assembler.hasPendingFrames)
+    }
+
+    @Test
+    fun feedbackAndWindowRemainBoundedAndResetCancelsFeedback() {
+        var now = 0L
+        val assembler = RtpVideoAssembler(nowMs = { now })
+        assembler.push(fragment(1, 1, first = true))
+        assembler.push(fragment(4096, 1, last = true))
+        now = 10
+        val nacks = assembler.consumeNacks()
+        assertEquals(4, nacks.size)
+        assertEquals(RtpNack(2, 0xffff), nacks.first())
+        assertTrue(assembler.consumeNacks().isEmpty())
+        for (i in 2L..9L) assembler.push(fragment(4095 + i.toInt(), i, first = true))
+        assertEquals(1, assembler.droppedFrames)
+        assertTrue(assembler.packetLossDetected)
+        assembler.reset()
+        assertFalse(assembler.hasPendingFrames)
+        assertFalse(assembler.consumePacketLossFlag())
+        assertTrue(assembler.consumeNacks().isEmpty())
+        assertFalse(assembler.push(single(1, 1, true)).single().hadPacketLoss)
+    }
+
+    @Test
+    fun malformedBoundariesAndMixedPacketsCannotProduceVideo() {
+        val first = fragment(5, 100, first = true)
+        for (bad in listOf(
+            fragment(6, 100, first = true),
+            fragment(4, 100, last = true),
+            fragment(9, 100, last = true),
+            fragment(5, 100, first = true).also { it[21] = 0x12 },
+            rtpVideoPacket(byteArrayOf(0x26, 1, 2), 97, 6, 100, false, true, true),
+            rtpVideoPacket(byteArrayOf(0x41, 1), 96, 6, 100, false, true, false)
+        )) {
+            val assembler = RtpVideoAssembler(maxFragments = 4)
+            assembler.push(first)
+            assertTrue(assembler.push(bad).isEmpty())
+            assertTrue(assembler.consumePacketLossFlag())
+            assertFalse(assembler.hasPendingFrames)
+        }
+    }
+
     @Test
     fun rejectsMalformedRtpHeadersAndParsesAudioHeader() {
         val validNal = byteArrayOf(0x41, 0x01, 0x02)
@@ -271,6 +471,8 @@ class RtpVideoAssemblerTest {
         // 错误 PT
         val badPt = rtpVideoPacket(validNal, 95, 1, 10, true, true, false)
         assertNull(RtpParser.parseVideoPacket(badPt))
+        val extraWords = valid.copyOf(30).also { writeU16Be(it, 14, 2) }
+        assertNull(RtpParser.parseVideoPacket(extraWords))
         // marker 与帧标记末分片不一致
         val markerMismatch = rtpVideoPacket(validNal, 96, 1, 10, first = true, last = true, key = false, marker = false)
         assertNull(RtpParser.parseVideoPacket(markerMismatch))

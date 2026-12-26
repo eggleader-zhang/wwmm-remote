@@ -72,6 +72,7 @@ class RemoteSessionController(
         private const val WAN_TIMEOUT_HEARTBEAT_MS = 14_000L
         private const val RTT_INTERVAL_MS = 2000L
         private const val MAINTENANCE_TICK_MS = 200L
+        private const val MEDIA_POLL_MS = 10L
         private const val DISPLAY_LIMIT = 32
         private const val MAX_FRAMES = 4096
 
@@ -198,6 +199,8 @@ class RemoteSessionController(
 
     private val internalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
+    // 控制通道切屏时的时间戳边界和解码器刷新，必须与媒体通道的送帧串行。
+    private val videoLock = Any()
     private val sessionMutex = Mutex()
     private val clipboardMutex = Mutex()
     private val random = SecureRandom()
@@ -455,8 +458,11 @@ class RemoteSessionController(
 
     /** 设置解码输出 Surface（折叠屏/悬停切换时可在运行时热切换）。 */
     fun setSurface(surface: Surface?) {
-        currentSurface = surface
-        decoder?.setSurface(surface)
+        val target = synchronized(videoLock) {
+            currentSurface = surface
+            decoder
+        }
+        target?.setSurface(surface)
     }
 
     /** 发起远控会话（viewOnly 为 true 时仅观看不发输入）。 */
@@ -598,7 +604,10 @@ class RemoteSessionController(
         if (state.remoteDisplays.none { it.id == displayId }) return
         val targetDisplay = state.remoteDisplays.firstOrNull { it.id == displayId }
         if (interactive) sendReset()
-        displayReady = false
+        synchronized(videoLock) {
+            displayReady = false
+            needDisplayIdr = false
+        }
         if (!sendControl(RemoteProtocol.buildChooseDisplayMessage(displayId))) {
             requestEnd(SessionEnd("无法切换显示器。", true, true, true))
         } else {
@@ -1576,6 +1585,10 @@ class RemoteSessionController(
                         )
                         return@launch
                     }
+                    // 即使整个关键帧都没收到、没有任何可供重组器识别的缺口，也要能自行恢复。
+                    if ((displayReady || needDisplayIdr) && decoder?.firstFrameRetryDue() == true) {
+                        requestKeyframeThrottled()
+                    }
                     val heartbeatMs = if (interactive || (!internet && routeKind == ConnectionRouteKind.LAN_DIRECT)) {
                         HEARTBEAT_FAST_MS
                     } else HEARTBEAT_SLOW_MS
@@ -1857,10 +1870,12 @@ class RemoteSessionController(
                 if (displays.isNotEmpty() && displays.none { it.id == id }) return
                 if (op == 't' && uiState.value.stats.selectedDisplayId != id) return
                 val formatOnly = op == 't'
-                displayBoundary = boundary
-                displayReady = if (formatOnly) displayReady else false
-                needDisplayIdr = true
-                decoder?.flush()
+                synchronized(videoLock) {
+                    displayBoundary = boundary
+                    if (!formatOnly) displayReady = false
+                    needDisplayIdr = true
+                    decoder?.flush()
+                }
                 if (interactive && !formatOnly) sendReset()
                 val switchedDisplay = displays.firstOrNull { it.id == id }
                 updateState {
@@ -1988,15 +2003,13 @@ class RemoteSessionController(
             remoteUdpPort = reply.hostUdpPort
         }
         val codec = activeFormat.codec
-        val videoDecoder = VideoDecoder(
-            initialCodec = codec,
-            surface = currentSurface,
-            onCodecError = { failedCodec, _ -> handleDecoderCodecError(failedCodec) }
-        )
-        if (reply.format.chroma == VideoChroma.YUV444) {
-            // 当前策略默认仅协商 4:2:0；4:4:4 仍需 MediaCodec 支持，保持解码器自动重建。
+        synchronized(videoLock) {
+            decoder = VideoDecoder(
+                initialCodec = codec,
+                surface = currentSurface,
+                onCodecError = { failedCodec, _ -> handleDecoderCodecError(failedCodec) }
+            )
         }
-        decoder = videoDecoder
         videoDecoderConfigured = true
         displayReady = true
         needDisplayIdr = false
@@ -2058,31 +2071,48 @@ class RemoteSessionController(
     private fun startMedia(abort: CompletableDeferred<SessionEnd>) {
         if (mediaStarted) return
         val scope = sessionScope ?: return
-        // 不同主机的 RTP 时间戳和序列号相互独立，重组器只由当前接收协程持有。
-        val assembler = RtpVideoAssembler()
-        mediaStarted = true
-        if (internet) {
-            val mediaIncoming = pendingWanMediaIncoming ?: return
-            scope.launch {
-                for (packet in mediaIncoming) {
-                    handleMediaPacket(packet, assembler)
-                }
-            }
+        val incoming = if (internet) {
+            pendingWanMediaIncoming ?: return
         } else {
             val udp = udpSocket ?: return
+            // 将阻塞的局域网接收与缺片计时分开；有界队列避免解码器繁忙时积压过多数据。
+            val packets = Channel<ByteArray>(256)
             scope.launch(Dispatchers.IO) {
                 try {
                     val buffer = ByteArray(2048)
                     while (isActive) {
                         val packet = DatagramPacket(buffer, buffer.size)
                         udp.receive(packet)
-                        val wire = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
-                        handleMediaPacket(wire, assembler)
+                        packets.send(packet.data.copyOfRange(packet.offset, packet.offset + packet.length))
                     }
                 } catch (_: Throwable) {
                 }
-                if (!abort.isCompleted) {
+                if (isActive && !abort.isCompleted) {
                     requestEnd(SessionEnd("无法更新桌面，请检查局域网 UDP 连接。", true, true, false))
+                }
+            }
+            packets
+        }
+        mediaStarted = true
+        scope.launch {
+            // 每个会话独立重组。只在有未决分片时安排一个唤醒，静止画面无后续包也能补发。
+            val assembler = RtpVideoAssembler()
+            val wakeup = ByteArray(0)
+            var scheduled = false
+            for (packet in incoming) {
+                if (!isActive || abort.isCompleted) break
+                if (packet === wakeup) {
+                    scheduled = false
+                    processVideoFrames(assembler, assembler.poll())
+                } else {
+                    handleMediaPacket(packet, assembler)
+                }
+                if (assembler.hasPendingFrames && !scheduled) {
+                    scheduled = true
+                    launch {
+                        delay(MEDIA_POLL_MS)
+                        incoming.send(wakeup)
+                    }
                 }
             }
         }
@@ -2109,24 +2139,41 @@ class RemoteSessionController(
         val plain = ctx.unprotectRtp(wire) ?: return
         // 统计接收到的视频负载字节数（扣除 20 字节 RTP 头）。
         if (plain.size > 20) bytesCounter.addAndGet((plain.size - 20).toLong())
-        val frames = assembler.push(plain)
-        if (assembler.consumePacketLossFlag()) requestKeyframeThrottled()
-        for (frame in frames) {
+        processVideoFrames(assembler, assembler.push(plain))
+    }
+
+    private suspend fun processVideoFrames(assembler: RtpVideoAssembler, frames: List<AssembledVideoFrame>) {
+        val lost = assembler.consumePacketLossFlag()
+        for (nack in assembler.consumeNacks()) {
+            val plain = RemoteProtocol.buildNackRtcp(nack.base, nack.mask)
+            val protected = feedbackSrtp?.protectRtcp(plain) ?: continue
+            sendMediaPacket(protected)
+        }
+        var gotKeyframe = false
+        frames.forEach { frame ->
             framesCounter.incrementAndGet()
-            // 切屏请求发出后先等控制端给出边界，编码切换也必须从该边界后的关键帧开始。
-            if (extendedDesktop && !displayReady && !needDisplayIdr) continue
-            if (extendedDesktop && needDisplayIdr) {
-                val signedDelta = (frame.timestamp - displayBoundary.toLong()).toInt()
-                if (!frame.keyframe || signedDelta < 0) continue
-                needDisplayIdr = false
+            val ack = synchronized(videoLock) {
+                // 切屏请求发出后先等控制端给出边界，编码切换也必须从该边界后的关键帧开始。
+                if (extendedDesktop && !displayReady && !needDisplayIdr) return@forEach
+                if (extendedDesktop && needDisplayIdr) {
+                    val signedDelta = (frame.timestamp - displayBoundary.toLong()).toInt()
+                    if (!frame.keyframe || signedDelta < 0) return@forEach
+                    needDisplayIdr = false
+                }
+                decoder?.decode(frame)
+                if (frame.keyframe) gotKeyframe = true
+                if (extendedDesktop && !displayReady) {
+                    displayReady = true
+                    displayBoundary
+                } else null
             }
-            decoder?.decode(frame)
-            // 解码器输出格式可能随首帧或码流变化更新，实时同步到 UI 状态用于纵横比与坐标映射。
             syncVideoSizeFromDecoder()
-            if (extendedDesktop && !displayReady && !needDisplayIdr) {
-                displayReady = true
-                sendControl(RemoteProtocol.buildDisplayAck(displayBoundary))
-            }
+            if (ack != null) sendControl(RemoteProtocol.buildDisplayAck(ack))
+        }
+        // 同批的有效关键帧若已恢复参考链就无需再请求；后续又损坏时仍须重试。
+        if (lost && (!gotKeyframe || assembler.needsKeyframe)) {
+            decoder?.onVideoLoss()
+            requestKeyframeThrottled()
         }
     }
 
@@ -2157,9 +2204,12 @@ class RemoteSessionController(
     }
 
     private suspend fun requestKeyframeThrottled() {
-        val now = System.nanoTime()
-        if (now - lastPliNanos < 100_000_000L) return
-        lastPliNanos = now
+        // 丢包检测与首帧超时在两个协程上触发，合用同一份 100ms 请求预算。
+        synchronized(stateLock) {
+            val now = System.nanoTime()
+            if (lastPliNanos != 0L && now - lastPliNanos < 100_000_000L) return
+            lastPliNanos = now
+        }
         val ctx = feedbackSrtp ?: return
         val protected = ctx.protectRtcp(RemoteProtocol.buildPliRtcp()) ?: return
         sendMediaPacket(protected)

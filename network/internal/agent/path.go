@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/binary"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -28,6 +29,7 @@ type call struct {
 	localUp, remoteUp               bool
 	staticPort                      bool
 	outgoing                        [4]chan []byte
+	mediaReady                      atomic.Bool
 	started                         chan struct{}
 	relay                           [4]*websocket.Conn
 }
@@ -62,6 +64,10 @@ func (c *call) deliver(k byte, data []byte) {
 	c.a.io.Deliver(c.invite.SID, k, data)
 }
 func (c *call) enqueue(k byte, data []byte) {
+	// 读取匿名管道与协商在不同协程，媒体队列须等路径确定后才可用。
+	if k == p.Media && !c.mediaReady.Load() {
+		return
+	}
 	select {
 	case c.outgoing[k] <- data:
 	default:
@@ -253,6 +259,9 @@ func (a *Client) activate(c *call) {
 	c.active = true
 	route := "relay"
 	if c.commit.Direct {
+		// 冷启动时 SCTP 需要几个往返来放大发送窗口。为直连预留约 885 KiB
+		// 的满尺寸媒体分片，吸收大关键帧突发；中继仍使用原来的 256 个槽位。
+		c.outgoing[p.Media] = make(chan []byte, 768)
 		if c.staticPort || c.link != nil && c.link.staticPort.Load() {
 			route = "direct_port"
 		} else {
@@ -260,6 +269,7 @@ func (a *Client) activate(c *call) {
 		}
 		c.link.start()
 	}
+	c.mediaReady.Store(true)
 	// 双方在内层 TLS 中再次核对同一份邀请、能力和唯一提交结果。
 	binding := p.Hash([]byte(c.invite.Hash() + c.ready.Hash() + c.commit.Hash()))
 	platform := c.ready.Platform

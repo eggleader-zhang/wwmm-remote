@@ -513,6 +513,20 @@ object RemoteProtocol {
         return out
     }
 
+    /** 与桌面端的通用 NACK 一致。首个缺包用 PID，后续 16 个序号用位图表示。 */
+    fun buildNackRtcp(baseSequence: Int, mask: Int): ByteArray {
+        require(baseSequence in 0..0xffff && mask in 0..0xffff) { "无效的重传序号或位图" }
+        val out = ByteArray(16)
+        out[0] = 0x81.toByte()
+        out[1] = 205.toByte()
+        writeU16Be(out, 2, 3)
+        writeU32Be(out, 4, ProtocolConstants.VIEWER_SSRC)
+        writeU32Be(out, 8, ProtocolConstants.VIDEO_SSRC)
+        writeU16Be(out, 12, baseSequence)
+        writeU16Be(out, 14, mask)
+        return out
+    }
+
     fun buildReceiverReport(seqHighest: Int, fractionLost: Int, jitter: Int): ByteArray {
         val out = ByteArray(32)
         out[0] = 0x81.toByte()

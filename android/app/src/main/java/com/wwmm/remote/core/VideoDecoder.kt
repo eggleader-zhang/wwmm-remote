@@ -65,6 +65,7 @@ class VideoDecoder(
     private var vps: ByteArray? = null
     private var closed = false
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val firstFrame = FirstFrameRecovery()
 
     /** 当前是否已创建并启动解码器。 */
     val isConfigured: Boolean
@@ -89,6 +90,10 @@ class VideoDecoder(
             if (codec != null && surface != null) {
                 try {
                     codec.setOutputSurface(surface)
+                    // 热切换保留了解码器的参考帧。新输出面若迟迟没有画面，仍需主动刷新。
+                    val hasReference = !firstFrame.needsKeyframe
+                    firstFrame.restart()
+                    if (hasReference) firstFrame.keyframeQueued()
                     return
                 } catch (_: Throwable) {
                     // 部分设备在解码器运行中拒绝切换输出面，回退到重建路径。
@@ -113,6 +118,7 @@ class VideoDecoder(
     fun decode(annexB: ByteArray, codec: VideoCodec, keyframe: Boolean, timestampUs: Long) {
         synchronized(lock) {
             if (closed || annexB.isEmpty()) return
+            if (!keyframe && (firstFrame.needsKeyframe || requestedCodec != codec)) return
             val configChanged = updateConfigLocked(annexB, codec)
             val codecChanged = requestedCodec != codec
             requestedCodec = codec
@@ -146,6 +152,7 @@ class VideoDecoder(
             val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             try {
                 mc.queueInputBuffer(inputIndex, 0, annexB.size, timestampUs, flags)
+                if (keyframe) firstFrame.keyframeQueued()
             } catch (error: Throwable) {
                 notifyCodecError(codec, error)
                 rebuildLocked(currentSurface)
@@ -159,9 +166,24 @@ class VideoDecoder(
     fun flush() {
         synchronized(lock) {
             if (closed) return
+            firstFrame.restart()
             val mc = mediaCodec ?: return
-            runCatching { mc.flush() }
+            runCatching { mc.flush() }.onFailure { rebuildLocked(currentSurface) }
         }
+    }
+
+    /** 缺片已确定不可恢复时重新等待关键帧，后续依赖帧不能不断推迟下一次请求。 */
+    internal fun onVideoLoss() {
+        synchronized(lock) {
+            if (!closed && !firstFrame.needsKeyframe) flush()
+        }
+    }
+
+    /** 静态桌面可能只送一帧，不能依赖下一次 decode 才取出已完成的首帧。 */
+    internal fun firstFrameRetryDue(): Boolean = synchronized(lock) {
+        if (closed || currentSurface == null || !firstFrame.awaitingOutput) return false
+        if (!firstFrame.needsKeyframe) mediaCodec?.let { drainOutputLocked(it) }
+        firstFrame.requestDue()
     }
 
     override fun close() {
@@ -233,6 +255,7 @@ class VideoDecoder(
 
     /** 销毁并重建解码器，保留缓存配置帧与当前 Surface。 */
     private fun rebuildLocked(surface: Surface?) {
+        firstFrame.restart()
         val old = mediaCodec
         mediaCodec = null
         configuredCodec = null
@@ -302,8 +325,20 @@ class VideoDecoder(
             }
             when {
                 index >= 0 -> {
-                    runCatching { mc.releaseOutputBuffer(index, true) }
-                    rendered = true
+                    // Surface 模式输出的是不透明的图像，不能拿字节数判断能否渲染。
+                    val nonImage = MediaCodec.BUFFER_FLAG_CODEC_CONFIG or MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                    val image = bufferInfo.flags and nonImage == 0
+                    try {
+                        mc.releaseOutputBuffer(index, image)
+                    } catch (error: Throwable) {
+                        notifyCodecError(configuredCodec ?: requestedCodec, error)
+                        rebuildLocked(currentSurface)
+                        return
+                    }
+                    if (image) {
+                        firstFrame.frameRendered()
+                        rendered = true
+                    }
                 }
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val output = runCatching { mc.outputFormat }.getOrNull()

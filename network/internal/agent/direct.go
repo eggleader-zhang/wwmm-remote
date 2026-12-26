@@ -584,16 +584,62 @@ func (d *directLink) generate(offer string) {
 	}
 	d.call.report(op, s)
 }
+
+// 媒体的在途字节包含已发送但尚未确认的分片。按 36 Mbps 的关键帧发送节奏，
+// 约 15 ms 就能填满 64 KiB。为直连媒体留出约 58 ms，不改变控制和文件通道的预算。
+const directMediaWindow = 256 << 10
+
+type mediaDataChannel interface {
+	BufferedAmount() uint64
+	SetBufferedAmountLowThreshold(uint64)
+	OnBufferedAmountLow(func())
+	Send([]byte) error
+}
+
+// 仅暂停媒体发送协程，不阻塞共用管道的读取。积压时保留手头的分片，
+// 等到低水位再继续，不把未发送的关键帧分片当成发送成功。
+func directMediaSender(ctx context.Context, dc mediaDataChannel) func([]byte) error {
+	drained := make(chan struct{}, 1)
+	dc.SetBufferedAmountLowThreshold(directMediaWindow * 3 / 4)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case drained <- struct{}{}:
+		default:
+		}
+	})
+	return func(b []byte) error {
+		if dc.BufferedAmount() > directMediaWindow {
+			// 回调只在跨越阈值时触发。定时复查可避免通知滞后或丢失导致假超时。
+			check := time.NewTicker(25 * time.Millisecond)
+			defer check.Stop()
+			until := time.Now().Add(5 * time.Second)
+			for dc.BufferedAmount() > directMediaWindow {
+				if time.Now().After(until) {
+					return errors.New("直连媒体发送超时")
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-check.C:
+				case <-drained:
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return dc.Send(b)
+	}
+}
+
 func (d *directLink) start() {
-	for k := p.Control; k <= p.Media; k++ {
-		index, dc := k, d.dc[k]
-		go d.call.pump(index, func(b []byte) error {
+	go d.call.pump(p.Media, directMediaSender(d.call.ctx, d.dc[p.Media]))
+	for k := p.Control; k <= p.Data; k++ {
+		dc := d.dc[k]
+		go d.call.pump(k, func(b []byte) error {
 			// 文件通道与媒体共享 SCTP 的发送窗口，限制排队以保留控制带宽。
 			until := time.Now().Add(5 * time.Second)
 			for dc.BufferedAmount() > 65536 {
-				if index == p.Media {
-					return nil
-				}
 				if time.Now().After(until) {
 					return errors.New("直连发送超时")
 				}
