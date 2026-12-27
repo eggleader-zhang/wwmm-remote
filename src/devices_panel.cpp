@@ -296,12 +296,15 @@ class ViewModeTrack final : public QFrame {
   public:
     explicit ViewModeTrack(QWidget *parent) : QFrame(parent)
     {
-        setFixedHeight(32);
+        // 固定轨道尺寸，避免窄窗下布局器挤压内部两个按钮导致重叠。
+        setFrameShape(QFrame::NoFrame);
+        setLineWidth(0);
+        setFixedSize(94, 30);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     }
 
-    QSize sizeHint() const override { return {106, 32}; }
-    QSize minimumSizeHint() const override { return {106, 32}; }
+    QSize sizeHint() const override { return {94, 30}; }
+    QSize minimumSizeHint() const override { return {94, 30}; }
 
   protected:
     void paintEvent(QPaintEvent *) override
@@ -330,8 +333,8 @@ class ViewSegmentButton final : public QPushButton {
     ViewSegmentButton(Icon icon, const QString &text, QWidget *parent)
         : QPushButton(text, parent), icon_(icon)
     {
-        setFixedHeight(28);
-        setFixedWidth(50);
+        // 与 94 × 30 轨道匹配：2 + 44 + 2 + 44 + 2 = 94，2 + 26 + 2 = 30。
+        setFixedSize(44, 26);
         setAutoDefault(false);
         setCheckable(true);
         setAttribute(Qt::WA_Hover);
@@ -353,19 +356,28 @@ class ViewSegmentButton final : public QPushButton {
         }
         const QColor color(isEnabled() ? (isChecked() ? theme.accent : theme.text) : theme.disabled);
         auto font = this->font();
-        font.setPixelSize(11);
+        // 无中文字体回退时适当收紧字号，确保图标与两字文案始终居中且不裁切。
+        int pixelSize = 11;
+        int textWidth = 0;
+        while (pixelSize >= 9) {
+            font.setPixelSize(pixelSize);
+            textWidth = QFontMetrics(font).horizontalAdvance(text());
+            if (13 + textWidth <= width() - 2)
+                break;
+            --pixelSize;
+        }
         font.setWeight(isChecked() ? QFont::DemiBold : QFont::Normal);
         painter.setFont(font);
         painter.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
-        const auto metrics = QFontMetrics(font);
-        const int textWidth = metrics.horizontalAdvance(text());
-        const int totalWidth = 12 + 3 + textWidth;
-        const int startX = (width() - totalWidth) / 2;
-        const QPointF center(startX + 6, height() / 2.0);
+        const int iconWidth = 11;
+        const int gap = 2;
+        const int totalWidth = iconWidth + gap + textWidth;
+        const int startX = qMax(0, (width() - totalWidth) / 2);
+        const QPointF center(startX + iconWidth / 2.0, height() / 2.0);
         if (icon_ == Icon::Cards) {
-            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() - 5, 11, 4), 1.2, 1.2);
-            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() + 1, 11, 4), 1.2, 1.2);
+            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() - 5, iconWidth, 4), 1.2, 1.2);
+            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() + 1, iconWidth, 4), 1.2, 1.2);
         } else {
             for (const qreal y : {-4.0, 0.0, 4.0}) {
                 painter.drawPoint(QPointF(center.x() - 5, center.y() + y));
@@ -373,7 +385,9 @@ class ViewSegmentButton final : public QPushButton {
             }
         }
         painter.setPen(color);
-        painter.drawText(QRect(startX + 15, 0, textWidth + 2, height()), Qt::AlignVCenter | Qt::AlignLeft, text());
+        const int textLeft = startX + iconWidth + gap;
+        painter.drawText(QRect(textLeft, 0, qMax(0, width() - textLeft), height()),
+                         Qt::AlignVCenter | Qt::AlignLeft, text());
     }
 
     void changeEvent(QEvent *event) override
@@ -933,12 +947,12 @@ class AccountButton final : public QPushButton {
             return {fontMetrics().horizontalAdvance(text()) + 28, 30};
         // 窄窗下限制最大宽度，文字由 paintEvent 按可用宽度右省略。
         const int textWidth = fontMetrics().horizontalAdvance(displayName_);
-        return {qBound(74, textWidth + 48, 150), 30};
+        return {qBound(64, textWidth + 38, 136), 30};
     }
 
     QSize minimumSizeHint() const override
     {
-        return loggedIn_ ? QSize(74, 30) : sizeHint();
+        return loggedIn_ ? QSize(64, 30) : sizeHint();
     }
 
   protected:
@@ -1320,6 +1334,8 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *title = new QLabel(tr("可控制设备"), toolbar_);
     title->setObjectName("panelTitle");
     title->setTextFormat(Qt::PlainText);
+    title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    title->setMinimumWidth(0);
     auto titleFont = title->font();
     titleFont.setPixelSize(14);
     titleFont.setWeight(QFont::DemiBold);
@@ -1384,6 +1400,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     pairMenuButton_->setAccessibleName(tr("配对菜单"));
     pairMenuButton_->setToolTip(tr("生成本机配对码或按地址配对"));
     pairMenuButton_->setFixedHeight(30);
+    pairMenuButton_->setProperty("toolbarCompact", true);
     pairMenuButton_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     pairMenuButton_->setMenu(pairMenu_);
     pairMenuButton_->setCursor(Qt::PointingHandCursor);
@@ -1394,7 +1411,8 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     settingsMenuButton_ = UnifiedDialog::makeRoleButton(toolbar_, tr("设置"), ButtonRole::Ghost, 12);
     settingsMenuButton_->setObjectName("settingsMenuButton");
     settingsMenuButton_->setFixedHeight(30);
-    settingsMenuButton_->setMinimumWidth(44);
+    settingsMenuButton_->setProperty("toolbarCompact", true);
+    settingsMenuButton_->setMinimumWidth(42);
     settingsMenuButton_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     settingsMenuButton_->setCursor(Qt::PointingHandCursor);
     headerLayout_->addWidget(settingsMenuButton_, 0, Qt::AlignVCenter);
@@ -1957,6 +1975,8 @@ void DevicesPanel::refreshTheme()
         QProgressBar#pairCountdownBar::chunk { background: %4; border-radius: 3px; }
         QCheckBox[dialogCheck="true"] { color: %5; }
         QCheckBox[dialogCheck="true"]:disabled { color: %6; }
+        QPushButton[dialogButton][toolbarCompact="true"] { padding: 0 9px; }
+        QPushButton#pairMenuButton::menu-indicator { image: none; width: 0px; }
     )").arg(c.surface, c.border, c.divider, c.accent, c.text, c.disabled);
     setStyleSheet(panelStyle);
     const auto menuStyle = QStringLiteral(R"(
@@ -1980,11 +2000,30 @@ void DevicesPanel::updateHeaderLayout()
 {
     if (!headerLayout_)
         return;
-    const bool narrow = width() < 520;
-    headerLayout_->setContentsMargins(narrow ? 8 : 12, narrow ? 4 : 6, narrow ? 8 : 12, narrow ? 4 : 6);
-    headerLayout_->setSpacing(narrow ? 4 : 8);
+    const int panelWidth = width();
+    const bool compact = panelWidth < 460;
+    const bool narrow = panelWidth < 520;
+    if (compact) {
+        headerLayout_->setContentsMargins(6, 4, 6, 4);
+        headerLayout_->setSpacing(3);
+    } else if (narrow) {
+        headerLayout_->setContentsMargins(8, 4, 8, 4);
+        headerLayout_->setSpacing(4);
+    } else {
+        headerLayout_->setContentsMargins(12, 6, 12, 6);
+        headerLayout_->setSpacing(8);
+    }
     if (sourceBadge_)
         sourceBadge_->setVisible(!narrow);
+    if (auto *title = findChild<QLabel *>("panelTitle")) {
+        const int pixelSize = panelWidth < 450 ? 13 : 14;
+        auto font = title->font();
+        if (font.pixelSize() != pixelSize) {
+            font.setPixelSize(pixelSize);
+            title->setFont(font);
+            headerLayout_->invalidate();
+        }
+    }
 }
 
 void DevicesPanel::resizeEvent(QResizeEvent *event)

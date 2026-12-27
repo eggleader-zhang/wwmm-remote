@@ -10,6 +10,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QDialog>
+#include <QFont>
 #include <QFrame>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -841,6 +842,15 @@ private slots:
             }
         }
         QVERIFY(sawAccountButton);
+        auto *cardViewButton = panel.findChild<QPushButton *>("cardViewButton");
+        auto *listViewButton = panel.findChild<QPushButton *>("listViewButton");
+        QVERIFY(cardViewButton && listViewButton && cardViewButton->isVisible() && listViewButton->isVisible());
+        const QRect cardViewRect(cardViewButton->mapTo(&panel, QPoint()), cardViewButton->size());
+        const QRect listViewRect(listViewButton->mapTo(&panel, QPoint()), listViewButton->size());
+        QVERIFY2(cardViewRect.right() < listViewRect.left(),
+                 qPrintable(QStringLiteral("卡片与列表按钮重叠：%1 / %2")
+                                .arg(cardViewRect.right())
+                                .arg(listViewRect.left())));
         auto *pairMenuButton = panel.findChild<QPushButton *>("pairMenuButton");
         auto *settingsButton = panel.findChild<QPushButton *>("settingsMenuButton");
         QVERIFY(pairMenuButton && pairMenuButton->isVisible());
@@ -854,6 +864,56 @@ private slots:
         QCOMPARE(panel.size(), QSize(420, 260));
         auto *footerRight = panel.findChild<QLabel *>("accountFooterRight");
         QVERIFY(footerRight && footerRight->text().contains(QStringLiteral("同机已自动去重")));
+
+        // 模拟 Windows 宽字体回退场景：临时放大 30% 后重新布局并复核顶栏零重叠、零越界。
+        {
+            const QFont originalFont = panel.font();
+            QFont wideFont = originalFont;
+            if (wideFont.pixelSize() > 0)
+                wideFont.setPixelSize(qMax(wideFont.pixelSize() + 1, qRound(wideFont.pixelSize() * 1.3)));
+            else if (wideFont.pointSizeF() > 0)
+                wideFont.setPointSizeF(wideFont.pointSizeF() * 1.3);
+            else
+                wideFont.setPointSizeF(13.0);
+            panel.setFont(wideFont);
+            if (auto *layout = toolbar->layout()) {
+                layout->invalidate();
+                layout->activate();
+            }
+            QCoreApplication::processEvents();
+            QCOMPARE(panel.size(), QSize(420, 260));
+            bool sawWideAccountButton = false;
+            const auto wideButtons = toolbar->findChildren<QPushButton *>();
+            for (auto *button : wideButtons) {
+                if (!button->isVisible())
+                    continue;
+                if (button == accountButton)
+                    sawWideAccountButton = true;
+                const QRect rect(button->mapTo(&panel, QPoint()), button->size());
+                QVERIFY2(panel.rect().contains(rect),
+                         qPrintable(QStringLiteral("宽字体越界：") + button->objectName()));
+                for (auto *other : wideButtons) {
+                    if (other == button || !other->isVisible())
+                        continue;
+                    const QRect otherRect(other->mapTo(&panel, QPoint()), other->size());
+                    QVERIFY2(!rect.intersects(otherRect),
+                             qPrintable(QStringLiteral("宽字体重叠：") + button->objectName() +
+                                        QStringLiteral(" 与 ") + other->objectName()));
+                }
+            }
+            QVERIFY(sawWideAccountButton);
+            const QRect wideCardRect(cardViewButton->mapTo(&panel, QPoint()), cardViewButton->size());
+            const QRect wideListRect(listViewButton->mapTo(&panel, QPoint()), listViewButton->size());
+            QVERIFY2(wideCardRect.right() < wideListRect.left(),
+                     qPrintable(QStringLiteral("宽字体下卡片与列表按钮重叠")));
+            panel.setFont(originalFont);
+            if (auto *layout = toolbar->layout()) {
+                layout->invalidate();
+                layout->activate();
+            }
+            QCoreApplication::processEvents();
+            QCOMPARE(panel.size(), QSize(420, 260));
+        }
 
         // 切换到一次性动态密码模式，验证账号菜单中的快捷卡与连接策略切换。
         profile = a.store.accountProfile();
