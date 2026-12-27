@@ -76,6 +76,9 @@ constexpr int pairedRole = Qt::UserRole + 5;
 constexpr int connectionRole = Qt::UserRole + 6;
 constexpr int manualAddressRole = Qt::UserRole + 7;
 constexpr int accountBadgeRole = Qt::UserRole + 8;
+constexpr int canViewRole = Qt::UserRole + 9;
+constexpr int canControlRole = Qt::UserRole + 10;
+constexpr int pairableRole = Qt::UserRole + 11;
 constexpr int pairCodeLength = 8;
 constexpr int pairCodeLifetime = 120;
 constexpr auto directPairingSetting = "pairing/allowDirectAccess";
@@ -91,10 +94,16 @@ QAction *addMenuAction(QMenu *menu, const QString &text)
 void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 {
     auto *menu = settings->addMenu(QObject::tr("虚拟显示器"));
+    menu->setObjectName("virtualDisplayMenu");
     menu->menuAction()->setMenuRole(QAction::NoRole);
     auto *modes = new QActionGroup(menu);
     const auto addMode = [menu, modes](const QString &text, VirtualDisplayMode mode) {
         auto *action = addMenuAction(menu, text);
+        switch (mode) {
+        case VirtualDisplayMode::AutoWhenEmpty: action->setObjectName("virtualDisplayModeAuto"); break;
+        case VirtualDisplayMode::AlwaysOnShare: action->setObjectName("virtualDisplayModeAlways"); break;
+        case VirtualDisplayMode::Disabled: action->setObjectName("virtualDisplayModeDisabled"); break;
+        }
         action->setCheckable(true);
         action->setData(int(mode));
         modes->addAction(action);
@@ -114,6 +123,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
                      [](const QAction *action) { setVirtualDisplayMode(VirtualDisplayMode(action->data().toInt())); });
 
     auto *resolution = menu->addMenu(QObject::tr("虚拟屏分辨率"));
+    resolution->setObjectName("virtualDisplayResolutionMenu");
     resolution->menuAction()->setMenuRole(QAction::NoRole);
     auto *sizes = new QActionGroup(resolution);
     const auto addSize = [resolution, sizes](QSize size) {
@@ -158,6 +168,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 
     menu->addSeparator()->setMenuRole(QAction::NoRole);
     auto *status = addMenuAction(menu, QString{});
+    status->setObjectName("virtualDisplayStatus");
     status->setEnabled(false);
     const auto refreshStatus = [status] {
         status->setText(QObject::tr("状态：%1").arg(virtualDisplayDriverStatus().detail));
@@ -202,6 +213,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
 #else
     auto *clamshell = addMenuAction(menu, QObject::tr("接通电源时合盖保持运行"));
 #endif
+    clamshell->setObjectName("clamshellKeepAwake");
     clamshell->setCheckable(true);
     QObject::connect(menu, &QMenu::aboutToShow, clamshell,
                      [clamshell] { clamshell->setChecked(isClamshellKeepAwakeEnabled()); });
@@ -279,31 +291,51 @@ bool darkPalette(const QPalette &palette)
     return qGray(palette.color(QPalette::Window).rgb()) < 128;
 }
 
-class ToolbarButton final : public QPushButton {
+// 统一分段轨道：卡片/列表视图切换放在同一圆角容器内。
+class ViewModeTrack final : public QFrame {
   public:
-    enum class Icon { Cards, List, Add, Text };
-
-    ToolbarButton(Icon icon, QWidget *parent) : QPushButton(parent), icon_(icon)
+    explicit ViewModeTrack(QWidget *parent) : QFrame(parent)
     {
-        setFixedHeight(30);
-        if (icon_ != Icon::Text)
-            setFixedWidth(32);
-        else
-            setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        setFixedHeight(32);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
+
+    QSize sizeHint() const override { return {106, 32}; }
+    QSize minimumSizeHint() const override { return {106, 32}; }
+
+  protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const auto &theme = uiTheme(darkPalette(palette()));
+        const QRectF area = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        painter.setPen(QPen(QColor(theme.border), 1));
+        painter.setBrush(QColor(theme.button));
+        painter.drawRoundedRect(area, 8, 8);
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QFrame::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)
+            update();
+    }
+};
+
+class ViewSegmentButton final : public QPushButton {
+  public:
+    enum class Icon { Cards, List };
+
+    ViewSegmentButton(Icon icon, const QString &text, QWidget *parent)
+        : QPushButton(text, parent), icon_(icon)
+    {
+        setFixedHeight(28);
+        setFixedWidth(50);
         setAutoDefault(false);
+        setCheckable(true);
         setAttribute(Qt::WA_Hover);
         setCursor(Qt::PointingHandCursor);
-    }
-
-    QSize sizeHint() const override
-    {
-        return {icon_ == Icon::Text ? fontMetrics().horizontalAdvance(text()) + 20 : 32, 30};
-    }
-
-    QSize minimumSizeHint() const override
-    {
-        // 窄窗中优先收紧文字按钮的留白，Windows 工具栏还需同时容纳设置和关于。
-        return icon_ == Icon::Text ? QSize(fontMetrics().horizontalAdvance(text()) + 8, 30) : sizeHint();
     }
 
   protected:
@@ -312,40 +344,44 @@ class ToolbarButton final : public QPushButton {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const auto &theme = uiTheme(darkPalette(palette()));
-        const bool highlighted = isChecked() || isDown();
-        if (highlighted || underMouse() || hasFocus()) {
-            const QColor fill(isDown() ? theme.pressed : highlighted ? theme.selected : theme.hover);
-            painter.setBrush(isEnabled() ? QBrush(fill) : Qt::NoBrush);
-            painter.setPen(hasFocus() ? QPen(QColor(theme.accent)) : QPen(Qt::NoPen));
-            painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+        const QRectF area = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        if (isChecked() || isDown() || underMouse() || hasFocus()) {
+            const QColor fill(isDown() ? theme.pressed : isChecked() ? theme.selected : theme.hover);
+            painter.setPen(hasFocus() ? QPen(QColor(theme.accent)) : Qt::NoPen);
+            painter.setBrush(isEnabled() ? fill : Qt::NoBrush);
+            painter.drawRoundedRect(area, 6, 6);
         }
-        const QColor color(isEnabled() ? theme.text : theme.disabled);
-        painter.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QColor color(isEnabled() ? (isChecked() ? theme.accent : theme.text) : theme.disabled);
+        auto font = this->font();
+        font.setPixelSize(11);
+        font.setWeight(isChecked() ? QFont::DemiBold : QFont::Normal);
+        painter.setFont(font);
+        painter.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
-        if (icon_ == Icon::Text) {
-            painter.drawText(rect(), Qt::AlignCenter, text());
-            return;
-        }
-        painter.translate(QRectF(rect()).center());
-        switch (icon_) {
-        case Icon::Cards:
-            painter.drawRoundedRect(QRectF(-7, -6.5, 14, 5), 1.5, 1.5);
-            painter.drawRoundedRect(QRectF(-7, 1.5, 14, 5), 1.5, 1.5);
-            break;
-        case Icon::List:
-            for (const int y : {-5, 0, 5}) {
-                painter.drawPoint(QPointF(-7, y));
-                painter.drawLine(QPointF(-3, y), QPointF(7, y));
+        const auto metrics = QFontMetrics(font);
+        const int textWidth = metrics.horizontalAdvance(text());
+        const int totalWidth = 12 + 3 + textWidth;
+        const int startX = (width() - totalWidth) / 2;
+        const QPointF center(startX + 6, height() / 2.0);
+        if (icon_ == Icon::Cards) {
+            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() - 5, 11, 4), 1.2, 1.2);
+            painter.drawRoundedRect(QRectF(center.x() - 5.5, center.y() + 1, 11, 4), 1.2, 1.2);
+        } else {
+            for (const qreal y : {-4.0, 0.0, 4.0}) {
+                painter.drawPoint(QPointF(center.x() - 5, center.y() + y));
+                painter.drawLine(QPointF(center.x() - 2, center.y() + y), QPointF(center.x() + 5, center.y() + y));
             }
-            break;
-        case Icon::Add:
-            painter.drawLine(QPointF(-6, 0), QPointF(6, 0));
-            if (!isChecked())
-                painter.drawLine(QPointF(0, -6), QPointF(0, 6));
-            break;
-        case Icon::Text:
-            break;
         }
+        painter.setPen(color);
+        painter.drawText(QRect(startX + 15, 0, textWidth + 2, height()), Qt::AlignVCenter | Qt::AlignLeft, text());
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QPushButton::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::EnabledChange)
+            update();
     }
 
   private:
@@ -353,32 +389,43 @@ class ToolbarButton final : public QPushButton {
 };
 
 enum class DeviceConnection { Unavailable, View, Control };
-enum class DeviceButton { NoButton, Power, Gear };
+enum class DeviceButton { NoButton, View, Control, More, Pair };
 
 struct DeviceCardGeometry {
-    QRect card, preview, identity, power, gear;
+    QRect card, preview, identity, view, control, more, pair;
 };
 
-DeviceCardGeometry deviceCardGeometry(const QRect &row, bool compact, bool paired)
+DeviceCardGeometry deviceCardGeometry(const QRect &row, bool compact, bool pairable, bool canView, bool canControl)
 {
     constexpr int previewWidth = 124;
-    constexpr int buttonSize = 32;
+    constexpr int buttonHeight = 28;
     constexpr int inset = 12;
     DeviceCardGeometry geometry;
     geometry.card = row.adjusted(1, 2, -1, -2);
     const auto &card = geometry.card;
     const int left = card.left() + inset + (compact ? 0 : previewWidth);
     const int right = card.x() + card.width() - inset;
-    const int buttonY = compact ? card.y() + (card.height() - buttonSize) / 2 : card.bottom() - buttonSize - 7;
-    if (paired)
-        geometry.gear = {right - buttonSize, buttonY, buttonSize, buttonSize};
+    const int buttonY = compact ? card.y() + (card.height() - buttonHeight) / 2
+                                : card.y() + card.height() - buttonHeight - 8;
+    if (pairable) {
+        geometry.pair = {right - 54, buttonY, 54, buttonHeight};
+    } else if (canView || canControl) {
+        geometry.more = {right - 30, buttonY, 30, buttonHeight};
+        geometry.control = {geometry.more.x() - 6 - 48, buttonY, 48, buttonHeight};
+        if (!compact)
+            geometry.view = {geometry.control.x() - 6 - 48, buttonY, 48, buttonHeight};
+    } else {
+        geometry.more = {right - 30, buttonY, 30, buttonHeight};
+    }
     if (compact) {
-        const int powerX = right - buttonSize - (paired ? buttonSize + 4 : 0);
-        geometry.power = {powerX, buttonY, buttonSize, buttonSize};
-        geometry.identity = {left, card.y(), qMax(0, powerX - left - 6), card.height()};
+        int actionLeft = geometry.more.isNull() ? card.right() : geometry.more.left();
+        if (!geometry.control.isNull())
+            actionLeft = geometry.control.left();
+        if (!geometry.pair.isNull())
+            actionLeft = geometry.pair.left();
+        geometry.identity = {left, card.y(), qMax(0, actionLeft - left - 6), card.height()};
     } else {
         geometry.preview = {card.left(), card.top(), previewWidth, card.height()};
-        geometry.power = {left, buttonY, buttonSize, buttonSize};
         geometry.identity = {left, card.top() + 10, qMax(0, right - left), 28};
     }
     return geometry;
@@ -386,17 +433,14 @@ DeviceCardGeometry deviceCardGeometry(const QRect &row, bool compact, bool paire
 
 DeviceButton deviceButtonAt(const DeviceCardGeometry &geometry, const QPoint &pos)
 {
-    const auto contains = [&pos](const QRect &rect) {
-        if (rect.isEmpty())
-            return false;
-        const auto delta = QPointF(pos) - QRectF(rect).center();
-        const qreal radius = rect.width() / 2.0;
-        return QPointF::dotProduct(delta, delta) <= radius * radius;
-    };
-    if (contains(geometry.power))
-        return DeviceButton::Power;
-    if (contains(geometry.gear))
-        return DeviceButton::Gear;
+    if (!geometry.view.isEmpty() && geometry.view.contains(pos))
+        return DeviceButton::View;
+    if (!geometry.control.isEmpty() && geometry.control.contains(pos))
+        return DeviceButton::Control;
+    if (!geometry.more.isEmpty() && geometry.more.contains(pos))
+        return DeviceButton::More;
+    if (!geometry.pair.isEmpty() && geometry.pair.contains(pos))
+        return DeviceButton::Pair;
     return DeviceButton::NoButton;
 }
 
@@ -435,48 +479,46 @@ void paintSystemIcon(QPainter &painter, const QRect &rect, int os, const QColor 
     painter.restore();
 }
 
-void paintDeviceButton(QPainter &painter, const QRect &rect, DeviceButton button, bool hovered, bool enabled,
-                       bool compact, bool dark)
+enum class ActionButtonStyle { Secondary, Primary, Ghost };
+
+void paintActionButton(QPainter &painter, const QRect &rect, const QString &text, ActionButtonStyle style,
+                       bool hovered, bool enabled, bool dark)
 {
     if (rect.isEmpty())
         return;
+    const auto &theme = uiTheme(dark);
     painter.save();
-    painter.setPen(Qt::NoPen);
-    if (hovered && enabled) {
-        painter.setBrush(QColor(dark ? "#385582" : "#CADBF0"));
-        painter.drawEllipse(QRectF(rect));
+    painter.setRenderHint(QPainter::Antialiasing);
+    const QRectF area = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5);
+    QColor fill, border, color;
+    switch (style) {
+    case ActionButtonStyle::Primary:
+        fill = enabled ? QColor(hovered ? (dark ? "#2758B9" : "#194BAE") : theme.primary)
+                       : QColor(theme.divider);
+        border = fill;
+        color = enabled ? QColor("#FFFFFF") : QColor(theme.disabled);
+        break;
+    case ActionButtonStyle::Secondary:
+        fill = enabled ? QColor(hovered ? theme.ghostHover : theme.surface) : QColor(theme.divider);
+        border = enabled ? QColor(theme.border) : QColor(theme.divider);
+        color = enabled ? QColor(theme.text) : QColor(theme.disabled);
+        break;
+    case ActionButtonStyle::Ghost:
+    default:
+        fill = hovered && enabled ? QColor(theme.ghostHover) : QColor(Qt::transparent);
+        border = QColor(Qt::transparent);
+        color = enabled ? QColor(theme.secondary) : QColor(theme.disabled);
+        break;
     }
-    painter.translate(QRectF(rect).center());
-    if (compact)
-        painter.scale(0.85, 0.85);
-    const auto color = !enabled ? QColor(dark ? "#8691A3" : "#788596")
-                       : button == DeviceButton::Power ? QColor(dark ? "#AACBFF" : "#235BB9")
-                                                       : QColor(dark ? "#C9D8EF" : "#445977");
-    painter.setPen(QPen(color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.setBrush(Qt::NoBrush);
-    if (button == DeviceButton::Power) {
-        painter.drawArc(QRectF(-8, -8, 16, 16), 128 * 16, 284 * 16);
-        painter.drawLine(QPointF(0, -10), QPointF(0, -2));
-    } else {
-        static const QPainterPath gear = [] {
-            QPainterPath path;
-            constexpr std::array radii{6.3, 8.5, 8.5, 6.3};
-            for (int tooth = 0; tooth < 8; ++tooth) {
-                for (std::size_t edge = 0; edge < radii.size(); ++edge) {
-                    const auto angle = qDegreesToRadians(45.0 * tooth - 22.5 + 11.25 * double(edge));
-                    const QPointF point(radii[edge] * qCos(angle), radii[edge] * qSin(angle));
-                    if (!tooth && !edge)
-                        path.moveTo(point);
-                    else
-                        path.lineTo(point);
-                }
-            }
-            path.closeSubpath();
-            return path;
-        }();
-        painter.drawPath(gear);
-        painter.drawEllipse(QPointF{}, 2.8, 2.8);
-    }
+    painter.setPen(QPen(border, 1));
+    painter.setBrush(fill);
+    painter.drawRoundedRect(area, 7, 7);
+    auto font = painter.font();
+    font.setPixelSize(text == QStringLiteral("⋯") ? 14 : 11);
+    font.setWeight(style == ActionButtonStyle::Primary ? QFont::DemiBold : QFont::Normal);
+    painter.setFont(font);
+    painter.setPen(color);
+    painter.drawText(rect, Qt::AlignCenter, text);
     painter.restore();
 }
 
@@ -485,11 +527,13 @@ class DeviceDelegate final : public QStyledItemDelegate {
     using QStyledItemDelegate::QStyledItemDelegate;
 
     void setCompact(bool compact) { compact_ = compact; }
+    bool compact() const { return compact_; }
     void setHoverPosition(const QPoint &position) { hoverPosition_ = position; }
 
     DeviceCardGeometry geometry(const QRect &row, const QModelIndex &index) const
     {
-        return deviceCardGeometry(row, compact_, index.data(pairedRole).toBool());
+        return deviceCardGeometry(row, compact_, index.data(pairableRole).toBool(),
+                                   index.data(canViewRole).toBool(), index.data(canControlRole).toBool());
     }
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
@@ -539,9 +583,27 @@ class DeviceDelegate final : public QStyledItemDelegate {
         }
         paintIdentity(*painter, layout.identity, opt, index, os, dark, dot);
         const auto hovered = deviceButtonAt(layout, hoverPosition_);
-        paintDeviceButton(*painter, layout.power, DeviceButton::Power, hovered == DeviceButton::Power,
-                          index.data(connectionRole).toInt() != int(DeviceConnection::Unavailable), compact_, dark);
-        paintDeviceButton(*painter, layout.gear, DeviceButton::Gear, hovered == DeviceButton::Gear, true, compact_, dark);
+        const bool canView = index.data(canViewRole).toBool();
+        const bool canControl = index.data(canControlRole).toBool();
+        if (!layout.pair.isEmpty()) {
+            paintActionButton(*painter, layout.pair, DevicesPanel::tr("配对"), ActionButtonStyle::Secondary,
+                              hovered == DeviceButton::Pair, true, dark);
+        } else {
+            if (!layout.view.isEmpty()) {
+                paintActionButton(*painter, layout.view, DevicesPanel::tr("查看"), ActionButtonStyle::Secondary,
+                                  hovered == DeviceButton::View, canView, dark);
+            }
+            if (!layout.control.isEmpty()) {
+                const auto label = compact_ && !canControl ? DevicesPanel::tr("查看") : DevicesPanel::tr("控制");
+                paintActionButton(*painter, layout.control, label, ActionButtonStyle::Primary,
+                                  hovered == DeviceButton::Control, compact_ ? (canView || canControl) : canControl,
+                                  dark);
+            }
+            if (!layout.more.isEmpty()) {
+                paintActionButton(*painter, layout.more, QStringLiteral("⋯"), ActionButtonStyle::Ghost,
+                                  hovered == DeviceButton::More, true, dark);
+            }
+        }
         painter->restore();
         painter->setPen(border);
         painter->setBrush(Qt::NoBrush);
@@ -555,13 +617,18 @@ class DeviceDelegate final : public QStyledItemDelegate {
         if (event && view && event->type() == QEvent::ToolTip) {
             const auto layout = geometry(option.rect, index);
             const auto button = deviceButtonAt(layout, event->pos());
-            const auto connection = DeviceConnection(index.data(connectionRole).toInt());
-            if (button == DeviceButton::Gear || (button == DeviceButton::Power && connection != DeviceConnection::Unavailable)) {
-                const bool gear = button == DeviceButton::Gear;
-                const auto tip = gear ? DevicesPanel::tr("设备操作")
-                                      : connection == DeviceConnection::Control ? DevicesPanel::tr("连接并控制")
-                                                                                : DevicesPanel::tr("连接并查看");
-                QToolTip::showText(event->globalPos(), tip, view->viewport(), gear ? layout.gear : layout.power);
+            QRect rect;
+            QString tip;
+            switch (button) {
+            case DeviceButton::More: rect = layout.more; tip = DevicesPanel::tr("设备操作"); break;
+            case DeviceButton::View: rect = layout.view; tip = DevicesPanel::tr("连接并查看"); break;
+            case DeviceButton::Control: rect = layout.control; tip = DevicesPanel::tr("连接并控制"); break;
+            case DeviceButton::Pair: rect = layout.pair; tip = DevicesPanel::tr("配对设备"); break;
+            case DeviceButton::NoButton:
+            default: break;
+            }
+            if (!rect.isEmpty() && !tip.isEmpty()) {
+                QToolTip::showText(event->globalPos(), tip, view->viewport(), rect);
                 return true;
             }
         }
@@ -883,22 +950,19 @@ class AccountButton final : public QPushButton {
         const bool hovered = underMouse() && isEnabled();
         const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
         if (!loggedIn_) {
-            const auto fill = !isEnabled() ? QColor(dark ? "#31425C" : "#D5DFEC")
-                               : isDown() ? QColor(dark ? "#2B5AA8" : "#184283")
-                               : hovered ? QColor(dark ? "#2758B9" : "#194BAE")
-                                         : QColor(dark ? "#3163CA" : "#205BCD");
-            painter.setPen(Qt::NoPen);
+            const auto &theme = uiTheme(dark);
+            const QColor fill = !isEnabled() ? QColor(theme.divider)
+                              : isDown() ? QColor(theme.pressed)
+                              : hovered ? QColor(theme.ghostHover)
+                                        : QColor(theme.surface);
+            const QColor border = hasFocus() ? QColor(theme.accent) : QColor(theme.border);
+            painter.setPen(QPen(border, 1));
             painter.setBrush(fill);
             painter.drawRoundedRect(card, 7, 7);
-            if (hasFocus()) {
-                painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(QColor(dark ? "#AACBFF" : "#FFFFFF"), 1.4));
-                painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
-            }
             auto font = this->font();
-            font.setWeight(QFont::DemiBold);
+            font.setWeight(QFont::Normal);
             painter.setFont(font);
-            painter.setPen(QColor(isEnabled() ? "#FFFFFF" : (dark ? "#93A5C0" : "#627087")));
+            painter.setPen(QColor(isEnabled() ? theme.text : theme.disabled));
             painter.drawText(rect(), Qt::AlignCenter, text());
             return;
         }
@@ -949,9 +1013,10 @@ class AccountButton final : public QPushButton {
 
 class DeviceList final : public QListWidget {
   public:
-    DeviceList(QWidget *parent, QMenu *menu, std::function<void()> requestConnection)
+    DeviceList(QWidget *parent, QMenu *menu, std::function<void(bool)> requestConnection,
+               std::function<void()> requestPair)
         : QListWidget(parent), delegate_(new DeviceDelegate(this)), menu_(menu),
-          requestConnection_(std::move(requestConnection))
+          requestConnection_(std::move(requestConnection)), requestPair_(std::move(requestPair))
     {
         setItemDelegate(delegate_);
         setUniformItemSizes(true);
@@ -1012,11 +1077,17 @@ class DeviceList final : public QListWidget {
             const auto pos = event->position().toPoint();
             if (index.isValid() && index == currentIndex() && index == indexAt(pos) &&
                 pressed == buttonAt(index, pos)) {
-                if (pressed == DeviceButton::Power) {
-                    requestConnection_();
-                } else {
-                    const auto gear = delegate_->geometry(visualRect(index), index).gear;
-                    const QPoint anchor(gear.right() + 1 - menu_->sizeHint().width(), gear.bottom() + 2);
+                if (pressed == DeviceButton::View) {
+                    requestConnection_(false);
+                } else if (pressed == DeviceButton::Control) {
+                    const bool canControl = index.data(canControlRole).toBool();
+                    if (canControl || delegate_->compact())
+                        requestConnection_(canControl);
+                } else if (pressed == DeviceButton::Pair) {
+                    requestPair_();
+                } else if (pressed == DeviceButton::More) {
+                    const auto more = delegate_->geometry(visualRect(index), index).more;
+                    const QPoint anchor(more.right() + 1 - menu_->sizeHint().width(), more.bottom() + 2);
                     menu_->popup(viewport()->mapToGlobal(anchor));
                 }
             }
@@ -1065,7 +1136,8 @@ class DeviceList final : public QListWidget {
 
     DeviceDelegate *delegate_;
     QMenu *menu_;
-    std::function<void()> requestConnection_;
+    std::function<void(bool)> requestConnection_;
+    std::function<void()> requestPair_;
     QPersistentModelIndex pressedIndex_;
     DeviceButton pressedButton_ = DeviceButton::NoButton;
 };
@@ -1205,13 +1277,12 @@ QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMen
         pairing->setParent(panel);
         layout->addWidget(panel);
         if (menuBar) {
-            for (auto *menu : {panel->settingsMenu(), panel->aboutMenu()}) {
-                const QPointer<QAction> action(menuBar->addMenu(menu));
-                QObject::connect(panel, &QObject::destroyed, menuBar, [menuBar, action] {
-                    if (menuBar && action)
-                        menuBar->removeAction(action);
-                });
-            }
+            auto *menu = panel->settingsMenu();
+            const QPointer<QAction> action(menuBar->addMenu(menu));
+            QObject::connect(panel, &QObject::destroyed, menuBar, [menuBar, action] {
+                if (menuBar && action)
+                    menuBar->removeAction(action);
+            });
         }
         loading->hide();
         loading->deleteLater();
@@ -1240,61 +1311,94 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
-    auto *toolbar = new QWidget(this);
-    toolbar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    auto *header = new QHBoxLayout(toolbar);
-    header->setContentsMargins(12, 6, 12, 6);
-    header->setSpacing(8);
-    header->addStretch();
-    layout->addWidget(toolbar);
+    toolbar_ = new QWidget(this);
+    toolbar_->setObjectName("panelToolbar");
+    toolbar_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    headerLayout_ = new QHBoxLayout(toolbar_);
+    headerLayout_->setContentsMargins(12, 6, 12, 6);
+    headerLayout_->setSpacing(8);
+    auto *title = new QLabel(tr("可控制设备"), toolbar_);
+    title->setObjectName("panelTitle");
+    title->setTextFormat(Qt::PlainText);
+    auto titleFont = title->font();
+    titleFont.setPixelSize(14);
+    titleFont.setWeight(QFont::DemiBold);
+    title->setFont(titleFont);
+    headerLayout_->addWidget(title, 0, Qt::AlignVCenter);
+    sourceBadge_ = UnifiedDialog::makeBadge(toolbar_, tr("仅局域网"), Tone::Info);
+    sourceBadge_->setObjectName("sourceStatusBadge");
+    headerLayout_->addWidget(sourceBadge_, 0, Qt::AlignVCenter);
+    headerLayout_->addStretch(1);
+    layout->addWidget(toolbar_);
     divider_ = new QFrame(this);
     divider_->setFixedHeight(1);
     layout->addWidget(divider_);
 
-    auto *viewButtons = new QHBoxLayout;
-    viewButtons->setSpacing(2);
-    auto *viewModes = new QButtonGroup(toolbar);
-    const auto addViewButton = [&](ToolbarButton::Icon icon, const char *name, const QString &description, bool listMode) {
-        auto *button = new ToolbarButton(icon, toolbar);
+    auto *viewTrack = new ViewModeTrack(toolbar_);
+    auto *viewTrackLayout = new QHBoxLayout(viewTrack);
+    viewTrackLayout->setContentsMargins(2, 2, 2, 2);
+    viewTrackLayout->setSpacing(2);
+    auto *viewModes = new QButtonGroup(viewTrack);
+    const auto addViewButton = [&](ViewSegmentButton::Icon icon, const QString &text, const char *name,
+                                   const QString &description, bool listMode) {
+        auto *button = new ViewSegmentButton(icon, text, viewTrack);
         button->setObjectName(QLatin1StringView(name));
         button->setAccessibleName(description);
         button->setToolTip(description);
-        button->setCheckable(true);
         viewModes->addButton(button);
         button->setChecked(compact == listMode);
-        viewButtons->addWidget(button);
+        viewTrackLayout->addWidget(button);
         connect(button, &QPushButton::clicked, this, [this, listMode] {
             list_->setCompact(listMode);
             QSettings().setValue(viewModeSetting, listMode ? QStringLiteral("list") : QStringLiteral("card"));
         });
     };
-    addViewButton(ToolbarButton::Icon::Cards, "cardViewButton", tr("卡片视图"), false);
-    addViewButton(ToolbarButton::Icon::List, "listViewButton", tr("紧凑列表视图"), true);
-    header->addLayout(viewButtons);
-    offer_ = new ToolbarButton(ToolbarButton::Icon::Add, toolbar);
-    offer_->setObjectName("offerCode");
-    offer_->setCheckable(true);
-    header->addWidget(offer_);
+    addViewButton(ViewSegmentButton::Icon::Cards, tr("卡片"), "cardViewButton", tr("卡片视图"), false);
+    addViewButton(ViewSegmentButton::Icon::List, tr("列表"), "listViewButton", tr("紧凑列表视图"), true);
+    headerLayout_->addWidget(viewTrack, 0, Qt::AlignVCenter);
 
     settingsMenu_->setObjectName("settingsMenu");
     settingsMenu_->menuAction()->setMenuRole(QAction::NoRole);
     settingsMenu_->setToolTipsVisible(true);
     aboutMenu_->setObjectName("aboutMenu");
     aboutMenu_->menuAction()->setMenuRole(QAction::NoRole);
-#ifndef Q_OS_MACOS
-    const auto addMenuButton = [&](QMenu *menu, const char *name) {
-        auto *button = new ToolbarButton(ToolbarButton::Icon::Text, toolbar);
-        button->setObjectName(QLatin1StringView(name));
-        button->setText(menu->title());
-        button->setMenu(menu);
-        header->addWidget(button);
-    };
-    addMenuButton(settingsMenu_, "settingsMenuButton");
-    addMenuButton(aboutMenu_, "aboutMenuButton");
-#endif
-    accountButton_ = new AccountButton(toolbar);
+    pairMenu_ = new QMenu(this);
+    pairMenu_->setObjectName("pairMenu");
+    offerAction_ = addMenuAction(pairMenu_, tr("生成本机配对码"));
+    offerAction_->setObjectName("offerCodeAction");
+    offerAction_->setCheckable(true);
+    connect(offerAction_, &QAction::triggered, this, [this](bool) {
+        pendingPeer_.clear();
+        if (pairing_.code().isEmpty()) {
+            const bool controlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
+            const bool allow = !controlled && QSettings().value(directPairingSetting, true).toBool();
+            pairAccess_->setChecked(allow);
+            pairing_.offer(allow);
+        } else {
+            pairing_.cancelOffer();
+        }
+        updateOffer();
+    });
+    pairMenuButton_ = UnifiedDialog::makeRoleButton(toolbar_, tr("+ 配对 ▾"), ButtonRole::Secondary, 12);
+    pairMenuButton_->setObjectName("pairMenuButton");
+    pairMenuButton_->setAccessibleName(tr("配对菜单"));
+    pairMenuButton_->setToolTip(tr("生成本机配对码或按地址配对"));
+    pairMenuButton_->setFixedHeight(30);
+    pairMenuButton_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    pairMenuButton_->setMenu(pairMenu_);
+    pairMenuButton_->setCursor(Qt::PointingHandCursor);
+    headerLayout_->addWidget(pairMenuButton_, 0, Qt::AlignVCenter);
+    accountButton_ = new AccountButton(toolbar_);
     accountButton_->setObjectName("accountButton");
-    header->addWidget(accountButton_);
+    headerLayout_->addWidget(accountButton_, 0, Qt::AlignVCenter);
+    settingsMenuButton_ = UnifiedDialog::makeRoleButton(toolbar_, tr("设置"), ButtonRole::Ghost, 12);
+    settingsMenuButton_->setObjectName("settingsMenuButton");
+    settingsMenuButton_->setFixedHeight(30);
+    settingsMenuButton_->setMinimumWidth(44);
+    settingsMenuButton_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    settingsMenuButton_->setCursor(Qt::PointingHandCursor);
+    headerLayout_->addWidget(settingsMenuButton_, 0, Qt::AlignVCenter);
+    connect(settingsMenuButton_, &QPushButton::clicked, this, [this] { openSettingsCenter(); });
     connect(accountButton_, &QPushButton::clicked, this, [this] {
         if (internet_->loggedIn())
             openAccountMenu(accountButton_, *internet_);
@@ -1304,6 +1408,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 
     addMenuAction(settingsMenu_, localDeviceName())->setEnabled(false);
     auto *receive = addMenuAction(settingsMenu_, tr("允许局域网发现本机"));
+    receive->setObjectName("lanDiscoverySetting");
     receive->setCheckable(true);
     receive->setChecked(probe.receiving());
     connect(receive, &QAction::toggled, &probe, &LanProbe::setReceiving);
@@ -1327,6 +1432,11 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     manualPairAction_->setObjectName("manualPairAction");
     manualPairAction_->setToolTip(tr("通过 IP 地址和配对码连接无法自动发现的设备"));
     connect(manualPairAction_, &QAction::triggered, this, &DevicesPanel::openManualPairDialog);
+    pairMenu_->addAction(manualPairAction_);
+    pairMenu_->addSeparator()->setMenuRole(QAction::NoRole);
+    auto *pairHint = addMenuAction(pairMenu_, tr("登录同一账号的电脑会自动发现，无需手动配对。"));
+    pairHint->setObjectName("pairMenuHint");
+    pairHint->setEnabled(false);
     connect(accountSettings, &QAction::triggered, this, [this] {
         if (internet_->loggedIn())
             openAccountAccessModeDialog(this, *internet_);
@@ -1430,10 +1540,16 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     codeFont.setLetterSpacing(QFont::AbsoluteSpacing, 3);
     localCode_->setFont(codeFont);
     codeRow->addWidget(localCode_, 1);
-    copyCode_ = new QPushButton(tr("复制配对码"), pairCodeCard_);
+    copyCode_ = UnifiedDialog::makeRoleButton(pairCodeCard_, tr("复制配对码"), ButtonRole::Secondary, 12);
     copyCode_->setObjectName("copyPairCode");
+    copyCode_->setFixedHeight(28);
     copyCode_->setMinimumWidth(copyCode_->sizeHint().width());
     codeRow->addWidget(copyCode_);
+    closePairCode_ = UnifiedDialog::makeRoleButton(pairCodeCard_, tr("关闭"), ButtonRole::Secondary, 12);
+    closePairCode_->setObjectName("closePairCode");
+    closePairCode_->setFixedHeight(28);
+    closePairCode_->setMinimumWidth(52);
+    codeRow->addWidget(closePairCode_);
     card->addLayout(codeRow);
     pairCodeDetails_ = label(pairCodeCard_);
     card->addWidget(pairCodeDetails_);
@@ -1441,10 +1557,13 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     auto *endpointLabel = new QLabel(tr("本机地址"), pairCodeCard_);
     localEndpoints_ = new QComboBox(pairCodeCard_);
     localEndpoints_->setObjectName("localPairEndpoints");
+    localEndpoints_->setProperty("dialogInput", true);
+    localEndpoints_->setFixedHeight(30);
     localEndpoints_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     endpointLabel->setBuddy(localEndpoints_);
-    copyEndpoint_ = new QPushButton(tr("复制地址"), pairCodeCard_);
+    copyEndpoint_ = UnifiedDialog::makeRoleButton(pairCodeCard_, tr("复制地址"), ButtonRole::Secondary, 12);
     copyEndpoint_->setObjectName("copyPairEndpoint");
+    copyEndpoint_->setFixedHeight(28);
     copyEndpoint_->setMinimumWidth(copyEndpoint_->sizeHint().width());
     endpointRow->addWidget(endpointLabel);
     endpointRow->addWidget(localEndpoints_, 1);
@@ -1458,6 +1577,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     pairCountdownBar_->setFixedHeight(6);
     card->addWidget(pairCountdownBar_);
     pairAccess_ = new QCheckBox(tr("允许持此配对码的设备以后直接查看和控制本机"), pairCodeCard_);
+    pairAccess_->setProperty("dialogCheck", true);
+    auto pairAccessFont = pairAccess_->font();
+    pairAccessFont.setPixelSize(12);
+    pairAccess_->setFont(pairAccessFont);
     card->addWidget(pairAccess_);
     content->addWidget(pairCodeCard_);
     copyFeedback_.setSingleShot(true);
@@ -1470,6 +1593,12 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         QApplication::clipboard()->setText(code);
         copyCode_->setText(tr("已复制"));
         copyFeedback_.start();
+    });
+    connect(closePairCode_, &QPushButton::clicked, this, [this] {
+        pendingPeer_.clear();
+        if (pairing_.preparing() || !pairing_.code().isEmpty())
+            pairing_.cancelOffer();
+        updateOffer();
     });
     endpointCopyFeedback_.setSingleShot(true);
     endpointCopyFeedback_.setInterval(1500);
@@ -1507,7 +1636,12 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     forget_ = addMenuAction(deviceMenu, tr("撤销本机信任"));
     forget_->setObjectName("forgetDevice");
 
-    list_ = new DeviceList(this, deviceMenu, [this] { connectSelectedDevice(true); });
+    list_ = new DeviceList(this, deviceMenu,
+                           [this](bool control) { requestDesktop(control); },
+                           [this] {
+                               code_->setFocus();
+                               updateActions();
+                           });
     list_->setObjectName("deviceList");
     list_->setAccessibleName(tr("局域网设备"));
     list_->setCompact(compact);
@@ -1519,20 +1653,22 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
 #else
     empty_->setText(tr("等待局域网设备…\n请在同一网络的另一台电脑打开 WWMM Remote。"));
 #endif
-    empty_->setText(empty_->text() + u'\n' + tr("使用 EasyTier 等虚拟组网时，可在「设置」菜单中选择「按地址配对…」。"));
+    empty_->setText(empty_->text() + u'\n' + tr("使用 EasyTier 等虚拟组网时，可在顶栏「+ 配对」中选择「按地址配对…」。"));
     content->addWidget(empty_, 1);
     issue_ = label(this);
     issue_->setObjectName("connectionHint");
     content->addWidget(issue_);
 
     auto *actions = new QHBoxLayout;
-    code_ = new QLineEdit(this);
+    code_ = UnifiedDialog::makeInput(this);
     code_->setObjectName("peerCode");
     code_->setAccessibleName(tr("对方的配对码"));
     code_->setPlaceholderText(tr("对方的 8 位配对码"));
     actions->addWidget(code_, 1);
-    pair_ = new QPushButton(this);
+    pair_ = UnifiedDialog::makeRoleButton(this, tr("配对"), ButtonRole::Primary, 12);
     pair_->setObjectName("pairButton");
+    pair_->setFixedHeight(34);
+    pair_->setMinimumWidth(64);
     actions->addWidget(pair_);
     content->addLayout(actions);
     status_ = label(this);
@@ -1569,6 +1705,10 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         const auto email = internet_->accountEmail().trimmed();
         const auto displayName = !nickname.isEmpty() ? nickname : email;
         accountButton_->setAccountState(logged, internet_->accountOnline(), displayName);
+        if (sourceBadge_) {
+            UnifiedDialog::setBadge(*sourceBadge_, logged ? tr("局域网 + 账号") : tr("仅局域网"), Tone::Info);
+            sourceBadge_->setToolTip(logged ? tr("局域网发现与账号设备目录") : tr("当前仅使用局域网发现"));
+        }
         accountSettings->setText(logged ? tr("账号与远程访问…") : tr("登录账号…"));
         const auto localName = localDeviceName();
         if (logged) {
@@ -1591,6 +1731,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         }
         footerLocal->update();
         footerRight->update();
+        updateHeaderLayout();
     };
     connect(internet_, &InternetAccess::changed, this, refreshAccountUi);
     connect(internet_, &InternetAccess::changed, this, schedule);
@@ -1674,17 +1815,6 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
             pairing_.pair(target, code);
         }
         code_->clear();
-    });
-    connect(offer_, &QPushButton::clicked, this, [this] {
-        pendingPeer_.clear();
-        if (pairing_.code().isEmpty()) {
-            const bool controlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
-            const bool allow = !controlled && QSettings().value(directPairingSetting, true).toBool();
-            pairAccess_->setChecked(allow);
-            pairing_.offer(allow);
-        } else
-            pairing_.cancelOffer();
-        updateOffer();
     });
     countdown_.setInterval(1000);
     countdown_.setTimerType(Qt::PreciseTimer);
@@ -1818,28 +1948,66 @@ void DevicesPanel::refreshTheme()
     colors.setColor(QPalette::Base, QColor(c.surface));
     colors.setColor(QPalette::Highlight, QColor(c.primary));
     list_->setPalette(colors);
-    for (auto *label : {empty_, issue_, status_})
+    for (auto *label : {empty_, issue_, status_, localCode_, pairCodeDetails_})
         label->setPalette(colors);
     divider_->setStyleSheet(QStringLiteral("background:%1; border:none;").arg(c.divider));
-    pairCodeCard_->setStyleSheet(QStringLiteral(R"(
-        QFrame#pairCodeCard { background:%1; border:1px solid %2; border-radius:10px; }
-        QLabel, QCheckBox { color:%3; }
-        QProgressBar#pairCountdownBar { background:%4; border:none; border-radius:3px; }
-        QProgressBar#pairCountdownBar::chunk { background:%5; border-radius:3px; }
-        QPushButton { background:%6; color:%3; border:1px solid %2; border-radius:6px; padding:4px 9px; }
-        QPushButton:hover { background:%7; }
-        QPushButton:focus { border-color:%5; }
-        QPushButton:disabled, QCheckBox:disabled { color:%8; }
-    )").arg(c.surface, c.border, c.text, c.divider, c.accent, c.button, c.hover, c.disabled));
-    code_->setStyleSheet(QStringLiteral(
-        "QLineEdit { color:%1; background:%2; border:1px solid %3; border-radius:7px; padding:5px 8px; }"
-        "QLineEdit:focus { border-color:%4; }").arg(c.text, c.surface, c.border, c.accent));
-    pair_->setStyleSheet(QStringLiteral(
-        "QPushButton { color:white; background:%1; border:1px solid transparent; border-radius:7px; padding:5px 12px; }"
-        "QPushButton:focus { border-color:%2; } QPushButton:hover { background:%3; }"
-        "QPushButton:disabled { background:%4; color:%5; }")
-        .arg(c.primary, c.text, dark ? "#2758B9" : "#194BAE", c.divider, c.disabled));
+    auto panelStyle = UnifiedDialog::themeStyleSheet(dark) + QStringLiteral(R"(
+        QFrame#pairCodeCard { background: %1; border: 1px solid %2; border-radius: 10px; }
+        QProgressBar#pairCountdownBar { background: %3; border: none; border-radius: 3px; }
+        QProgressBar#pairCountdownBar::chunk { background: %4; border-radius: 3px; }
+        QCheckBox[dialogCheck="true"] { color: %5; }
+        QCheckBox[dialogCheck="true"]:disabled { color: %6; }
+    )").arg(c.surface, c.border, c.divider, c.accent, c.text, c.disabled);
+    setStyleSheet(panelStyle);
+    const auto menuStyle = QStringLiteral(R"(
+        QMenu { background: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 4px; }
+        QMenu::item { padding: 6px 18px 6px 10px; border-radius: 5px; }
+        QMenu::item:selected { background: %4; }
+        QMenu::item:disabled { color: %5; }
+        QMenu::separator { height: 1px; background: %6; margin: 4px 6px; }
+    )").arg(c.surface, c.text, c.border, c.ghostHover, c.disabled, c.divider);
+    for (auto *menu : findChildren<QMenu *>(QString(), Qt::FindDirectChildrenOnly)) {
+        if (menu == settingsMenu_)
+            continue;
+        menu->setStyleSheet(menuStyle);
+    }
+    if (pairMenu_)
+        pairMenu_->setStyleSheet(menuStyle);
     update();
+}
+
+void DevicesPanel::updateHeaderLayout()
+{
+    if (!headerLayout_)
+        return;
+    const bool narrow = width() < 520;
+    headerLayout_->setContentsMargins(narrow ? 8 : 12, narrow ? 4 : 6, narrow ? 8 : 12, narrow ? 4 : 6);
+    headerLayout_->setSpacing(narrow ? 4 : 8);
+    if (sourceBadge_)
+        sourceBadge_->setVisible(!narrow);
+}
+
+void DevicesPanel::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    updateHeaderLayout();
+}
+
+void DevicesPanel::openSettingsCenter(SettingsSection section)
+{
+    if (!settingsDialog_) {
+        settingsDialog_ = new SettingsDialog(*this);
+        settingsDialog_->setObjectName("settingsCenterDialog");
+    }
+    settingsDialog_->selectSection(section);
+    settingsDialog_->show();
+    settingsDialog_->raise();
+    settingsDialog_->activateWindow();
+}
+
+void DevicesPanel::openDiagnosticsWindow()
+{
+    showDiagnostics(probe_, this);
 }
 
 void DevicesPanel::updateLocalEndpoints()
@@ -2378,9 +2546,8 @@ void DevicesPanel::updateActions()
         const bool targetManual = item->data(manualAddressRole).toBool();
         const bool targetWan = internet_->available(target);
         const bool targetTrusted = persisted.contains(target) || targetAccountPeer;
-        auto connection = DeviceConnection::Unavailable;
-        if (ready && target != repairKey_ && targetTrusted && item->data(pairedRole).toBool()) {
-            bool canV = false, canC = false;
+        bool canV = false, canC = false;
+        if (target != repairKey_ && targetTrusted && item->data(pairedRole).toBool()) {
             if (found) {
                 canV = device->canRequestDesktop(false);
                 canC = canV && device->canRequestDesktop(true);
@@ -2390,11 +2557,16 @@ void DevicesPanel::updateActions()
                 canV = targetManual || targetWan || targetAccountConnectable;
                 canC = canV;
             }
-            if (canV) {
-                const bool preferControl = canC && !recent_.contains(QStringLiteral("v") + target.toHex());
-                connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
-            }
         }
+        auto connection = DeviceConnection::Unavailable;
+        if (ready && canV) {
+            const bool preferControl = canC && !recent_.contains(QStringLiteral("v") + target.toHex());
+            connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
+        }
+        const bool targetPairable = (found && !targetTrusted) || target == repairKey_;
+        item->setData(canViewRole, canV);
+        item->setData(canControlRole, canC);
+        item->setData(pairableRole, targetPairable);
         item->setData(connectionRole, int(connection));
     }
     view_->setEnabled(ready && canView && !repairing);
@@ -2438,6 +2610,7 @@ void DevicesPanel::updateActions()
     }
     issue_->setText(hint);
     issue_->setVisible(!hint.isEmpty());
+    list_->viewport()->update();
 }
 
 void DevicesPanel::updateOffer()
@@ -2446,12 +2619,15 @@ void DevicesPanel::updateOffer()
     const int seconds = pairing_.secondsLeft();
     const bool active = !code.isEmpty() && seconds > 0;
     const auto label = active ? tr("取消配对码") : pairing_.preparing() ? tr("正在生成配对码…") : tr("生成本机配对码");
-    offer_->setChecked(active);
-    offer_->setAccessibleName(label);
+    offerAction_->setChecked(active);
+    offerAction_->setToolTip(!active && !probe_.receiving() ? tr("在「设置」菜单中开启局域网发现") : label);
     const bool controlled = desktop_->state() == DesktopSession::Sharing && desktop_->interactive();
-    offer_->setEnabled(active || (!store_.publicKey().isEmpty() && !pairing_.preparing() && probe_.receiving() &&
-                                  !probe_.endpoints().isEmpty()));
-    offer_->setToolTip(!active && !probe_.receiving() ? tr("在「设置」菜单中开启局域网发现") : label);
+    offerAction_->setEnabled(active || (!store_.publicKey().isEmpty() && !pairing_.preparing() && probe_.receiving() &&
+                                        !probe_.endpoints().isEmpty()));
+    offerAction_->setToolTip(!active && !probe_.receiving() ? tr("在「设置」菜单中开启局域网发现") : label);
+    if (pairMenuButton_)
+        pairMenuButton_->setToolTip(!active && !probe_.receiving() ? tr("在设置中开启局域网发现后可生成本机配对码")
+                                                                   : tr("生成本机配对码或按地址配对"));
     pairCodeCard_->setVisible(active);
     pairAccess_->setEnabled(!controlled);
     if (!active) {

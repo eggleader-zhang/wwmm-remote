@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -26,19 +27,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,7 +46,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,14 +66,16 @@ import com.wwmm.remote.ui.components.OsIcon
 import com.wwmm.remote.ui.components.SectionTitle
 import com.wwmm.remote.ui.components.SegmentedOptions
 import com.wwmm.remote.ui.components.SettingRow
-import com.wwmm.remote.ui.components.SmallActionButton
 import com.wwmm.remote.ui.components.StatusDot
 import com.wwmm.remote.ui.components.WwmmBadge
 import com.wwmm.remote.ui.components.WwmmCard
+import com.wwmm.remote.ui.components.WwmmDivider
+import com.wwmm.remote.ui.components.WwmmGhostButton
+import com.wwmm.remote.ui.components.WwmmPrimaryButton
+import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.dialogs.LanPairingDialog
 import com.wwmm.remote.ui.foldable.DevicePosture
 import com.wwmm.remote.ui.theme.LocalWwmmColors
-import com.wwmm.remote.ui.theme.actionElevation
 import kotlinx.coroutines.launch
 
 /** 设备是否允许“仅观看桌面”连接（不发送输入事件）。 */
@@ -114,6 +111,10 @@ fun HomeScreen(
     val expanded = posture is DevicePosture.ExpandedFoldable
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedDeviceKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // 折叠屏双栏设置中心当前选中的设置分组。
+    var settingsSectionName by rememberSaveable {
+        mutableStateOf(SettingsSection.ACCOUNT_DEVICES.name)
+    }
     var pairingDevice by remember { mutableStateOf<com.wwmm.remote.core.LanDevice?>(null) }
     var showAddressPairing by remember { mutableStateOf(false) }
     var refreshBusy by remember { mutableStateOf(false) }
@@ -124,6 +125,9 @@ fun HomeScreen(
     val selectedDevice = devices.firstOrNull { it.publicKeyHex == selectedDeviceKey }
         ?: devices.firstOrNull()
     val availableRelease = updateState.availableReleaseInfo()
+    val settingsSection = SettingsSection.values()
+        .firstOrNull { it.name == settingsSectionName }
+        ?: SettingsSection.ACCOUNT_DEVICES
 
     fun refreshAccountDevices() {
         if (refreshBusy) return
@@ -278,12 +282,12 @@ fun HomeScreen(
         // ==================== 主内容区 ====================
         if (expanded) {
             Row(modifier = Modifier.fillMaxSize()) {
-                // 左侧导航与融合设备列表 / 账号与设置视图
+                // 左侧栏：sidebarBg 语义底 + 顶部“可控设备 / 账号与设置”分段切换器。
                 Column(
                     modifier = Modifier
                         .width(340.dp)
                         .fillMaxHeight()
-                        .background(colors.windowBg)
+                        .background(colors.sidebarBg)
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     SegmentedOptions(
@@ -306,18 +310,28 @@ fun HomeScreen(
                             onOpenAuth = onOpenAuth,
                             onOpenAddressPairing = { showAddressPairing = true },
                             onDeviceClick = { handleCardClick(it) },
+                            onControl = { onConnect(it, false) },
                             onViewOnly = { onConnect(it, true) },
                             expanded = true,
                             modifier = Modifier.weight(1f)
                         )
                     } else {
-                        AccountSettingsScreen(
-                            container = container,
-                            modifier = Modifier.weight(1f),
-                            onOpenAuth = onOpenAuth,
-                            updateState = updateState,
-                            onOpenUpdateDialog = onOpenUpdateDialog
-                        )
+                        // 折叠屏双栏设置中心：左侧只展示 4 个分组导航条目，右侧展示对应详情。
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            SectionTitle("设置")
+                            Spacer(Modifier.height(6.dp))
+                            SettingsSectionNavList(
+                                container = container,
+                                updateState = updateState,
+                                selectedSection = settingsSection,
+                                onSelect = { settingsSectionName = it.name }
+                            )
+                        }
                     }
                 }
                 Box(
@@ -326,17 +340,58 @@ fun HomeScreen(
                         .fillMaxHeight()
                         .background(colors.border)
                 )
-                // 右侧设备详情与主控面板
-                DeviceDetailPanel(
-                    container = container,
-                    device = selectedDevice,
-                    onConnect = onConnect,
-                    onOpenPairing = { openPairing(it) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .background(colors.surface)
-                )
+                if (selectedTab == 0) {
+                    // 右侧设备详情与主控面板
+                    DeviceDetailPanel(
+                        container = container,
+                        device = selectedDevice,
+                        onConnect = onConnect,
+                        onOpenPairing = { openPairing(it) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .background(colors.surface)
+                    )
+                } else {
+                    // 右侧设置详情面板：复用 AccountSettingsScreen 抽出的分组详情组件。
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .background(colors.surface)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                        ) {
+                            Text(
+                                text = settingsSection.title,
+                                color = colors.textPrimary,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = settingsSection.subtitle,
+                                color = colors.textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        WwmmDivider()
+                        SettingsSectionDetail(
+                            container = container,
+                            section = settingsSection,
+                            updateState = updateState,
+                            onOpenAuth = onOpenAuth,
+                            onOpenUpdateDialog = onOpenUpdateDialog,
+                            showAccountSummary = settingsSection == SettingsSection.ACCOUNT_DEVICES,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
+                }
             }
         } else {
             Box(
@@ -357,6 +412,7 @@ fun HomeScreen(
                         onOpenAuth = onOpenAuth,
                         onOpenAddressPairing = { showAddressPairing = true },
                         onDeviceClick = { handleCardClick(it) },
+                        onControl = { onConnect(it, false) },
                         onViewOnly = { onConnect(it, true) },
                         expanded = false,
                         modifier = Modifier.fillMaxSize()
@@ -403,7 +459,7 @@ fun HomeScreen(
                                         .align(Alignment.TopEnd)
                                         .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0xFFE5484D))
+                                        .background(colors.dangerSolid)
                                 )
                             }
                         }
@@ -511,6 +567,7 @@ private fun DeviceListSection(
     onOpenAuth: () -> Unit,
     onOpenAddressPairing: () -> Unit,
     onDeviceClick: (MergedDevice) -> Unit,
+    onControl: (MergedDevice) -> Unit,
     onViewOnly: (MergedDevice) -> Unit,
     expanded: Boolean,
     modifier: Modifier = Modifier
@@ -520,33 +577,32 @@ private fun DeviceListSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             SectionTitle(
                 text = "可控设备（${devices.size}）",
                 modifier = Modifier.weight(1f)
             )
-            IconButton(
+            // 常驻“+ 配对”入口：打开按局域网地址/配对码配对弹窗。
+            WwmmSecondaryButton(
+                text = "+ 配对",
+                onClick = onOpenAddressPairing,
+                fontSize = 12.sp,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+            )
+            // 常驻“刷新”轻量入口：刷新期间展示转圈并禁用重复点击。
+            WwmmGhostButton(
+                text = "刷新",
                 onClick = onRefresh,
-                enabled = !refreshBusy,
-                modifier = Modifier.size(32.dp)
-            ) {
-                if (refreshBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.primary
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = "刷新账号设备列表",
-                        tint = if (hasAccount) colors.textSecondary else colors.textMuted,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
+                loading = refreshBusy,
+                loadingText = "刷新中…",
+                leadingIcon = if (refreshBusy) null else Icons.Filled.Refresh,
+                tint = if (hasAccount) colors.primary else colors.textSecondary,
+                fontSize = 12.sp,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+            )
         }
         val message = refreshMessage
         if (!message.isNullOrBlank()) {
@@ -592,25 +648,19 @@ private fun DeviceListSection(
                                 lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(14.dp))
-                            Button(
+                            WwmmPrimaryButton(
+                                text = "登录账号同步远程设备",
                                 onClick = onOpenAuth,
-                                modifier = Modifier.fillMaxWidth().height(42.dp).actionElevation(colors, 10.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.buttonPrimary,
-                                    contentColor = colors.onPrimary
-                                )
-                            ) {
-                                Text("登录账号同步远程设备", fontWeight = FontWeight.SemiBold)
-                            }
+                                modifier = Modifier.fillMaxWidth().height(42.dp),
+                                fontSize = 13.sp
+                            )
                             Spacer(Modifier.height(8.dp))
-                            OutlinedButton(
+                            WwmmSecondaryButton(
+                                text = "按局域网地址配对",
                                 onClick = onOpenAddressPairing,
                                 modifier = Modifier.fillMaxWidth().height(42.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("按局域网地址配对", fontWeight = FontWeight.Medium)
-                            }
+                                fontSize = 13.sp
+                            )
                         } else {
                             Text(
                                 text = "暂无同账号设备",
@@ -626,22 +676,21 @@ private fun DeviceListSection(
                                 lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(14.dp))
-                            Button(
+                            WwmmPrimaryButton(
+                                text = "刷新设备列表",
                                 onClick = onRefresh,
-                                enabled = !refreshBusy,
+                                loading = refreshBusy,
+                                loadingText = "刷新中…",
                                 modifier = Modifier.fillMaxWidth().height(42.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(if (refreshBusy) "刷新中…" else "刷新设备列表")
-                            }
+                                fontSize = 13.sp
+                            )
                             Spacer(Modifier.height(8.dp))
-                            OutlinedButton(
+                            WwmmSecondaryButton(
+                                text = "按局域网地址配对",
                                 onClick = onOpenAddressPairing,
                                 modifier = Modifier.fillMaxWidth().height(42.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("按局域网地址配对", fontWeight = FontWeight.Medium)
-                            }
+                                fontSize = 13.sp
+                            )
                         }
                     }
                 }
@@ -658,8 +707,9 @@ private fun DeviceListSection(
                     DeviceCard(
                         device = device,
                         selected = expanded && device.publicKeyHex == selectedKey,
-                        showViewOnly = !expanded && device.canViewOnly() && device.canConnect,
+                        canViewOnly = device.canViewOnly(),
                         onClick = { onDeviceClick(device) },
+                        onControl = { onControl(device) },
                         onViewOnly = { onViewOnly(device) }
                     )
                 }
@@ -674,8 +724,9 @@ private fun DeviceListSection(
 private fun DeviceCard(
     device: MergedDevice,
     selected: Boolean,
-    showViewOnly: Boolean,
+    canViewOnly: Boolean,
     onClick: () -> Unit,
+    onControl: () -> Unit,
     onViewOnly: () -> Unit
 ) {
     val colors = LocalWwmmColors.current
@@ -719,20 +770,47 @@ private fun DeviceCard(
             if (device.needsLanPairing) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "点击卡片输入 8 位配对码完成局域网信任配对",
+                    text = "需要输入 8 位配对码完成局域网信任配对",
                     color = colors.relayBadgeFg,
                     fontSize = 11.sp
                 )
-            } else if (showViewOnly) {
+                Spacer(Modifier.height(8.dp))
+                WwmmDivider()
+                Spacer(Modifier.height(8.dp))
+                WwmmSecondaryButton(
+                    text = "输入 8 位配对码",
+                    onClick = onClick,
+                    modifier = Modifier.fillMaxWidth().height(38.dp),
+                    fontSize = 12.sp
+                )
+            } else if (device.canConnect || canViewOnly) {
+                Spacer(Modifier.height(8.dp))
+                WwmmDivider()
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SmallActionButton(
-                        text = "仅观看桌面",
-                        onClick = onViewOnly
-                    )
+                    if (canViewOnly) {
+                        WwmmSecondaryButton(
+                            text = "仅查看",
+                            onClick = onViewOnly,
+                            modifier = Modifier.weight(1f).height(38.dp),
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (device.canConnect) {
+                        // 远程控制按钮权重更大，视觉层级高于“仅查看”。
+                        WwmmPrimaryButton(
+                            text = "远程控制",
+                            onClick = onControl,
+                            modifier = Modifier
+                                .weight(if (canViewOnly) 1.4f else 1f)
+                                .height(38.dp),
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }
@@ -989,17 +1067,12 @@ private fun DeviceDetailPanel(
 
         // 主操作按钮
         if (device.needsLanPairing) {
-            Button(
+            WwmmPrimaryButton(
+                text = "输入 8 位配对码",
                 onClick = { onOpenPairing(device) },
-                modifier = Modifier.fillMaxWidth().height(48.dp).actionElevation(colors, 11.dp),
-                shape = RoundedCornerShape(11.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.buttonPrimary,
-                    contentColor = colors.onPrimary
-                )
-            ) {
-                Text("输入 8 位配对码", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            }
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                fontSize = 15.sp
+            )
         } else {
             if (viewOnlyLocked) {
                 Text(
@@ -1017,27 +1090,21 @@ private fun DeviceDetailPanel(
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
             }
-            Button(
+            WwmmPrimaryButton(
+                text = "开始远程控制",
                 onClick = { onConnect(device, false) },
                 enabled = device.canConnect,
-                modifier = Modifier.fillMaxWidth().height(50.dp).actionElevation(colors, 11.dp, device.canConnect),
-                shape = RoundedCornerShape(11.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.buttonPrimary,
-                    contentColor = colors.onPrimary
-                )
-            ) {
-                Text("开始远程控制", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            }
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                fontSize = 15.sp
+            )
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(
+            WwmmSecondaryButton(
+                text = "仅观看桌面",
                 onClick = { onConnect(device, true) },
                 enabled = canViewOnly,
                 modifier = Modifier.fillMaxWidth().height(46.dp),
-                shape = RoundedCornerShape(11.dp)
-            ) {
-                Text("仅观看桌面", fontWeight = FontWeight.Medium)
-            }
+                fontSize = 14.sp
+            )
         }
         Spacer(Modifier.height(12.dp))
         OutlineBox(modifier = Modifier.fillMaxWidth()) {

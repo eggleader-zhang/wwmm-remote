@@ -1,11 +1,12 @@
 #include "main_window.h"
+#include "dialog_kit.h"
 #include "wwmm_theme.h"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
-#include <QGroupBox>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -14,58 +15,95 @@
 #include <QVBoxLayout>
 
 namespace wwmm {
+namespace {
+bool darkPalette(const QPalette &palette)
+{
+    return qGray(palette.color(QPalette::Window).rgb()) < 128;
+}
+} // 匿名命名空间
 
 MainWindow::MainWindow(LanProbe &probe, QWidget *parent) : QWidget(parent), probe_(probe)
 {
     setWindowTitle(tr("WWMM Remote · 局域网连接检测"));
     auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(14);
     layout->setSizeConstraint(QLayout::SetMinimumSize);
 
-    auto *localBox = new QGroupBox(tr("本机"), this);
-    auto *local = new QVBoxLayout(localBox);
-    receive_ = new QCheckBox(tr("允许局域网设备发现和检测本机"), localBox);
+    // 本机卡片：沿用与统一弹窗一致的圆角表面与按钮层级。
+    auto *localCard = new QFrame(this);
+    localCard->setObjectName("lanLocalCard");
+    localCard->setProperty("dialogPart", "card");
+    auto *local = new QVBoxLayout(localCard);
+    local->setContentsMargins(16, 14, 16, 14);
+    local->setSpacing(8);
+    auto *localTitle = UnifiedDialog::makeLabel(localCard, tr("本机"), UnifiedDialog::TextRole::Primary);
+    auto localTitleFont = localTitle->font();
+    localTitleFont.setPixelSize(13);
+    localTitleFont.setWeight(QFont::DemiBold);
+    localTitle->setFont(localTitleFont);
+    local->addWidget(localTitle);
+    local->addWidget(UnifiedDialog::makeDivider(localCard));
+    receive_ = UnifiedDialog::makeCheckBox(localCard, tr("允许局域网设备发现和检测本机"));
     receive_->setObjectName(QStringLiteral("receiveToggle"));
     receive_->setChecked(probe.receiving());
     local->addWidget(receive_);
     auto *row = new QHBoxLayout;
-    addresses_ = new QComboBox(localBox);
+    row->setSpacing(8);
+    addresses_ = new QComboBox(localCard);
+    addresses_->setProperty("dialogInput", true);
+    addresses_->setFixedHeight(32);
     addresses_->setAccessibleName(tr("本机接收地址"));
     addresses_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     row->addWidget(addresses_, 1);
-    copy_ = new QPushButton(tr("复制地址"), localBox);
+    copy_ = UnifiedDialog::makeRoleButton(localCard, tr("复制地址"), UnifiedDialog::ButtonRole::Secondary, 12);
     copy_->setObjectName(QStringLiteral("copyAddress"));
+    copy_->setFixedHeight(32);
     row->addWidget(copy_);
-    auto *refresh = new QPushButton(tr("刷新"), localBox);
+    auto *refresh = UnifiedDialog::makeRoleButton(localCard, tr("刷新"), UnifiedDialog::ButtonRole::Ghost, 12);
+    refresh->setFixedHeight(32);
     row->addWidget(refresh);
     local->addLayout(row);
-    localStatus_ = new QLabel(localBox);
-    localStatus_->setTextFormat(Qt::PlainText);
+    localStatus_ = UnifiedDialog::makeLabel(localCard, {}, UnifiedDialog::TextRole::Secondary);
     localStatus_->setWordWrap(true);
     local->addWidget(localStatus_);
-    layout->addWidget(localBox);
+    layout->addWidget(localCard);
 
-    auto *peerBox = new QGroupBox(tr("检测其他设备"), this);
-    auto *remote = new QVBoxLayout(peerBox);
+    auto *peerCard = new QFrame(this);
+    peerCard->setObjectName("lanPeerCard");
+    peerCard->setProperty("dialogPart", "card");
+    auto *remote = new QVBoxLayout(peerCard);
+    remote->setContentsMargins(16, 14, 16, 14);
+    remote->setSpacing(8);
+    auto *peerTitle = UnifiedDialog::makeLabel(peerCard, tr("检测其他设备"), UnifiedDialog::TextRole::Primary);
+    auto peerTitleFont = peerTitle->font();
+    peerTitleFont.setPixelSize(13);
+    peerTitleFont.setWeight(QFont::DemiBold);
+    peerTitle->setFont(peerTitleFont);
+    remote->addWidget(peerTitle);
+    remote->addWidget(UnifiedDialog::makeDivider(peerCard));
     auto *peerRow = new QHBoxLayout;
-    peer_ = new QLineEdit(peerBox);
+    peerRow->setSpacing(8);
+    peer_ = UnifiedDialog::makeInput(peerCard);
     peer_->setObjectName(QStringLiteral("peerAddress"));
     peer_->setAccessibleName(tr("对方的局域网地址"));
     peer_->setPlaceholderText(tr("输入或粘贴对方的地址和端口"));
     peer_->setMaxLength(160);
     peerRow->addWidget(peer_, 1);
-    check_ = new QPushButton(tr("检测连接"), peerBox);
+    check_ = UnifiedDialog::makeRoleButton(peerCard, tr("检测连接"), UnifiedDialog::ButtonRole::Primary, 13);
     check_->setObjectName(QStringLiteral("checkButton"));
+    check_->setFixedHeight(34);
+    check_->setMinimumWidth(96);
     check_->setEnabled(false);
     peerRow->addWidget(check_);
     remote->addLayout(peerRow);
-    status_ = new QLabel(peerBox);
+    status_ = UnifiedDialog::makeLabel(peerCard, tr("在对方电脑上复制本机地址，粘贴到这里。"),
+                                       UnifiedDialog::TextRole::Secondary);
     status_->setObjectName(QStringLiteral("status"));
-    status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    status_->setText(tr("在对方电脑上复制本机地址，粘贴到这里。"));
     remote->addWidget(status_);
-    layout->addWidget(peerBox);
+    layout->addWidget(peerCard);
     layout->addStretch();
 
     connect(receive_, &QCheckBox::toggled, &probe_, &LanProbe::setReceiving);
@@ -118,38 +156,17 @@ void MainWindow::changeEvent(QEvent *event)
 
 void MainWindow::paintEvent(QPaintEvent *)
 {
-    QPainter(this).fillRect(rect(), QColor(uiTheme(darkTheme_.value_or(false)).window));
+    QPainter(this).fillRect(rect(), QColor(uiTheme(darkPalette(palette())).window));
 }
 
 void MainWindow::refreshTheme()
 {
-    const bool dark = qGray(palette().window().color().rgb()) < 128;
+    const bool dark = darkPalette(palette());
     if (darkTheme_ == dark)
         return;
     darkTheme_ = dark;
-    const auto &c = uiTheme(dark);
-    // 只给检测面板着色，地址下拉菜单沿用平台原生样式。
-    const auto style = QStringLiteral(R"(
-        QGroupBox { background:%1; border:1px solid %2; border-radius:10px;
-                    color:%3; font-weight:600; margin-top:4px; padding-top:22px; }
-        QGroupBox::title { subcontrol-origin:padding; left:10px; top:6px; }
-        QCheckBox { color:%3; }
-        QLabel { color:%4; }
-        QLineEdit, QComboBox { background:%1; color:%3; border:1px solid %2; border-radius:6px; padding:5px 8px; }
-        QComboBox::drop-down { border:none; width:21px; }
-        QLineEdit:focus, QComboBox:focus { border-color:%8; }
-        QComboBox:disabled { color:%9; }
-        QPushButton { color:%3; background:%5; border:1px solid %2; border-radius:6px; padding:5px 10px; }
-        QPushButton:hover { background:%6; }
-        QPushButton#checkButton:enabled { background:%7; color:white; }
-        QPushButton#checkButton:enabled:focus { border-color:%3; }
-        QPushButton#checkButton:enabled:hover { background:%10; }
-        QPushButton:focus { border-color:%8; }
-        QPushButton:disabled { color:%9; }
-    )").arg(c.surface, c.border, c.text, c.secondary, c.button, c.hover, c.primary, c.accent, c.disabled,
-             dark ? "#2758B9" : "#194BAE");
-    for (auto *box : findChildren<QGroupBox *>(Qt::FindDirectChildrenOnly))
-        box->setStyleSheet(style);
+    // 复用统一弹窗样式表，让卡片、输入框与 4 级按钮在两个平台保持相同观感。
+    setStyleSheet(UnifiedDialog::themeStyleSheet(dark));
     update();
 }
 

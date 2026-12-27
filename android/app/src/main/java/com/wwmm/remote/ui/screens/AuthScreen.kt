@@ -15,20 +15,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,7 +33,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -58,9 +50,12 @@ import com.wwmm.remote.core.ApiResult
 import com.wwmm.remote.core.sanitizeDeviceName
 import com.wwmm.remote.ui.components.OutlineBox
 import com.wwmm.remote.ui.components.SegmentedOptions
+import com.wwmm.remote.ui.components.WwmmGhostButton
+import com.wwmm.remote.ui.components.WwmmPasswordToggle
+import com.wwmm.remote.ui.components.WwmmPrimaryButton
+import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.components.WwmmTextField
 import com.wwmm.remote.ui.theme.LocalWwmmColors
-import com.wwmm.remote.ui.theme.actionElevation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -169,15 +164,14 @@ fun AuthScreen(
                 .padding(top = 12.dp, bottom = 18.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) {
-                    Text(
-                        text = "‹",
-                        color = colors.textPrimary,
-                        fontSize = 30.sp,
-                        lineHeight = 30.sp,
-                        fontWeight = FontWeight.Light
-                    )
-                }
+                // 顶部返回统一使用 L3 Ghost 按钮，保持与二级设置页一致的返回交互。
+                WwmmGhostButton(
+                    text = "‹ 返回",
+                    onClick = onBack,
+                    tint = colors.textPrimary,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.width(4.dp))
                 Column {
                     Text(
                         text = "WWMM Remote 账号",
@@ -288,18 +282,18 @@ fun AuthScreen(
                                 }
                             }),
                             trailingIcon = {
-                                TextButton(onClick = { loginShowPassword = !loginShowPassword }) {
-                                    Text(
-                                        if (loginShowPassword) "隐藏" else "显示",
-                                        fontSize = 12.sp
-                                    )
-                                }
+                                WwmmPasswordToggle(
+                                    visible = loginShowPassword,
+                                    onToggle = { loginShowPassword = !loginShowPassword },
+                                    enabled = !loginBusy
+                                )
                             }
                         )
                         Spacer(Modifier.height(16.dp))
-                        Button(
+                        WwmmPrimaryButton(
+                            text = "登录",
                             onClick = {
-                                if (loginBusy) return@Button
+                                if (loginBusy) return@WwmmPrimaryButton
                                 val email = loginEmail.trim()
                                 when {
                                     !isValidEmail(email) -> {
@@ -335,26 +329,11 @@ fun AuthScreen(
                                     }
                                 }
                             },
-                            enabled = !loginBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !loginBusy),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.buttonPrimary,
-                                contentColor = colors.onPrimary
-                            )
-                        ) {
-                            if (loginBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.onPrimary
-                                )
-                                Spacer(Modifier.size(8.dp))
-                                Text("登录中…")
-                            } else {
-                                Text("登录", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                            loading = loginBusy,
+                            loadingText = "登录中…",
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            fontSize = 14.sp
+                        )
                     }
 
                     1 -> {
@@ -399,14 +378,19 @@ fun AuthScreen(
                                 )
                             )
                             Spacer(Modifier.size(8.dp))
-                            OutlinedButton(
+                            WwmmSecondaryButton(
+                                text = if (registerCountdown > 0) {
+                                    "${registerCountdown}s 后重发"
+                                } else {
+                                    "获取验证码"
+                                },
                                 onClick = {
-                                    if (registerCodeBusy || registerCountdown > 0) return@OutlinedButton
+                                    if (registerCodeBusy || registerCountdown > 0) return@WwmmSecondaryButton
                                     val email = registerEmail.trim()
                                     if (!isValidEmail(email)) {
                                         feedback = "请输入有效的邮箱地址。"
                                         feedbackError = true
-                                        return@OutlinedButton
+                                        return@WwmmSecondaryButton
                                     }
                                     registerCodeBusy = true
                                     scope.launch {
@@ -415,20 +399,12 @@ fun AuthScreen(
                                         applyEmailCodeResult(result, forReset = false)
                                     }
                                 },
-                                enabled = !registerBusy && !registerCodeBusy && registerCountdown == 0,
+                                enabled = !registerBusy && registerCountdown == 0,
+                                loading = registerCodeBusy,
+                                loadingText = "发送中…",
                                 modifier = Modifier.padding(top = 6.dp).height(54.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(
-                                    text = when {
-                                        registerCodeBusy -> "发送中…"
-                                        registerCountdown > 0 -> "${registerCountdown}s 后重发"
-                                        else -> "获取验证码"
-                                    },
-                                    fontSize = 12.sp,
-                                    maxLines = 1
-                                )
-                            }
+                                fontSize = 12.sp
+                            )
                         }
                         Spacer(Modifier.height(10.dp))
                         var registerShowPassword by rememberSaveable { mutableStateOf(false) }
@@ -449,12 +425,11 @@ fun AuthScreen(
                                 imeAction = ImeAction.Next
                             ),
                             trailingIcon = {
-                                TextButton(onClick = { registerShowPassword = !registerShowPassword }) {
-                                    Text(
-                                        if (registerShowPassword) "隐藏" else "显示",
-                                        fontSize = 12.sp
-                                    )
-                                }
+                                WwmmPasswordToggle(
+                                    visible = registerShowPassword,
+                                    onToggle = { registerShowPassword = !registerShowPassword },
+                                    enabled = !registerBusy
+                                )
                             }
                         )
                         Spacer(Modifier.height(10.dp))
@@ -468,9 +443,10 @@ fun AuthScreen(
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
                         )
                         Spacer(Modifier.height(16.dp))
-                        Button(
+                        WwmmPrimaryButton(
+                            text = "注册并登录",
                             onClick = {
-                                if (registerBusy) return@Button
+                                if (registerBusy) return@WwmmPrimaryButton
                                 val email = registerEmail.trim()
                                 val code = registerCode.trim()
                                 when {
@@ -514,26 +490,11 @@ fun AuthScreen(
                                     }
                                 }
                             },
-                            enabled = !registerBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !registerBusy),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.buttonPrimary,
-                                contentColor = colors.onPrimary
-                            )
-                        ) {
-                            if (registerBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.onPrimary
-                                )
-                                Spacer(Modifier.size(8.dp))
-                                Text("注册中…")
-                            } else {
-                                Text("注册并登录", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                            loading = registerBusy,
+                            loadingText = "注册中…",
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            fontSize = 14.sp
+                        )
                     }
 
                     else -> {
@@ -578,14 +539,19 @@ fun AuthScreen(
                                 )
                             )
                             Spacer(Modifier.size(8.dp))
-                            OutlinedButton(
+                            WwmmSecondaryButton(
+                                text = if (resetCountdown > 0) {
+                                    "${resetCountdown}s 后重发"
+                                } else {
+                                    "获取验证码"
+                                },
                                 onClick = {
-                                    if (resetCodeBusy || resetCountdown > 0) return@OutlinedButton
+                                    if (resetCodeBusy || resetCountdown > 0) return@WwmmSecondaryButton
                                     val email = resetEmail.trim()
                                     if (!isValidEmail(email)) {
                                         feedback = "请输入有效的注册邮箱。"
                                         feedbackError = true
-                                        return@OutlinedButton
+                                        return@WwmmSecondaryButton
                                     }
                                     resetCodeBusy = true
                                     scope.launch {
@@ -594,20 +560,12 @@ fun AuthScreen(
                                         applyEmailCodeResult(result, forReset = true)
                                     }
                                 },
-                                enabled = !resetBusy && !resetCodeBusy && resetCountdown == 0,
+                                enabled = !resetBusy && resetCountdown == 0,
+                                loading = resetCodeBusy,
+                                loadingText = "发送中…",
                                 modifier = Modifier.padding(top = 6.dp).height(54.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(
-                                    text = when {
-                                        resetCodeBusy -> "发送中…"
-                                        resetCountdown > 0 -> "${resetCountdown}s 后重发"
-                                        else -> "获取验证码"
-                                    },
-                                    fontSize = 12.sp,
-                                    maxLines = 1
-                                )
-                            }
+                                fontSize = 12.sp
+                            )
                         }
                         Spacer(Modifier.height(10.dp))
                         var resetShowPassword by rememberSaveable { mutableStateOf(false) }
@@ -628,18 +586,18 @@ fun AuthScreen(
                                 imeAction = ImeAction.Done
                             ),
                             trailingIcon = {
-                                TextButton(onClick = { resetShowPassword = !resetShowPassword }) {
-                                    Text(
-                                        if (resetShowPassword) "隐藏" else "显示",
-                                        fontSize = 12.sp
-                                    )
-                                }
+                                WwmmPasswordToggle(
+                                    visible = resetShowPassword,
+                                    onToggle = { resetShowPassword = !resetShowPassword },
+                                    enabled = !resetBusy
+                                )
                             }
                         )
                         Spacer(Modifier.height(16.dp))
-                        Button(
+                        WwmmPrimaryButton(
+                            text = "确认重置",
                             onClick = {
-                                if (resetBusy) return@Button
+                                if (resetBusy) return@WwmmPrimaryButton
                                 val email = resetEmail.trim()
                                 val code = resetCode.trim()
                                 when {
@@ -685,26 +643,11 @@ fun AuthScreen(
                                     }
                                 }
                             },
-                            enabled = !resetBusy,
-                            modifier = Modifier.fillMaxWidth().height(46.dp).actionElevation(colors, 10.dp, !resetBusy),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.buttonPrimary,
-                                contentColor = colors.onPrimary
-                            )
-                        ) {
-                            if (resetBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.onPrimary
-                                )
-                                Spacer(Modifier.size(8.dp))
-                                Text("重置中…")
-                            } else {
-                                Text("确认重置", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                            loading = resetBusy,
+                            loadingText = "重置中…",
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            fontSize = 14.sp
+                        )
                     }
                 }
                 val message = feedback
@@ -725,17 +668,12 @@ fun AuthScreen(
                 Spacer(Modifier.height(16.dp))
             }
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(
+            WwmmSecondaryButton(
+                text = "跳过登录，仅使用局域网直连",
                 onClick = onBack,
                 modifier = Modifier.fillMaxWidth().height(46.dp),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Text(
-                    text = "暂不登录，仅使用局域网发现",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.Medium
-                )
-            }
+                fontSize = 13.sp
+            )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = "账号仅用于同步同账号设备，局域网直连无需登录。",

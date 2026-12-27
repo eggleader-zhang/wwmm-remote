@@ -11,7 +11,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +35,8 @@ import com.wwmm.remote.core.LanDevice
 import com.wwmm.remote.core.LanDiscovery
 import com.wwmm.remote.core.ProtocolConstants
 import com.wwmm.remote.ui.components.OutlineBox
+import com.wwmm.remote.ui.components.WwmmPrimaryButton
+import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.components.WwmmTextField
 import com.wwmm.remote.ui.theme.LocalWwmmColors
 import kotlinx.coroutines.launch
@@ -254,22 +255,28 @@ fun LanPairingDialog(
         },
         confirmButton = {
             if (resultSuccess) {
-                TextButton(onClick = {
-                    onPaired()
-                    onDismiss()
-                }) {
-                    Text("完成", fontWeight = FontWeight.SemiBold)
-                }
+                WwmmPrimaryButton(
+                    text = "完成",
+                    onClick = {
+                        onPaired()
+                        onDismiss()
+                    }
+                )
             } else {
-                TextButton(onClick = { submit() }, enabled = !busy) {
-                    Text(if (busy) "配对中…" else "开始配对", fontWeight = FontWeight.SemiBold)
-                }
+                WwmmPrimaryButton(
+                    text = "开始配对",
+                    onClick = { submit() },
+                    loading = busy,
+                    loadingText = "配对中…"
+                )
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text("取消")
-            }
+            WwmmSecondaryButton(
+                text = "取消",
+                onClick = onDismiss,
+                enabled = !busy
+            )
         }
     )
 }

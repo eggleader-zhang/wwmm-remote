@@ -1,6 +1,7 @@
 #include "dialog_kit.h"
 #include "wwmm_theme.h"
 #include <QCheckBox>
+#include <QButtonGroup>
 #include <QCloseEvent>
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
@@ -9,11 +10,13 @@
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QStyle>
 #include <QStyleHints>
 #include <QTextDocument>
@@ -22,6 +25,8 @@
 #include <QVBoxLayout>
 #include <QtMath>
 #include <array>
+#include <algorithm>
+#include <cstring>
 #include <memory>
 
 namespace wwmm {
@@ -46,7 +51,10 @@ struct DialogColors {
     const char *primary, *primaryHover;
     const char *secondary, *secondaryBorder, *secondaryHover, *secondaryPressed;
     const char *subtle, *subtleBorder, *subtleHover;
-    const char *danger, *progressTrack, *progressFill;
+    const char *danger, *dangerFill, *dangerSoftBorder, *dangerSoftHover, *dangerSoftText;
+    const char *dangerSolid, *dangerSolidHover;
+    const char *ghostHover, *sidebar;
+    const char *progressTrack, *progressFill;
     std::array<SemanticColors, 4> semantic; // 顺序与 Tone 一致，下载图标共用信息色。
 };
 
@@ -66,7 +74,10 @@ const DialogColors &dialogColors(bool dark)
         lightUiTheme.primary, "#194BAE",
         "#FFFFFF", "#C3CEDF", "#DFE7F3", "#D8E3F3",
         "#F8FAFE", "#D5DFEC", "#DFE7F3",
-        "#C34748", "#DFE7F3", "#205BCD",
+        lightUiTheme.danger, lightUiTheme.dangerFill, lightUiTheme.dangerSoftBorder, "#FFDCE3",
+        lightUiTheme.danger, lightUiTheme.dangerSolid, lightUiTheme.dangerSolidHover,
+        lightUiTheme.ghostHover, lightUiTheme.sidebar,
+        "#DFE7F3", "#205BCD",
         {{{"#E4EFFF", "#205BCD"}, {"#DDF5EC", "#086649"}, {"#FFF1D9", "#8D5100"}, {"#FFE9ED", "#A62C43"}}}
     };
     static constexpr DialogColors darkColors{
@@ -76,7 +87,10 @@ const DialogColors &dialogColors(bool dark)
         darkUiTheme.primary, "#2758B9",
         "#2E3542", "#394960", "#3A4354", "#31425C",
         "#26354B", "#394960", "#31425C",
-        "#C34748", "#32425A", "#74ABFF",
+        darkUiTheme.danger, darkUiTheme.dangerFill, darkUiTheme.dangerSoftBorder, "#5A3042",
+        "#FFB6C4", darkUiTheme.dangerSolid, darkUiTheme.dangerSolidHover,
+        darkUiTheme.ghostHover, darkUiTheme.sidebar,
+        "#32425A", "#74ABFF",
         {{{"#293F62", "#96C4FF"}, {"#204441", "#67D391"}, {"#473620", "#FFCA83"}, {"#4A2637", "#FFB6C4"}}}
     };
     return dark ? darkColors : light;
@@ -97,54 +111,92 @@ const char *buttonRoleName(ButtonRole role)
     switch (role) {
     case ButtonRole::Primary: return "primary";
     case ButtonRole::Secondary: return "secondary";
+    case ButtonRole::Ghost: return "ghost";
     case ButtonRole::Subtle: return "subtle";
     case ButtonRole::Danger: return "danger";
+    case ButtonRole::DangerSoft: return "dangerSoft";
     }
     Q_UNREACHABLE_RETURN("secondary");
 }
 
 QString dialogStyle(const DialogColors &colors)
 {
-    auto style = QStringLiteral(R"(
-        QWidget[dialogPart="body"] { background: %1; }
-        QFrame[dialogPart="card"] { background: %2; border: 1px solid %3; border-radius: 10px; }
-        QWidget[dialogPart="footer"] { background: %4; }
-        QFrame[dialogPart="divider"] { background: %5; border: none; }
-        QLabel[dialogText="primary"], QLabel[dialogText="title"], QCheckBox[dialogCheck="true"] { color: %6; }
-        QLabel[dialogText="secondary"] { color: %7; }
-        QLabel[dialogText="muted"] { color: %10; }
-        QTextEdit[dialogPart="message"] { background: transparent; border: none; color: %6; selection-background-color: %8; }
+    QString style = QStringLiteral(R"(
+        QWidget[dialogPart="body"] { background: @window; }
+        QFrame[dialogPart="card"] { background: @surface; border: 1px solid @cardBorder; border-radius: 10px; }
+        QWidget[dialogPart="footer"] { background: @footer; }
+        QFrame[dialogPart="divider"] { background: @divider; border: none; }
+        QLabel[dialogText="primary"], QLabel[dialogText="title"], QCheckBox[dialogCheck="true"] { color: @text; }
+        QLabel[dialogText="secondary"] { color: @secondaryText; }
+        QLabel[dialogText="muted"] { color: @disabledText; }
+        QTextEdit[dialogPart="message"] { background: transparent; border: none; color: @text; selection-background-color: @primary; }
         QLabel[dialogText] { background: transparent; }
-        QLabel[dialogText="accent"] { color: %9; }
-    )").arg(colors.window, colors.surface, colors.cardBorder, colors.footer, colors.divider,
-             colors.text, colors.secondaryText, colors.primary, colors.accent, colors.disabledText);
-    style += QStringLiteral(R"(
+        QLabel[dialogText="accent"] { color: @accent; }
         QLineEdit[dialogInput="true"] {
-            background: %1; color: %2; placeholder-text-color: %3;
-            border: 1px solid %4; border-radius: 7px; padding: 0 10px;
-            selection-background-color: %5; selection-color: white;
+            background: @input; color: @text; placeholder-text-color: @disabledText;
+            border: 1px solid @inputBorder; border-radius: 7px; padding: 0 10px;
+            selection-background-color: @primary; selection-color: white;
         }
-        QLineEdit[dialogInput="true"]:focus { border-color: %6; }
+        QLineEdit[dialogInput="true"]:focus { border-color: @focus; }
+        QComboBox[dialogInput="true"] {
+            background: @input; color: @text; border: 1px solid @inputBorder;
+            border-radius: 7px; padding: 0 10px;
+        }
+        QComboBox[dialogInput="true"]:focus { border-color: @focus; }
+        QComboBox[dialogInput="true"]:disabled { color: @disabledText; }
+        QComboBox[dialogInput="true"]::drop-down { border: none; width: 22px; }
         QPushButton[dialogButton] { border: 1px solid transparent; border-radius: 7px; padding: 0 16px; }
         QPushButton[dialogInline="true"] { padding: 0 12px; }
-        QPushButton[dialogButton="primary"] { background: %5; color: white; }
-        QPushButton[dialogButton="primary"]:hover, QPushButton[dialogButton="primary"]:pressed { background: %7; }
-        QPushButton[dialogButton="danger"] { background: %8; color: white; }
-        QPushButton[dialogButton="danger"]:hover, QPushButton[dialogButton="danger"]:pressed { background: #A62C43; }
-    )").arg(colors.input, colors.text, colors.disabledText, colors.inputBorder, colors.primary, colors.focus,
-             colors.primaryHover, colors.danger);
-    style += QStringLiteral(R"(
-        QPushButton[dialogButton="secondary"] { background: %1; border-color: %2; color: %3; }
-        QPushButton[dialogButton="secondary"]:hover { background: %4; }
-        QPushButton[dialogButton="secondary"]:pressed { background: %5; }
-        QPushButton[dialogButton="subtle"] { background: %6; border-color: %7; color: %3; }
-        QPushButton[dialogButton="subtle"]:hover, QPushButton[dialogButton="subtle"]:pressed { background: %8; }
-        QPushButton[dialogButton="secondary"]:focus, QPushButton[dialogButton="subtle"]:focus { border-color: %9; }
-        QPushButton[dialogButton="primary"]:focus, QPushButton[dialogButton="danger"]:focus { border-color: %3; }
-        QPushButton[dialogButton]:disabled { background: %10; border-color: %11; color: %12; }
-    )").arg(colors.secondary, colors.secondaryBorder, colors.text, colors.secondaryHover, colors.secondaryPressed,
-             colors.subtle, colors.subtleBorder, colors.subtleHover, colors.accent, colors.footer, colors.border,
-             colors.disabledText);
+        QPushButton[dialogButton="primary"] { background: @primary; color: white; }
+        QPushButton[dialogButton="primary"]:hover, QPushButton[dialogButton="primary"]:pressed { background: @primaryHover; }
+        QPushButton[dialogButton="danger"] { background: @dangerSolid; color: white; }
+        QPushButton[dialogButton="danger"]:hover, QPushButton[dialogButton="danger"]:pressed { background: @dangerSolidHover; }
+        QPushButton[dialogButton="dangerSoft"] { background: @dangerFill; border-color: @dangerSoftBorder; color: @dangerSoftText; }
+        QPushButton[dialogButton="dangerSoft"]:hover, QPushButton[dialogButton="dangerSoft"]:pressed { background: @dangerSoftHover; }
+        QPushButton[dialogButton="secondary"] { background: @secondary; border-color: @secondaryBorder; color: @text; }
+        QPushButton[dialogButton="secondary"]:hover { background: @secondaryHover; }
+        QPushButton[dialogButton="secondary"]:pressed { background: @secondaryPressed; }
+        QPushButton[dialogButton="ghost"] { background: transparent; border-color: transparent; color: @accent; }
+        QPushButton[dialogButton="ghost"]:hover, QPushButton[dialogButton="ghost"]:pressed { background: @ghostHover; }
+        QPushButton[dialogButton="subtle"] { background: transparent; border-color: transparent; color: @text; }
+        QPushButton[dialogButton="subtle"]:hover, QPushButton[dialogButton="subtle"]:pressed { background: @ghostHover; }
+        QPushButton[dialogButton="secondary"]:focus, QPushButton[dialogButton="ghost"]:focus,
+        QPushButton[dialogButton="subtle"]:focus, QPushButton[dialogButton="dangerSoft"]:focus { border-color: @accent; }
+        QPushButton[dialogButton="primary"]:focus, QPushButton[dialogButton="danger"]:focus { border-color: @text; }
+        QPushButton[dialogButton]:disabled { background: @footer; border-color: @border; color: @disabledText; }
+        QFrame[segmentContainer="true"] { background: @footer; border: 1px solid @cardBorder; border-radius: 8px; }
+        QPushButton[segmentButton="true"] {
+            background: transparent; border: 1px solid transparent; border-radius: 6px;
+            color: @secondaryText; padding: 0 8px;
+        }
+        QPushButton[segmentButton="true"]:hover { background: @ghostHover; color: @text; }
+        QPushButton[segmentButton="true"]:checked {
+            background: @surface; border-color: @focus; color: @accent; font-weight: 600;
+        }
+        QPushButton[segmentButton="true"]:disabled { color: @disabledText; }
+    )");
+    const std::array replacements{
+        std::pair{"@window", colors.window}, std::pair{"@surface", colors.surface},
+        std::pair{"@cardBorder", colors.cardBorder}, std::pair{"@footer", colors.footer},
+        std::pair{"@divider", colors.divider}, std::pair{"@text", colors.text},
+        std::pair{"@secondaryText", colors.secondaryText}, std::pair{"@disabledText", colors.disabledText},
+        std::pair{"@accent", colors.accent}, std::pair{"@primary", colors.primary},
+        std::pair{"@primaryHover", colors.primaryHover}, std::pair{"@input", colors.input},
+        std::pair{"@inputBorder", colors.inputBorder}, std::pair{"@focus", colors.focus},
+        std::pair{"@dangerSolid", colors.dangerSolid}, std::pair{"@dangerSolidHover", colors.dangerSolidHover},
+        std::pair{"@dangerFill", colors.dangerFill}, std::pair{"@dangerSoftBorder", colors.dangerSoftBorder},
+        std::pair{"@dangerSoftHover", colors.dangerSoftHover}, std::pair{"@dangerSoftText", colors.dangerSoftText},
+        std::pair{"@secondary", colors.secondary}, std::pair{"@secondaryBorder", colors.secondaryBorder},
+        std::pair{"@secondaryHover", colors.secondaryHover}, std::pair{"@secondaryPressed", colors.secondaryPressed},
+        std::pair{"@ghostHover", colors.ghostHover}, std::pair{"@border", colors.border},
+    };
+    // 先替换较长令牌，避免 @secondary 误伤 @secondaryBorder 等前缀重合项。
+    auto ordered = replacements;
+    std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) {
+        return std::strlen(a.first) > std::strlen(b.first);
+    });
+    for (const auto &[token, value] : ordered)
+        style.replace(QString::fromLatin1(token), QString::fromLatin1(value));
     for (size_t i = 0; i < colors.semantic.size(); ++i) {
         const auto &[background, foreground] = colors.semantic[i];
         style += QStringLiteral("QLabel[dialogBadge=\"%1\"] { background: %2; color: %3; border-radius: 10px; padding: 0 8px; }\n")
@@ -204,7 +256,234 @@ QPushButton *makeButton(QWidget *parent, const QString &text, ButtonRole role, i
     setDialogFont(*button, pixels, weight);
     return button;
 }
+
+bool paletteDark(const QPalette &palette)
+{
+    // 自绘控件沿用面板的灰阶判断，保证离屏测试手动切换调色板时即时生效。
+    return qGray(palette.color(QPalette::Window).rgb()) < 128;
+}
 } // 匿名命名空间
+
+NavRowButton::NavRowButton(QWidget *parent, const QString &title) : QPushButton(title, parent)
+{
+    setAutoDefault(false);
+    setFlat(true);
+    setAttribute(Qt::WA_Hover);
+    setCursor(Qt::PointingHandCursor);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    value_ = new QLabel(this);
+    value_->setTextFormat(Qt::PlainText);
+    value_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    value_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    setDialogFont(*value_, 12);
+    value_->setStyleSheet(QStringLiteral("background:transparent;"));
+    updateValueColor();
+}
+
+void NavRowButton::setValueText(const QString &text)
+{
+    value_->setText(text);
+    layoutValue();
+}
+
+void NavRowButton::setValueTone(ValueTone tone)
+{
+    tone_ = tone;
+    updateValueColor();
+}
+
+void NavRowButton::setChevronVisible(bool visible)
+{
+    chevronVisible_ = visible;
+    layoutValue();
+    update();
+}
+
+QSize NavRowButton::sizeHint() const
+{
+    const int valueWidth = value_ ? value_->sizeHint().width() : 0;
+    const int width = fontMetrics().horizontalAdvance(text()) + valueWidth + 64;
+    return {qMax(120, width), 34};
+}
+
+QSize NavRowButton::minimumSizeHint() const
+{
+    return {72, 34};
+}
+
+void NavRowButton::layoutValue()
+{
+    if (!value_)
+        return;
+    const int rightMargin = chevronVisible_ ? 24 : 10;
+    const int available = qMax(0, width() - 20 - rightMargin);
+    const int wanted = qMin(value_->sizeHint().width(), qMax(0, width() * 2 / 3));
+    const int valueWidth = qMin(wanted, available);
+    value_->setGeometry(width() - rightMargin - valueWidth, 0, valueWidth, height());
+}
+
+void NavRowButton::updateValueColor()
+{
+    if (!value_)
+        return;
+    const auto &theme = uiTheme(paletteDark(palette()));
+    const char *color = theme.secondary;
+    switch (tone_) {
+    case ValueTone::Accent: color = theme.accent; break;
+    case ValueTone::Muted: color = theme.muted; break;
+    case ValueTone::Primary: color = theme.text; break;
+    case ValueTone::Secondary:
+    default: color = theme.secondary; break;
+    }
+    value_->setStyleSheet(QStringLiteral("background:transparent;color:%1;").arg(QLatin1StringView(color)));
+}
+
+void NavRowButton::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    const auto &theme = uiTheme(paletteDark(palette()));
+    const QRectF area = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    const bool hovered = underMouse() && isEnabled();
+    if (isDown() || hovered || hasFocus()) {
+        painter.setPen(hasFocus() ? QPen(QColor(theme.accent), 1) : QPen(Qt::NoPen));
+        painter.setBrush(isEnabled() ? QColor(isDown() ? theme.pressed : theme.ghostHover) : Qt::NoBrush);
+        painter.drawRoundedRect(area, 7, 7);
+    }
+    auto font = this->font();
+    font.setPixelSize(12);
+    painter.setFont(font);
+    const QFontMetrics metrics(font);
+    const int left = 10;
+    const int titleRight = (value_ ? value_->x() : width() - 10) - 8;
+    const int titleWidth = qMax(0, titleRight - left);
+    painter.setPen(QColor(isEnabled() ? theme.text : theme.disabled));
+    const auto shown = metrics.elidedText(text(), Qt::ElideRight, titleWidth);
+    painter.drawText(QRect(left, 0, titleWidth, height()), Qt::AlignLeft | Qt::AlignVCenter, shown);
+    if (chevronVisible_) {
+        painter.setPen(QColor(theme.secondary));
+        painter.drawText(QRect(width() - 20, 0, 14, height()), Qt::AlignCenter, QStringLiteral("›"));
+    }
+}
+
+void NavRowButton::resizeEvent(QResizeEvent *event)
+{
+    QPushButton::resizeEvent(event);
+    layoutValue();
+}
+
+void NavRowButton::changeEvent(QEvent *event)
+{
+    QPushButton::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange ||
+        event->type() == QEvent::EnabledChange) {
+        updateValueColor();
+        update();
+    }
+}
+
+bool NavRowButton::event(QEvent *event)
+{
+    if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverLeave)
+        update();
+    return QPushButton::event(event);
+}
+
+SegmentedControl::SegmentedControl(QWidget *parent) : QFrame(parent)
+{
+    setProperty("segmentContainer", true);
+    setAttribute(Qt::WA_StyledBackground);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    layout_ = new QHBoxLayout(this);
+    layout_->setContentsMargins(3, 3, 3, 3);
+    layout_->setSpacing(2);
+    group_ = new QButtonGroup(this);
+    group_->setExclusive(true);
+    connect(group_, &QButtonGroup::idClicked, this, &SegmentedControl::currentChanged);
+}
+
+QPushButton *SegmentedControl::addSegment(const QString &text, const QString &objectName, int id,
+                                         const QString &accessibleName)
+{
+    auto *button = new QPushButton(text, this);
+    button->setObjectName(objectName);
+    if (!accessibleName.isEmpty())
+        button->setAccessibleName(accessibleName);
+    else
+        button->setAccessibleName(text);
+    button->setCheckable(true);
+    button->setAutoDefault(false);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setProperty("segmentButton", true);
+    button->setFixedHeight(26);
+    setDialogFont(*button, 12);
+    layout_->addWidget(button, 1);
+    group_->addButton(button, id);
+    return button;
+}
+
+QPushButton *SegmentedControl::button(int id) const
+{
+    return qobject_cast<QPushButton *>(group_->button(id));
+}
+
+int SegmentedControl::currentId() const
+{
+    return group_->checkedId();
+}
+
+void SegmentedControl::setCurrentId(int id)
+{
+    if (auto *target = button(id)) {
+        if (!target->isChecked())
+            target->setChecked(true);
+    }
+}
+
+ToggleSwitch::ToggleSwitch(QWidget *parent, const QString &title, const QString &name)
+    : QCheckBox(title, parent)
+{
+    if (!name.isEmpty())
+        setObjectName(name);
+    setAccessibleName(title);
+    setFixedHeight(26);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setCursor(Qt::PointingHandCursor);
+}
+
+bool ToggleSwitch::hitButton(const QPoint &pos) const
+{
+    return rect().contains(pos);
+}
+
+void ToggleSwitch::paintEvent(QPaintEvent *)
+{
+    const bool dark = paletteDark(palette());
+    const auto &theme = uiTheme(dark);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto textFont = this->font();
+    textFont.setPixelSize(12);
+    painter.setFont(textFont);
+    const bool disabled = !isEnabled();
+    painter.setPen(QColor(disabled ? theme.disabled : theme.text));
+    const QRect textArea = rect().adjusted(0, 0, -40, 0);
+    painter.drawText(textArea, Qt::AlignLeft | Qt::AlignVCenter,
+                     fontMetrics().elidedText(text(), Qt::ElideRight, qMax(0, textArea.width())));
+    const QRectF track(width() - 33, 5, 32, 16);
+    painter.setPen(Qt::NoPen);
+    const QColor base = isChecked() ? QColor(theme.primary)
+                                    : QColor(dark ? "#505E71" : "#A5B2C6");
+    painter.setBrush(disabled ? base.darker(120) : base);
+    painter.drawRoundedRect(track, 8, 8);
+    painter.setBrush(QColor(dark ? "#EDF3FC" : "#FFFFFF"));
+    painter.drawEllipse(track.left() + (isChecked() ? 18 : 2), 7, 12, 12);
+    if (hasFocus()) {
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QColor(theme.accent));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5);
+    }
+}
 
 class DialogHeaderIcon final : public QWidget {
 public:
@@ -563,6 +842,30 @@ QPushButton *UnifiedDialog::makeInlineButton(QWidget *parent, const QString &tex
     button->setProperty("dialogInline", true);
     button->setFixedHeight(28);
     return button;
+}
+
+QPushButton *UnifiedDialog::makeRoleButton(QWidget *parent, const QString &text, ButtonRole role, int pixels)
+{
+    return makeButton(parent, text, role, pixels);
+}
+
+void UnifiedDialog::setButtonRole(QPushButton &button, ButtonRole role)
+{
+    button.setProperty("dialogButton", buttonRoleName(role));
+    const bool strong = role == ButtonRole::Primary || role == ButtonRole::Danger;
+    auto font = button.font();
+    font.setWeight(strong ? QFont::DemiBold : QFont::Normal);
+    button.setFont(font);
+    if (button.testAttribute(Qt::WA_WState_Polished)) {
+        button.style()->unpolish(&button);
+        button.style()->polish(&button);
+    }
+    button.update();
+}
+
+QString UnifiedDialog::themeStyleSheet(bool dark)
+{
+    return dialogStyle(dialogColors(dark));
 }
 
 QFrame *UnifiedDialog::makeDivider(QWidget *parent)

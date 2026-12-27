@@ -137,44 +137,23 @@ DesktopTray::DesktopTray(QWidget &window) : QObject(&window), window_(window), i
     icon_.setIcon(qApp->windowIcon());
 #endif
     icon_.setToolTip(idleToolTip());
-    auto *open = menu_.addAction(tr("控制中心"));
+    auto *open = menu_.addAction(tr("打开控制中心"));
     open->setObjectName("trayOpenControlCenter");
     open->setMenuRole(QAction::NoRole);
     connect(open, &QAction::triggered, this, [this] { openDevicesWindow(window_); });
-    auto *autoStart = menu_.addAction(tr("开机自动启动"));
-    autoStart->setObjectName("trayAutoStartSetting");
-    autoStart->setCheckable(true);
-    autoStart->setChecked(isAutoStartEnabled());
-    connect(&menu_, &QMenu::aboutToShow, autoStart, [autoStart] {
-        const QSignalBlocker block(autoStart);
-        autoStart->setChecked(isAutoStartEnabled());
-    });
-    connect(autoStart, &QAction::triggered, this, [this, autoStart](bool enabled) {
-        QString error;
-        if (setAutoStartEnabled(enabled, &error))
-            return;
-        {
-            const QSignalBlocker block(autoStart);
-            autoStart->setChecked(!enabled);
-        }
-        MessageDialog::warning(&window_, autoStart->text(), error);
-    });
     stop_ = menu_.addAction(tr("停止共享"));
     stop_->setVisible(false);
     menu_.addSeparator();
-    auto *version = menu_.addAction(tr("当前版本：v%1 (%2)")
-                                    .arg(QStringLiteral(WWMM_VERSION_STRING), QSysInfo::buildCpuArchitecture()));
-    version->setObjectName("trayVersionInfo");
-    version->setEnabled(false);
-    version->setMenuRole(QAction::NoRole);
+    auto *settings = menu_.addAction(tr("设置中心…"));
+    settings->setObjectName("trayOpenSettingsCenter");
+    settings->setMenuRole(QAction::NoRole);
+    connect(settings, &QAction::triggered, this, [this] {
+        showDevicesWindow(window_);
+        if (auto *panel = window_.findChild<DevicesPanel *>())
+            panel->openSettingsCenter();
+    });
     update_ = new DesktopUpdate(menu_, window, this);
-#ifdef Q_OS_MACOS
-    // 菜单栏常驻模式可从状态图标打开同一个关于窗口。
-    auto *about = menu_.addAction(tr("关于 WWMM Remote…"));
-    about->setObjectName("trayOpenAboutDialog");
-    about->setMenuRole(QAction::NoRole);
-    connect(about, &QAction::triggered, this, [this] { showAboutDialog(&window_); });
-#endif
+    menu_.addSeparator();
     auto *quit = menu_.addAction(tr("退出 WWMM Remote"));
     quit->setMenuRole(QAction::NoRole);
     connect(quit, &QAction::triggered, qApp, &QCoreApplication::quit);

@@ -1,14 +1,18 @@
 package com.wwmm.remote.ui.components
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,23 +26,26 @@ import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +55,7 @@ import com.wwmm.remote.core.ConnectionRouteKind
 import com.wwmm.remote.core.DesktopOs
 import com.wwmm.remote.ui.theme.LocalWwmmColors
 import com.wwmm.remote.ui.theme.WwmmElevation
+import com.wwmm.remote.ui.theme.actionElevation
 import com.wwmm.remote.ui.theme.wwmmElevation
 
 /** 通用圆角卡片容器：通过语义色板控制背景、描边与选中态。 */
@@ -349,7 +357,381 @@ fun SettingRow(
     }
 }
 
-/** 行内小按钮（次要操作）。 */
+/**
+ * 按钮家族统一底层：负责圆角、描边、按压反馈、加载转圈与禁用态绘制。
+ * 所有公开按钮组件均通过语义色板传入具体颜色，不在此处硬编码浅/深色值。
+ */
+@Composable
+private fun WwmmButtonSurface(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color?,
+    cornerRadius: Dp,
+    enabled: Boolean,
+    loading: Boolean,
+    loadingText: String,
+    leadingIcon: ImageVector?,
+    fontSize: TextUnit,
+    fontWeight: FontWeight,
+    contentPadding: PaddingValues,
+    withElevation: Boolean = false,
+    pressedColor: Color? = null
+) {
+    val colors = LocalWwmmColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    // loading 期间保留可用视觉态但禁止重复点击，避免重复提交。
+    val clickable = enabled && !loading
+    val shape = RoundedCornerShape(cornerRadius)
+    // 先绘制外阴影再裁切圆角与背景，避免 clip 提前裁掉 actionElevation 的外阴影。
+    var boxModifier = modifier
+        .defaultMinSize(minHeight = 36.dp)
+        .then(
+            if (withElevation && clickable) {
+                Modifier.actionElevation(colors, cornerRadius)
+            } else {
+                Modifier
+            }
+        )
+        .clip(shape)
+        .background(
+            if (pressedColor != null && pressed && clickable) pressedColor else containerColor
+        )
+    if (borderColor != null) {
+        boxModifier = boxModifier.border(1.dp, borderColor, shape)
+    }
+    boxModifier = boxModifier.clickable(
+        enabled = clickable,
+        role = Role.Button,
+        interactionSource = interactionSource,
+        indication = LocalIndication.current,
+        onClick = onClick
+    )
+    Box(
+        modifier = boxModifier.padding(contentPadding),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(15.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor
+                )
+                Spacer(Modifier.width(6.dp))
+            } else if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                text = if (loading) loadingText else text,
+                color = contentColor,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** L1 Primary Solid：实心蓝底白字主操作按钮（圆角 9dp）。 */
+@Composable
+fun WwmmPrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    loadingText: String = text,
+    leadingIcon: ImageVector? = null,
+    fontSize: TextUnit = 13.sp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+) {
+    val colors = LocalWwmmColors.current
+    WwmmButtonSurface(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        containerColor = if (enabled) colors.buttonPrimary else colors.buttonPrimary.copy(alpha = 0.45f),
+        contentColor = colors.onPrimary.copy(alpha = if (enabled) 1f else 0.78f),
+        borderColor = null,
+        cornerRadius = 9.dp,
+        enabled = enabled,
+        loading = loading,
+        loadingText = loadingText,
+        leadingIcon = leadingIcon,
+        fontSize = fontSize,
+        fontWeight = FontWeight.SemiBold,
+        contentPadding = contentPadding,
+        withElevation = true
+    )
+}
+
+/** L2 Secondary Outlined：浅底描边次操作按钮（圆角 9dp）。 */
+@Composable
+fun WwmmSecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    loadingText: String = text,
+    leadingIcon: ImageVector? = null,
+    fontSize: TextUnit = 13.sp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+) {
+    val colors = LocalWwmmColors.current
+    WwmmButtonSurface(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        containerColor = if (enabled) colors.surface else colors.surfaceElevated,
+        contentColor = if (enabled) colors.textPrimary else colors.textMuted,
+        borderColor = if (enabled) colors.borderCard else colors.border,
+        cornerRadius = 9.dp,
+        enabled = enabled,
+        loading = loading,
+        loadingText = loadingText,
+        leadingIcon = leadingIcon,
+        fontSize = fontSize,
+        fontWeight = FontWeight.Medium,
+        contentPadding = contentPadding
+    )
+}
+
+/** L3 Ghost：透明背景轻量按钮，按压时使用 ghostHover 语义底色反馈（圆角 8dp）。 */
+@Composable
+fun WwmmGhostButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    loadingText: String = text,
+    leadingIcon: ImageVector? = null,
+    tint: Color? = null,
+    fontSize: TextUnit = 13.sp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+) {
+    val colors = LocalWwmmColors.current
+    val activeTint = tint ?: colors.primary
+    WwmmButtonSurface(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        containerColor = Color.Transparent,
+        contentColor = if (enabled) activeTint else colors.textMuted,
+        borderColor = null,
+        cornerRadius = 8.dp,
+        enabled = enabled,
+        loading = loading,
+        loadingText = loadingText,
+        leadingIcon = leadingIcon,
+        fontSize = fontSize,
+        fontWeight = FontWeight.Medium,
+        contentPadding = contentPadding,
+        pressedColor = if (enabled) colors.ghostHover else null
+    )
+}
+
+/** L4 Danger Soft：浅红底描边危险按钮，用于卡片内解绑/退出登录等操作（圆角 9dp）。 */
+@Composable
+fun WwmmDangerSoftButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    loadingText: String = text,
+    leadingIcon: ImageVector? = null,
+    fontSize: TextUnit = 13.sp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+) {
+    val colors = LocalWwmmColors.current
+    WwmmButtonSurface(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        containerColor = if (enabled) colors.dangerBg else colors.surfaceElevated,
+        contentColor = if (enabled) colors.dangerFg else colors.textMuted,
+        borderColor = if (enabled) colors.dangerSoftBorder else colors.border,
+        cornerRadius = 9.dp,
+        enabled = enabled,
+        loading = loading,
+        loadingText = loadingText,
+        leadingIcon = leadingIcon,
+        fontSize = fontSize,
+        fontWeight = FontWeight.Medium,
+        contentPadding = contentPadding
+    )
+}
+
+/** L4 Danger Solid：实心红底白字高危确认按钮，用于二次确认弹窗（圆角 9dp）。 */
+@Composable
+fun WwmmDangerSolidButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    loadingText: String = text,
+    leadingIcon: ImageVector? = null,
+    fontSize: TextUnit = 13.sp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+) {
+    val colors = LocalWwmmColors.current
+    WwmmButtonSurface(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        containerColor = if (enabled) colors.dangerSolid else colors.dangerSolid.copy(alpha = 0.45f),
+        contentColor = colors.onPrimary.copy(alpha = if (enabled) 1f else 0.78f),
+        borderColor = null,
+        cornerRadius = 9.dp,
+        enabled = enabled,
+        loading = loading,
+        loadingText = loadingText,
+        leadingIcon = leadingIcon,
+        fontSize = fontSize,
+        fontWeight = FontWeight.SemiBold,
+        contentPadding = contentPadding
+    )
+}
+
+/**
+ * L3 整行导航条目：整行可点击，左侧圆点/图标 + 标题/副标题，右侧摘要 + 可选更新红点 + 箭头。
+ * [selected] 为 true 时使用 surfaceSelected 背景与 borderSelected 描边，供折叠屏左侧导航复用。
+ */
+@Composable
+fun WwmmNavRow(
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    trailingText: String? = null,
+    selected: Boolean = false,
+    leadingIcon: ImageVector? = null,
+    showUpdateDot: Boolean = false
+) {
+    val colors = LocalWwmmColors.current
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) colors.surfaceSelected else Color.Transparent)
+            .border(1.dp, if (selected) colors.borderSelected else Color.Transparent, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (leadingIcon != null) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) colors.surface else colors.surfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = if (selected) colors.primary else colors.textSecondary,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) colors.primary else colors.borderSelected)
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = colors.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (!trailingText.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = trailingText,
+                color = colors.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1
+            )
+        }
+        if (showUpdateDot) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(colors.dangerSolid)
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = "›",
+            color = colors.textMuted,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+/** 密码输入框尾部统一内联 Ghost 按钮，显示/隐藏密码。 */
+@Composable
+fun WwmmPasswordToggle(
+    visible: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val colors = LocalWwmmColors.current
+    WwmmGhostButton(
+        text = if (visible) "隐藏" else "显示",
+        onClick = onToggle,
+        modifier = modifier,
+        enabled = enabled,
+        tint = colors.textSecondary,
+        fontSize = 12.sp,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+    )
+}
+
+/** 行内小按钮（次要操作）：兼容既有调用并复用统一 L2/L4 按钮样式。 */
 @Composable
 fun SmallActionButton(
     text: String,
@@ -358,28 +740,24 @@ fun SmallActionButton(
     enabled: Boolean = true,
     danger: Boolean = false
 ) {
-    val colors = LocalWwmmColors.current
-    val bg = if (danger) colors.dangerBg else colors.surfaceElevated
-    val fg = when {
-        !enabled -> colors.textMuted
-        danger -> colors.dangerFg
-        else -> colors.textPrimary
-    }
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .border(1.dp, if (danger) colors.dangerFg.copy(alpha = 0.35f) else colors.borderCard, RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
+    val compactPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+    if (danger) {
+        WwmmDangerSoftButton(
             text = text,
-            color = fg,
+            onClick = onClick,
+            modifier = modifier,
+            enabled = enabled,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
+            contentPadding = compactPadding
+        )
+    } else {
+        WwmmSecondaryButton(
+            text = text,
+            onClick = onClick,
+            modifier = modifier,
+            enabled = enabled,
+            fontSize = 12.sp,
+            contentPadding = compactPadding
         )
     }
 }
@@ -394,9 +772,10 @@ fun SafetyAlertHost(container: AppContainer) {
         title = { Text("安全提醒") },
         text = { Text(current.message) },
         confirmButton = {
-            TextButton(onClick = { container.dismissSafetyAlert(current.id) }) {
-                Text("我知道了")
-            }
+            WwmmPrimaryButton(
+                text = "我知道了",
+                onClick = { container.dismissSafetyAlert(current.id) }
+            )
         }
     )
 }

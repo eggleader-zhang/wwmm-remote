@@ -12,13 +12,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -36,6 +32,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wwmm.remote.BuildConfig
 import com.wwmm.remote.core.UpdateState
+import com.wwmm.remote.ui.components.WwmmDangerSoftButton
+import com.wwmm.remote.ui.components.WwmmGhostButton
+import com.wwmm.remote.ui.components.WwmmPrimaryButton
+import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.theme.LocalWwmmColors
 import java.util.Locale
 
@@ -203,13 +203,12 @@ fun UpdateDialog(
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp
                             )
-                            OutlinedButton(
+                            WwmmSecondaryButton(
+                                text = "开启未知来源安装权限",
                                 onClick = onOpenInstallPermissionSettings,
                                 modifier = Modifier.fillMaxWidth(),
-                                shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
-                            ) {
-                                Text("开启未知来源安装权限", fontSize = 13.sp)
-                            }
+                                fontSize = 13.sp
+                            )
                         } else {
                             Text(
                                 text = "点击“立即安装”将唤起系统安装器完成升级。",
@@ -237,75 +236,61 @@ fun UpdateDialog(
         confirmButton = {
             when (state) {
                 UpdateState.Idle -> {
-                    Button(
+                    WwmmPrimaryButton(
+                        text = "检查更新",
                         onClick = onCheckAgain,
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.buttonPrimary,
-                            contentColor = colors.onPrimary
-                        )
-                    ) {
-                        Text("检查更新")
-                    }
+                        fontSize = 13.sp
+                    )
                 }
                 UpdateState.Checking -> {
-                    TextButton(onClick = {}, enabled = false) {
-                        Text("请稍候")
-                    }
+                    WwmmPrimaryButton(
+                        text = "请稍候",
+                        onClick = {},
+                        enabled = false,
+                        fontSize = 13.sp
+                    )
                 }
                 UpdateState.UpToDate -> {
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭")
-                    }
+                    WwmmSecondaryButton(
+                        text = "关闭",
+                        onClick = onDismiss,
+                        fontSize = 13.sp
+                    )
                 }
                 is UpdateState.Available -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
+                        WwmmSecondaryButton(
+                            text = "浏览器下载",
                             onClick = { onOpenBrowser(state.info) },
-                            shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
-                        ) {
-                            Text("浏览器下载", fontSize = 12.sp)
-                        }
-                        Button(
+                            fontSize = 12.sp
+                        )
+                        WwmmPrimaryButton(
+                            text = "立即下载安装",
                             onClick = { onDownload(state.info) },
-                            shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.buttonPrimary,
-                                contentColor = colors.onPrimary
-                            )
-                        ) {
-                            Text("立即下载安装", fontSize = 12.sp)
-                        }
+                            fontSize = 12.sp
+                        )
                     }
                 }
                 is UpdateState.Downloading -> {
-                    TextButton(onClick = onCancelDownload) {
-                        Text("取消下载", color = colors.dangerFg)
-                    }
+                    WwmmDangerSoftButton(
+                        text = "取消下载",
+                        onClick = onCancelDownload,
+                        fontSize = 13.sp
+                    )
                 }
                 is UpdateState.ReadyToInstall -> {
-                    Button(
+                    WwmmPrimaryButton(
+                        text = "立即安装",
                         onClick = { onInstall(state.apkFile) },
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.buttonPrimary,
-                            contentColor = colors.onPrimary
-                        )
-                    ) {
-                        Text("立即安装")
-                    }
+                        fontSize = 13.sp
+                    )
                 }
                 is UpdateState.Error -> {
-                    Button(
+                    WwmmPrimaryButton(
+                        text = "重试",
                         onClick = onCheckAgain,
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.buttonPrimary,
-                            contentColor = colors.onPrimary
-                        )
-                    ) {
-                        Text("重试")
-                    }
+                        fontSize = 13.sp
+                    )
                 }
             }
         },
@@ -315,20 +300,26 @@ fun UpdateDialog(
                 UpdateState.Checking,
                 UpdateState.UpToDate -> Unit
                 is UpdateState.Available -> {
-                    TextButton(onClick = onDismiss) {
-                        Text("稍后")
-                    }
+                    WwmmGhostButton(
+                        text = "稍后",
+                        onClick = onDismiss,
+                        fontSize = 13.sp
+                    )
                 }
                 is UpdateState.Downloading -> Unit
                 is UpdateState.ReadyToInstall -> {
-                    TextButton(onClick = onDismiss) {
-                        Text("稍后安装")
-                    }
+                    WwmmSecondaryButton(
+                        text = "稍后安装",
+                        onClick = onDismiss,
+                        fontSize = 13.sp
+                    )
                 }
                 is UpdateState.Error -> {
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭")
-                    }
+                    WwmmSecondaryButton(
+                        text = "关闭",
+                        onClick = onDismiss,
+                        fontSize = 13.sp
+                    )
                 }
             }
         }

@@ -19,6 +19,7 @@
 #include <QThread>
 #ifdef Q_OS_MACOS
 #include <QAction>
+#include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
 #endif
@@ -120,6 +121,9 @@ int main(int argc, char **argv)
     auto *applicationMenu = appMenu.addMenu(app.applicationName());
     auto *controlCenter = applicationMenu->addAction(QObject::tr("控制中心"));
     controlCenter->setMenuRole(QAction::ApplicationSpecificRole);
+    auto *preferences = applicationMenu->addAction(QObject::tr("设置…"));
+    preferences->setMenuRole(QAction::PreferencesRole);
+    preferences->setShortcut(QKeySequence::Preferences);
     auto *aboutRole = applicationMenu->addAction(QObject::tr("关于 WWMM Remote"));
     aboutRole->setMenuRole(QAction::AboutRole);
     auto *quitRole = applicationMenu->addAction(QObject::tr("退出"));
@@ -139,6 +143,11 @@ int main(int argc, char **argv)
     });
     QObject::connect(aboutRole, &QAction::triggered, window.get(), [owner = window.get()] {
         wwmm::showAboutDialog(owner);
+    });
+    QObject::connect(preferences, &QAction::triggered, window.get(), [owner = window.get()] {
+        wwmm::showDevicesWindow(*owner);
+        if (auto *panel = owner->findChild<wwmm::DevicesPanel *>())
+            panel->openSettingsCenter();
     });
 #else
     std::unique_ptr<QWidget> window(wwmm::createDevicesPage(probe, store));

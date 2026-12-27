@@ -1,5 +1,6 @@
 #pragma once
 #include "pairing.h"
+#include "settings_dialog.h"
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
@@ -10,6 +11,7 @@ class QCheckBox;
 class QComboBox;
 class QDialog;
 class QFrame;
+class QHBoxLayout;
 class QHideEvent;
 class QLabel;
 class QLineEdit;
@@ -17,6 +19,7 @@ class QMenu;
 class QMenuBar;
 class QProgressBar;
 class QPushButton;
+class QResizeEvent;
 
 namespace wwmm
 {
@@ -36,18 +39,24 @@ class DevicesPanel final : public QWidget
     QMenu *settingsMenu() const { return settingsMenu_; }
     QMenu *aboutMenu() const { return aboutMenu_; }
     void openLastDevice();
+    // 打开独立设置中心并切换到指定分类；重复调用复用同一窗口。
+    void openSettingsCenter(SettingsSection section = SettingsSection::General);
+    void openDiagnosticsWindow();
 
   protected:
     void changeEvent(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void hideEvent(QHideEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
   private:
+    friend class SettingsDialog;
     void refreshTheme();
     void refreshList();
     void updateActions();
     void updateOffer();
     void updateLocalEndpoints();
+    void updateHeaderLayout();
     void openManualPairDialog();
     void openEditEndpointDialog();
     std::optional<Endpoint> reachableEndpoint(const QByteArray &key) const;
@@ -67,19 +76,23 @@ class DevicesPanel final : public QWidget
     DesktopSession *desktop_;
     InternetAccess *internet_;
     QMenu *settingsMenu_, *aboutMenu_;
+    QMenu *pairMenu_ = nullptr;
     DeviceList *list_;
     QFrame *divider_, *pairCodeCard_;
     std::optional<bool> darkTheme_;
-    QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_;
+    QWidget *toolbar_ = nullptr;
+    QHBoxLayout *headerLayout_ = nullptr;
+    QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_, *sourceBadge_;
     QLineEdit *code_;
     QComboBox *localEndpoints_;
     QCheckBox *pairAccess_;
     QProgressBar *pairCountdownBar_;
-    QPushButton *offer_, *copyCode_, *copyEndpoint_, *pair_;
+    QPushButton *pairMenuButton_, *settingsMenuButton_, *copyCode_, *copyEndpoint_, *pair_, *closePairCode_;
     AccountButton *accountButton_ = nullptr;
     QAction *view_, *control_, *directAccess_, *editEndpoint_, *repair_, *forget_, *autoConnect_;
-    QAction *manualPairAction_ = nullptr;
+    QAction *manualPairAction_ = nullptr, *offerAction_ = nullptr;
     QPointer<QDialog> manualPairDialog_;
+    QPointer<SettingsDialog> settingsDialog_;
     QTimer refresh_, countdown_, copyFeedback_, endpointCopyFeedback_, autoDial_;
     QString localEndpointSelection_;
     QByteArray actionKey_, repairKey_, pendingPeer_;

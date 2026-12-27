@@ -9,16 +9,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,6 +35,9 @@ import androidx.compose.ui.unit.sp
 import com.wwmm.remote.core.AccessModes
 import com.wwmm.remote.ui.components.AccessModeBadge
 import com.wwmm.remote.ui.components.OutlineBox
+import com.wwmm.remote.ui.components.WwmmPasswordToggle
+import com.wwmm.remote.ui.components.WwmmPrimaryButton
+import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.components.WwmmTextField
 import com.wwmm.remote.ui.theme.LocalWwmmColors
 
@@ -152,13 +149,11 @@ fun AccessPasswordDialog(
                         null
                     } else {
                         {
-                            IconButton(onClick = { showSecret = !showSecret }) {
-                                Icon(
-                                    imageVector = if (showSecret) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (showSecret) "隐藏密码" else "显示密码",
-                                    tint = colors.textSecondary
-                                )
-                            }
+                            // 统一使用内联 Ghost 显示/隐藏切换，与登录页密码框保持一致。
+                            WwmmPasswordToggle(
+                                visible = showSecret,
+                                onToggle = { showSecret = !showSecret }
+                            )
                         }
                     }
                 )
@@ -195,7 +190,8 @@ fun AccessPasswordDialog(
             }
         },
         confirmButton = {
-            TextButton(
+            WwmmPrimaryButton(
+                text = "验证并连接",
                 onClick = {
                     val trimmed = if (oneTime) secret.trim() else secret
                     if (trimmed.isEmpty()) {
@@ -206,14 +202,13 @@ fun AccessPasswordDialog(
                         onSubmit(trimmed, !oneTime && remember)
                     }
                 }
-            ) {
-                Text("验证", fontWeight = FontWeight.SemiBold)
-            }
+            )
         },
         dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("取消")
-            }
+            WwmmSecondaryButton(
+                text = "取消",
+                onClick = onCancel
+            )
         }
     )
 }

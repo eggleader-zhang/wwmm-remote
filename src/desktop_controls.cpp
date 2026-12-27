@@ -772,6 +772,8 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     localCursor_ = cursorAction(tr("是否显示本机鼠标"), QStringLiteral("viewer/showLocalCursor"));
     remoteCursor_ = cursorAction(tr("是否显示远程鼠标"), QStringLiteral("viewer/showRemoteCursor"));
     dynamicCursor_ = cursorAction(tr("动态同步远端光标"), QStringLiteral("viewer/dynamicCursor"));
+    localCursor_->setObjectName("localCursorVisible");
+    remoteCursor_->setObjectName("remoteCursorVisible");
     dynamicCursor_->setObjectName("dynamicCursor");
     const auto physicalKeysSetting = QStringLiteral("viewer/passthroughPhysicalKeys");
     physicalKeys_ = new QAction(tr("始终透传物理按键"), this);

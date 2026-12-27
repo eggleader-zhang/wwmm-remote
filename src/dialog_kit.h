@@ -1,20 +1,82 @@
 #pragma once
+#include <QCheckBox>
 #include <QDialog>
+#include <QFrame>
 #include <QMargins>
+#include <QPushButton>
 #include <optional>
 
-class QCheckBox;
-class QFrame;
 class QLabel;
 class QLineEdit;
-class QPushButton;
 class QTextEdit;
 class QHBoxLayout;
 class QVBoxLayout;
+class QButtonGroup;
 
 namespace wwmm {
 class DialogHeaderIcon;
 class DialogProgressBar;
+
+// 整行可点击的 L3 Ghost 导航行：左侧标题、右侧摘要值与箭头，静态透明。
+class NavRowButton final : public QPushButton {
+    Q_OBJECT
+public:
+    enum class ValueTone { Secondary, Accent, Muted, Primary };
+
+    explicit NavRowButton(QWidget *parent = nullptr, const QString &title = {});
+    QLabel *valueLabel() const { return value_; }
+    void setValueText(const QString &text);
+    void setValueTone(ValueTone tone);
+    void setChevronVisible(bool visible);
+
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void changeEvent(QEvent *event) override;
+    bool event(QEvent *event) override;
+
+private:
+    void updateValueColor();
+    void layoutValue();
+
+    QLabel *value_ = nullptr;
+    ValueTone tone_ = ValueTone::Secondary;
+    bool chevronVisible_ = true;
+};
+
+// 统一圆角轨道的分段控制器，供视图切换、访问模式与连接策略共同使用。
+class SegmentedControl final : public QFrame {
+    Q_OBJECT
+public:
+    explicit SegmentedControl(QWidget *parent = nullptr);
+    QPushButton *addSegment(const QString &text, const QString &objectName, int id,
+                            const QString &accessibleName = {});
+    QPushButton *button(int id) const;
+    int currentId() const;
+    void setCurrentId(int id);
+
+signals:
+    void currentChanged(int id);
+
+private:
+    QHBoxLayout *layout_ = nullptr;
+    QButtonGroup *group_ = nullptr;
+};
+
+// 统一浅/深主题开关，保留 QCheckBox 的点击与 toggled 语义。
+class ToggleSwitch : public QCheckBox {
+    Q_OBJECT
+public:
+    explicit ToggleSwitch(QWidget *parent = nullptr, const QString &title = {},
+                          const QString &name = {});
+
+protected:
+    bool hitButton(const QPoint &pos) const override;
+    void paintEvent(QPaintEvent *event) override;
+};
 
 // 统一标题区、内容卡片和底栏，窗口沿用 Qt 的原生装饰与焦点行为。
 class UnifiedDialog : public QDialog {
@@ -24,7 +86,7 @@ public:
     enum class Width { Compact = 400, Standard = 440, Wide = 480 };
     enum class Icon { None, App, Download, Info, Success, Warning, Error };
     enum class Tone { Info, Success, Warning, Error };
-    enum class ButtonRole { Primary, Secondary, Subtle, Danger };
+    enum class ButtonRole { Primary, Secondary, Ghost, Subtle, Danger, DangerSoft };
     enum class Side { Left, Right };
     enum class TextRole { Primary, Secondary, Accent, Muted };
 
@@ -45,6 +107,10 @@ public:
     static QLineEdit *makeInput(QWidget *parent);
     static QCheckBox *makeCheckBox(QWidget *parent, const QString &text);
     static QPushButton *makeInlineButton(QWidget *parent, const QString &text);
+    // 复用统一的 L1/L2/L3/L4 按钮、令牌样式表与分段控件。
+    static QPushButton *makeRoleButton(QWidget *parent, const QString &text, ButtonRole role, int pixels = 12);
+    static void setButtonRole(QPushButton &button, ButtonRole role);
+    static QString themeStyleSheet(bool dark);
     static QFrame *makeDivider(QWidget *parent);
     static void setMonospaceFont(QWidget &widget);
 

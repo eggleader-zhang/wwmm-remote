@@ -7,6 +7,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QDateTime>
 #include <QDialog>
 #include <QFrame>
@@ -665,6 +666,14 @@ private slots:
         preview(*auth, "auth-login");
         auto *stack = auth->findChild<QStackedWidget *>("accountAuthStack");
         QVERIFY(stack);
+        auto *segmentLogin = auth->findChild<QPushButton *>("accountAuthSegmentLogin");
+        auto *segmentRegister = auth->findChild<QPushButton *>("accountAuthSegmentRegister");
+        auto *segmentReset = auth->findChild<QPushButton *>("accountAuthSegmentReset");
+        QVERIFY(segmentLogin && segmentRegister && segmentReset);
+        QVERIFY(segmentLogin->isChecked() && segmentLogin->isVisible());
+        QCOMPARE(segmentLogin->text(), QStringLiteral("登录"));
+        QCOMPARE(segmentRegister->text(), QStringLiteral("注册"));
+        QCOMPARE(segmentReset->text(), QStringLiteral("重置密码"));
         QCOMPARE(stack->currentIndex(), 0);
         QVERIFY(auth->findChild<QWidget *>("accountLoginTab")->isVisible());
         QVERIFY(auth->findChild<QLineEdit *>("accountEmailInput"));
@@ -673,8 +682,10 @@ private slots:
                            auth->findChild<QPushButton *>("accountPasswordToggle"), "accountPasswordToggle");
         auto *toRegister = auth->findChild<QPushButton *>("accountToRegisterButton");
         QVERIFY(toRegister && toRegister->isVisible());
+        QCOMPARE(toRegister->property("dialogButton").toString(), QStringLiteral("ghost"));
         toRegister->click();
         QTRY_COMPARE(stack->currentIndex(), 1);
+        QVERIFY(segmentRegister->isChecked() && !segmentLogin->isChecked());
         QVERIFY(auth->findChild<QWidget *>("accountRegisterTab")->isVisible());
         QVERIFY(auth->findChild<QLineEdit *>("registerEmailInput"));
         QVERIFY(auth->findChild<QLineEdit *>("registerCodeInput"));
@@ -684,12 +695,16 @@ private slots:
         preview(*auth, "auth-register");
         auto *toLogin = auth->findChild<QPushButton *>("accountToLoginButton");
         QVERIFY(toLogin && toLogin->isVisible());
+        QCOMPARE(toLogin->property("dialogButton").toString(), QStringLiteral("ghost"));
         toLogin->click();
         QTRY_COMPARE(stack->currentIndex(), 0);
+        QVERIFY(segmentLogin->isChecked());
         auto *forgot = auth->findChild<QPushButton *>("accountForgotButton");
         QVERIFY(forgot && forgot->isVisible());
+        QCOMPARE(forgot->property("dialogButton").toString(), QStringLiteral("ghost"));
         forgot->click();
         QTRY_COMPARE(stack->currentIndex(), 2);
+        QVERIFY(segmentReset->isChecked());
         QVERIFY(auth->findChild<QWidget *>("accountResetTab")->isVisible());
         QVERIFY(auth->findChild<QLineEdit *>("resetEmailInput"));
         QVERIFY(auth->findChild<QLineEdit *>("resetCodeInput"));
@@ -809,7 +824,7 @@ private slots:
         auto *toolbar = accountButton->parentWidget();
         QVERIFY(toolbar && accountButton->isVisible());
         bool sawAccountButton = false;
-        const auto toolbarButtons = toolbar->findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly);
+        const auto toolbarButtons = toolbar->findChildren<QPushButton *>();
         for (auto *button : toolbarButtons) {
             if (!button->isVisible())
                 continue;
@@ -820,11 +835,18 @@ private slots:
             for (auto *other : toolbarButtons) {
                 if (other == button || !other->isVisible())
                     continue;
-                QVERIFY2(!button->geometry().intersects(other->geometry()),
+                const QRect otherRect(other->mapTo(&panel, QPoint()), other->size());
+                QVERIFY2(!rect.intersects(otherRect),
                          qPrintable(button->objectName() + QStringLiteral(" 与 ") + other->objectName()));
             }
         }
         QVERIFY(sawAccountButton);
+        auto *pairMenuButton = panel.findChild<QPushButton *>("pairMenuButton");
+        auto *settingsButton = panel.findChild<QPushButton *>("settingsMenuButton");
+        QVERIFY(pairMenuButton && pairMenuButton->isVisible());
+        QVERIFY(settingsButton && settingsButton->isVisible());
+        QVERIFY(panel.findChild<QWidget *>("sourceStatusBadge") &&
+                !panel.findChild<QWidget *>("sourceStatusBadge")->isVisible());
         auto *footerBar = panel.findChild<QWidget *>("accountFooterBar");
         QVERIFY(footerBar && footerBar->isVisible());
         const QRect footerRect(footerBar->mapTo(&panel, QPoint()), footerBar->size());
@@ -843,8 +865,24 @@ private slots:
         auto *popup = panel.findChild<QWidget *>("accountMenuPopup");
         QVERIFY(popup);
         QTRY_VERIFY(popup->isVisible());
+        QCOMPARE(popup->width(), 292);
         QVERIFY2(!containsAddressLike(*popup), "账号菜单不应展示服务器地址、IP 或 URL");
         preview(*popup, "account-menu");
+        QVERIFY(popup->findChild<QLabel *>("accountMenuAvatar"));
+        QVERIFY(popup->findChild<QLabel *>("accountMenuNickname"));
+        QVERIFY(popup->findChild<QLabel *>("accountMenuEmail"));
+        QVERIFY(popup->findChild<QLabel *>("accountMenuOnlineText"));
+        auto *logoutButton = popup->findChild<QPushButton *>("accountLogoutButton");
+        QVERIFY(logoutButton && logoutButton->isVisible());
+        QCOMPARE(logoutButton->property("dialogButton").toString(), QStringLiteral("dangerSoft"));
+        auto *accessModeButton = popup->findChild<QPushButton *>("accountAccessModeButton");
+        auto *accessModeValue = popup->findChild<QLabel *>("accountAccessModeValue");
+        auto *devicesButton = popup->findChild<QPushButton *>("accountDevicesButton");
+        auto *devicesCount = popup->findChild<QLabel *>("accountDevicesCount");
+        QVERIFY(accessModeButton && accessModeValue && devicesButton && devicesCount);
+        QVERIFY(accessModeButton->width() > 200 && devicesButton->width() > 200);
+        QCOMPARE(accessModeValue->text(), QStringLiteral("动态密码 ›"));
+        QVERIFY(devicesCount->text().endsWith(QStringLiteral(" 台 ›")));
         auto *quickCard = popup->findChild<QWidget *>("accountMenuOneTimeCard");
         auto *quickCode = popup->findChild<QLabel *>("accountMenuOneTimeCode");
         QVERIFY(quickCard && quickCard->isVisible());
@@ -1006,11 +1044,81 @@ private slots:
         QCOMPARE(androidOsBadge->text(), QStringLiteral("Android"));
         QCOMPARE(androidOsBadge->accessibleName(), QStringLiteral("Android 设备"));
         QCOMPARE(androidModeBadge->text(), QStringLiteral("仅主控"));
+        auto *unbindButton = androidCard->findChild<QPushButton *>("unbindAccountDeviceButton");
+        QVERIFY(unbindButton);
+        QCOMPARE(unbindButton->property("dialogButton").toString(), QStringLiteral("dangerSoft"));
+        auto *renameButton = androidCard->findChild<QPushButton *>("renameAccountDeviceButton");
+        QVERIFY(renameButton);
+        QCOMPARE(renameButton->property("dialogButton").toString(), QStringLiteral("secondary"));
         QVERIFY2(!containsAddressLike(*devicesDialog), "账号设备管理弹窗不应展示服务器地址或 IP");
         preview(*devicesDialog, "account-devices");
         devicesDialog->findChild<QPushButton *>("closeAccountDevicesDialog")->click();
         QTRY_VERIFY(!devicesDialog->isVisible());
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        // 设置中心账号页：摘要卡、访问验证分段、动态码快捷操作与连接策略同步。
+        panel.openSettingsCenter(SettingsSection::Account);
+        auto *settingsCenter = panel.findChild<SettingsDialog *>("settingsCenterDialog");
+        QVERIFY(settingsCenter);
+        QTRY_VERIFY(settingsCenter->isVisible());
+        QCOMPARE(settingsCenter->currentSection(), SettingsSection::Account);
+        QVERIFY(settingsCenter->findChild<QWidget *>("settingsPageAccount")->isVisible());
+        QVERIFY(settingsCenter->findChild<QWidget *>("settingsAccountLoggedIn")->isVisible());
+        auto *settingsAvatar = settingsCenter->findChild<QLabel *>("settingsAccountAvatar");
+        auto *settingsNickname = settingsCenter->findChild<QLabel *>("settingsAccountNickname");
+        auto *settingsEmail = settingsCenter->findChild<QLabel *>("settingsAccountEmail");
+        auto *settingsOnline = settingsCenter->findChild<QLabel *>("settingsAccountOnlineBadge");
+        auto *settingsCount = settingsCenter->findChild<QLabel *>("settingsAccountDeviceCount");
+        QVERIFY(settingsAvatar && settingsNickname && settingsEmail && settingsOnline && settingsCount);
+        QCOMPARE(settingsAvatar->text(), QStringLiteral("测"));
+        QCOMPARE(settingsNickname->text(), QStringLiteral("测试账号"));
+        QCOMPARE(settingsEmail->text(), QStringLiteral("tester@example.com"));
+        QCOMPARE(settingsOnline->text(), QStringLiteral("在线"));
+        QVERIFY(settingsCount->text().contains(QStringLiteral("台设备")));
+        auto *manageButton = settingsCenter->findChild<QPushButton *>("settingsManageDevicesButton");
+        auto *settingsLogoutButton = settingsCenter->findChild<QPushButton *>("settingsLogoutButton");
+        QVERIFY(manageButton && settingsLogoutButton);
+        QCOMPARE(manageButton->text(), QStringLiteral("管理设备"));
+        QCOMPARE(manageButton->property("dialogButton").toString(), QStringLiteral("secondary"));
+        QCOMPARE(settingsLogoutButton->text(), QStringLiteral("退出登录"));
+        QCOMPARE(settingsLogoutButton->property("dialogButton").toString(), QStringLiteral("dangerSoft"));
+        auto *allowControl = settingsCenter->findChild<QCheckBox *>("settingsAccountAllowControlSwitch");
+        QVERIFY(allowControl && allowControl->isChecked() && allowControl->isEnabled());
+        auto *settingsDirect = settingsCenter->findChild<QPushButton *>("settingsAccessModeDirect");
+        auto *settingsPassword = settingsCenter->findChild<QPushButton *>("settingsAccessModePassword");
+        auto *settingsOneTime = settingsCenter->findChild<QPushButton *>("settingsAccessModeOneTime");
+        QVERIFY(settingsDirect && settingsPassword && settingsOneTime);
+        QVERIFY(settingsOneTime->isChecked());
+        auto *settingsOneTimeCode = settingsCenter->findChild<QLabel *>("settingsOneTimeCode");
+        auto *settingsOneTimeCountdown = settingsCenter->findChild<QLabel *>("settingsOneTimeCountdown");
+        auto *settingsCopyCode = settingsCenter->findChild<QPushButton *>("settingsCopyOneTimeButton");
+        auto *settingsRefreshCode = settingsCenter->findChild<QPushButton *>("settingsRefreshOneTimeButton");
+        QVERIFY(settingsOneTimeCode && settingsOneTimeCountdown && settingsCopyCode && settingsRefreshCode);
+        QVERIFY(settingsOneTimeCode->isVisible());
+        QCOMPARE(settingsOneTimeCode->text(), net->oneTimePassword());
+        QVERIFY(settingsOneTimeCountdown->text().contains(QStringLiteral("剩余")));
+        QCOMPARE(settingsCopyCode->property("dialogButton").toString(), QStringLiteral("secondary"));
+        QCOMPARE(settingsRefreshCode->property("dialogButton").toString(), QStringLiteral("secondary"));
+        const auto codeBefore = net->oneTimePassword();
+        settingsRefreshCode->click();
+        QTRY_VERIFY(net->oneTimePassword() != codeBefore);
+        QTRY_COMPARE(settingsOneTimeCode->text(), net->oneTimePassword());
+        settingsCopyCode->click();
+        QCOMPARE(QApplication::clipboard()->text(), net->oneTimePassword());
+        auto *settingsRouteDirect = settingsCenter->findChild<QPushButton *>("settingsRouteDirectButton");
+        auto *settingsRouteRelay = settingsCenter->findChild<QPushButton *>("settingsRouteRelayButton");
+        auto *settingsDirectPort = settingsCenter->findChild<QPushButton *>("settingsDirectPortButton");
+        auto *settingsDirectPortValue = settingsCenter->findChild<QLabel *>("settingsDirectPortValue");
+        QVERIFY(settingsRouteDirect && settingsRouteRelay && settingsDirectPort && settingsDirectPortValue);
+        QCOMPARE(settingsDirectPort->text(), QStringLiteral("本机固定公网直连端口"));
+        QVERIFY(settingsRouteDirect->isChecked() && !settingsRouteRelay->isChecked());
+        settingsRouteRelay->click();
+        QTRY_VERIFY(net->relayOnly());
+        QTRY_COMPARE(settingsDirectPortValue->text(), QStringLiteral("仅中继"));
+        settingsRouteDirect->click();
+        QTRY_VERIFY(!net->relayOnly());
+        QTRY_COMPARE(settingsDirectPortValue->text(), QStringLiteral("UDP 端口 ›"));
+        settingsCenter->close();
 
         // 保留查看器路径徽标与断线恢复界面的既有回归覆盖。
         DesktopViewer viewer(nullptr, true, true);
