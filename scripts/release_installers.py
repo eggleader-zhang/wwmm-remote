@@ -12,7 +12,6 @@ import sys
 import tempfile
 import zipfile
 
-from build_windows_vdd import msvc_environment
 from release_sign import apple_identity, apple_sign, notarize, windows_sign, windows_vdd_sign
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,7 +119,7 @@ def inno_tool():
     return next(str(p) for p in candidates if p and Path(p).is_file())
 
 
-def windows_resources(rc, version, resources, filename=None):
+def windows_resources(rc, version, resources):
     template = (ROOT / "platform/windows/version.rc.in").read_text()
     nums = version.split(".")
     for key, value in {
@@ -132,8 +131,6 @@ def windows_resources(rc, version, resources, filename=None):
         "WWMM_BUILD_NUMBER": os.environ["GITHUB_RUN_NUMBER"],
     }.items():
         template = template.replace("@" + key + "@", value)
-    if filename:
-        template = template.replace(NAME + ".exe", filename)
     rc.write_text(
         template + f'\n1 24 "{(ROOT / "installer/windows/launcher.manifest").as_posix()}"\n'
         + "".join(f'{idx} RCDATA "{path.resolve().as_posix()}"\n' for idx, path in resources),
@@ -163,7 +160,7 @@ def portable_zip(payload, archive):
             raise ValueError(f"便携版缺少运行文件 {sorted(missing)}")
 
 
-def build_portable(payload, work, version):
+def compile_portable(payload, work, version):
     archive = work / "portable.zip"
     portable_zip(payload, archive)
     # 用独立工作目录编译 Go 入口，避免资源文件混入安装版更新器或本地源码。
@@ -175,24 +172,19 @@ def build_portable(payload, work, version):
         shutil.copy2(module / "cmd/portable/main_windows.go", launcher)
         shutil.copytree(module / "internal/portable", launcher / "internal/portable",
                         ignore=shutil.ignore_patterns("*_test.go"))
-        rc = launcher / "portable.rc"
-        windows_resources(rc, version, [(204, archive)], PORTABLE)
-        env = msvc_environment()
-        # MSVC cvtres 写入的 @comp.id 绝对符号不被 Go 链接器接受，使用 LLVM 的资源转换工具。
-        compiler = shutil.which("rc.exe", path=env["PATH"])
-        converters = [
-            shutil.which("llvm-cvtres.exe"),
-            Path(os.environ["ProgramFiles"]) / "LLVM/bin/llvm-cvtres.exe",
-            Path(env.get("VCINSTALLDIR", "")) / "Tools/Llvm/x64/bin/llvm-cvtres.exe",
-        ]
-        converter = next((p for p in converters if p and Path(p).is_file()), None)
-        if not compiler or not converter:
-            raise FileNotFoundError("便携版需要 Windows SDK 的 rc.exe 和 LLVM 的 llvm-cvtres.exe")
-        run(compiler, "/nologo", "/fo", "portable.res", rc, cwd=launcher, env=env)
-        run(converter, "/machine:x64", "/out:portable.syso", "portable.res", cwd=launcher, env=env)
+        # 在构建机上直接生成 x64 资源，无需依赖某一版 Windows 镜像是否预装 LLVM。
+        run("go", "run", "-mod=readonly", "-trimpath", "./cmd/portable-resources",
+            ROOT / "platform/icons/WWMM.ico", ROOT / "installer/windows/launcher.manifest",
+            archive, version, os.environ["GITHUB_RUN_NUMBER"], PORTABLE, launcher / "portable.syso",
+            cwd=module)
         exe = work / PORTABLE
         run("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -H=windowsgui",
             "-o", exe, ".", cwd=launcher, env=dict(os.environ, GOOS="windows", GOARCH="amd64", CGO_ENABLED="0"))
+    return exe
+
+
+def build_portable(payload, work, version):
+    exe = compile_portable(payload, work, version)
     windows_sign(exe)
     # 运行最终成品，同时验证解包、Qt 插件加载、入口识别和版本，失败即阻止发布。
     system = Path(os.environ["SystemRoot"])

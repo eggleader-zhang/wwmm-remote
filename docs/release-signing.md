@@ -28,7 +28,7 @@ WWMM Remote 的托盘更新会离线验证 GitHub Actions 为本仓库 main 分�
 
 ### Windows 便携版
 
-Windows x64 的同一次构建同时提供安装版和便携版。组装便携版需要 Go 1.27、Windows SDK 的 `rc.exe` 和 LLVM 的 `llvm-cvtres.exe`。构建脚本将客户端、网络和更新组件、Qt 插件、运行库与许可文件封装为一个 EXE，排除安装标识、服务与驱动。完成可选的 Authenticode 签名后，脚本在不依赖开发环境 PATH 的情况下运行 `--installation-info`，校对架构、版本和便携版标志。
+Windows x64 的同一次构建同时提供安装版和便携版。便携版使用 Go 1.27 和 `installer/update/go.mod` 中固定版本的 winres 生成 x64 资源。构建脚本将客户端、网络和更新组件、Qt 插件、运行库与许可文件封装为一个 EXE，排除安装标识、服务与驱动。完成可选的 Authenticode 签名后，脚本在不依赖开发环境 PATH 的情况下运行 `--installation-info`，校对架构、版本和便携版标志。
 
 同一份 `release.json` 以 `SHA256` 绑定内部安装程序，以 `PortableSHA256` 绑定完整便携 EXE。GitHub Actions 为清单生成一份 Sigstore 证明。安装版继续在 EXE 中包含清单和证明，便携版将两者的原始字节以 Base64 保存到 `WWMM-Remote-Portable.update.json`，以免写入证明改变 EXE 摘要。发布前使用更新器离线验证实际便携包与证明，两者都列入 `SHA256SUMS.txt`。
 

@@ -15,7 +15,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_windows_vdd import msvc_environment
-from release_installers import PORTABLE, PORTABLE_PROOF, portable_zip
+from release_installers import PORTABLE, PORTABLE_PROOF, compile_portable, portable_zip
 
 
 class PortableReleaseTest(unittest.TestCase):
@@ -44,8 +44,17 @@ class PortableReleaseTest(unittest.TestCase):
                 path = payload / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"file")
+            # 即使在 Mac 上也实际生成 Windows EXE，覆盖资源生成、链接和嵌入全过程。
+            with patch.dict(os.environ, GITHUB_RUN_NUMBER="123"):
+                exe = compile_portable(payload, Path(tmp), "1.2.3")
             archive = Path(tmp) / "portable.zip"
-            portable_zip(payload, archive)
+            self.assertEqual(exe.name, PORTABLE)
+            binary = exe.read_bytes()
+            self.assertTrue(binary.startswith(b"MZ"))
+            self.assertIn(archive.read_bytes(), binary)
+            self.assertIn((ROOT / "installer/windows/launcher.manifest").read_bytes(), binary)
+            self.assertIn("1.2.3.123".encode("utf-16-le"), binary)
+            self.assertIn(PORTABLE.encode("utf-16-le"), binary)
             with zipfile.ZipFile(archive) as z:
                 self.assertEqual(set(z.namelist()), keep | {"LICENSE"})
                 self.assertIsNone(z.testzip())
