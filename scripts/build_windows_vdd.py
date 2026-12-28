@@ -108,7 +108,8 @@ def msvc_environment():
     if (environment.get("VSCMD_ARG_TGT_ARCH", "").lower() == "x64" and
             shutil.which("cl.exe") and shutil.which("link.exe")):
         return environment
-    vswhere = Path(environment["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    # Windows 的 os.environ 将键转成大写，复制成普通字典后查找会区分大小写。
+    vswhere = Path(environment["PROGRAMFILES(X86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
     location = subprocess.check_output(
         [vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
          "-property", "installationPath", "-utf8"], encoding="utf-8",

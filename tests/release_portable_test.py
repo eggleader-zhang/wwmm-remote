@@ -14,10 +14,24 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from build_windows_vdd import msvc_environment
 from release_installers import PORTABLE, PORTABLE_PROOF, portable_zip
 
 
 class PortableReleaseTest(unittest.TestCase):
+    def test_windows_runner_without_developer_shell(self):
+        # 安装包任务从普通 PowerShell 启动，环境副本只有大写键，尚未加载 MSVC。
+        env = {"PROGRAMFILES(X86)": "Program Files (x86)", "COMSPEC": "cmd.exe"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            subprocess, "check_output", side_effect=["VS 2022\n", "Path=tools\nVSCMD_ARG_TGT_ARCH=x64\n"]
+        ) as run:
+            result = msvc_environment()
+        vswhere = Path(env["PROGRAMFILES(X86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        self.assertEqual(run.call_args_list[0].args[0][0], vswhere)
+        self.assertIn("VsDevCmd.bat", run.call_args_list[1].args[0])
+        self.assertEqual(result["PATH"], "tools")
+        self.assertEqual(result["VSCMD_ARG_TGT_ARCH"], "x64")
+
     def test_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             payload = Path(tmp) / "payload"
