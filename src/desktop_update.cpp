@@ -4,6 +4,7 @@
 #include "dialog_kit.h"
 #include "release_version.h"
 #include "transfer_bar.h"
+#include "windows_portable.h"
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QDeadlineTimer>
@@ -35,6 +36,8 @@
 namespace wwmm {
 namespace {
 const auto repository = QStringLiteral("/eggleader-zhang/wwmm-remote");
+constexpr auto portableName = "WWMM-Remote-Portable.exe";
+constexpr auto portableProof = "WWMM-Remote-Portable.update.json";
 constexpr auto sumsName = "SHA256SUMS.txt";
 constexpr qint64 maxPackageSize = 512 * 1024 * 1024;
 constexpr qint64 maxApiSize = 2 * 1024 * 1024;
@@ -52,7 +55,10 @@ QString destination() { return QDir::cleanPath(QCoreApplication::applicationDirP
 constexpr auto installerName = "WWMM-Remote-Setup.exe";
 const auto helperName = QStringLiteral("wwmm-update.exe");
 QString helper() { return QCoreApplication::applicationDirPath() + '/' + helperName; }
-QString destination() { return QCoreApplication::applicationDirPath(); }
+QString destination()
+{
+    return portableLauncher() ? portableLauncher().path : QCoreApplication::applicationDirPath();
+}
 #endif
 
 QString failure(const QString &dir)
@@ -242,6 +248,8 @@ struct DesktopUpdate::Download {
 
 DesktopUpdate::DesktopUpdate(QMenu &menu, QWidget &window, QObject *parent, std::optional<TestConfig> test)
     : QObject(parent), window_(window), action_(menu.addAction(tr("检查更新…"))), test_(std::move(test)),
+      portable_(test_ ? test_->portable : bool(portableLauncher())),
+      installerName_(QString::fromLatin1(portable_ ? portableName : installerName)),
       network_(new QNetworkAccessManager(this))
 {
     action_->setObjectName("checkForUpdates");
@@ -351,7 +359,7 @@ QString DesktopUpdate::readReply(Request kind)
         return {};
     }
     if (kind != Request::Package) {
-        const auto limit = kind == Request::Api ? maxApiSize : maxSumsSize;
+        const auto limit = kind == Request::Sums ? maxSumsSize : maxApiSize;
         if (reply_->bytesAvailable() > limit - response_.size()) return tr("发布信息超过大小限制。");
         response_.append(reply_->readAll());
         return {};
@@ -399,7 +407,7 @@ void DesktopUpdate::finishReply(Request kind, int redirectsLeft)
             if (const auto tag = parseReleaseRedirectTag(next)) {
                 const auto version = tag->startsWith(u'v') ? tag->mid(1) : *tag;
                 const auto path = QStringLiteral("download/") + *tag + '/';
-                return offerRelease({*tag, version, {}, {}, next, releasesUrl(path + installerName),
+                return offerRelease({*tag, version, {}, {}, next, releasesUrl(path + installerName_),
                                      releasesUrl(path + sumsName)});
             }
         }
@@ -417,15 +425,21 @@ void DesktopUpdate::finishReply(Request kind, int redirectsLeft)
     clearReply();
     switch (kind) {
     case Request::Api:
-        if (auto release = readReleaseJson(data, QString::fromLatin1(installerName), testOrigin()))
+        if (auto release = readReleaseJson(data, installerName_, testOrigin()))
             return offerRelease(std::move(*release));
         return requestFailed(kind, tr("无法读取发布信息。"));
     case Request::Sums:
-        if (const auto digest = parseSha256Sums(data, QString::fromLatin1(installerName))) {
+        if (const auto digest = parseSha256Sums(data, installerName_)) {
             release_.sha256 = *digest;
             return downloadPackage();
         }
         return requestFailed(kind, tr("SHA-256 校验清单缺少有效的安装包摘要。"));
+    case Request::PortableProof: {
+        QSaveFile proof(stage_->filePath(QString::fromLatin1(portableProof)));
+        if (data.isEmpty() || !proof.open(QIODevice::WriteOnly) || proof.write(data) != data.size() || !proof.commit())
+            return reset(tr("安装包签名校验失败。"));
+        return downloadPackage();
+    }
     case Request::Package:
         return finishDownload();
     case Request::Latest:
@@ -507,7 +521,12 @@ void DesktopUpdate::startDownload()
 
 void DesktopUpdate::downloadPackage()
 {
-    download_ = std::make_unique<Download>(stage_->filePath(QString::fromLatin1(installerName)), release_.assetSize);
+    // 证明与下载文件来自同一版本。缺少证明时不能退回安装版，也不执行未验签的 EXE。
+    if (portable_ && !QFileInfo::exists(stage_->filePath(QString::fromLatin1(portableProof)))) {
+        const auto path = QStringLiteral("download/") + release_.tag + '/' + portableProof;
+        return get(releasesUrl(path), Request::PortableProof);
+    }
+    download_ = std::make_unique<Download>(stage_->filePath(installerName_), release_.assetSize);
     if (!download_->file.open(QIODevice::WriteOnly)) return reset(tr("无法创建安装包文件。"));
     updateProgress();
     get(release_.assetUrl, Request::Package);
@@ -548,7 +567,7 @@ void DesktopUpdate::finishDownload()
     download_.reset();
     closeProgress();
 
-    if (test_ || !QFileInfo::exists(helper())) return saveToDownloads(path);
+    if (test_ || (!portable_ && !QFileInfo::exists(helper()))) return saveToDownloads(path);
     prepareInstallation(path);
 }
 
@@ -557,7 +576,7 @@ void DesktopUpdate::saveToDownloads(const QString &path)
     const auto dir = test_ ? QDir(test_->directory).filePath("Downloads")
                            : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     if (dir.isEmpty() || !QDir().mkpath(dir)) return reset(tr("无法创建「下载」目录。"));
-    const QFileInfo installer{QString::fromLatin1(installerName)};
+    const QFileInfo installer{installerName_};
     const auto name = QStringLiteral("%1-v%2.%3").arg(installer.completeBaseName(), release_.version, installer.suffix());
     const auto saved = uniqueDownloadPath(dir, name);
     if (!QFile::rename(path, saved)) {
@@ -604,7 +623,8 @@ void DesktopUpdate::prepareInstallation(const QString &path)
         }
         if (info["Version"].toString() != release_.version.section(u'-', 0, 0))
             return reset(tr("已签名的安装包版本与发布版本不一致。"));
-        QFile::remove(path);
+        // 安装版在校验前已提取内层安装包，便携版则直接保留经签名验证的完整 EXE。
+        if (!portable_) QFile::remove(path);
         approved_ = true;
         action_->setText(tr("等待空闲后更新（点击取消）"));
         action_->setEnabled(true);
@@ -615,7 +635,10 @@ void DesktopUpdate::prepareInstallation(const QString &path)
                              .arg(release_.version))->open();
         }
     });
-    job->start(helper(), {"prepare", path, stage_->path(), QString::number(WWMM_BUILD_NUMBER), destination()});
+    QStringList args{portable_ ? "prepare-portable" : "prepare", path, stage_->path(),
+                     QString::number(WWMM_BUILD_NUMBER), destination()};
+    if (portable_) args << portableLauncher().digest;
+    job->start(helper(), args);
 }
 
 void DesktopUpdate::reset(const QString &error)
@@ -642,8 +665,12 @@ void DesktopUpdate::applyWhenIdle()
     action_->setEnabled(false);
     const auto dir = stage_->path();
     const auto copy = dir + '/' + helperName;
-    if (!QFile::copy(helper(), copy) || !QProcess::startDetached(copy, {"apply", destination(), dir,
-            QString::number(WWMM_BUILD_NUMBER), QString::number(qApp->applicationPid()), "restart"}, dir)) {
+    // 外层启动器等待 Qt 进程退出并清理运行目录。等它退出后才能安全替换磁盘上的文件。
+    const auto pid = portable_ ? portableLauncher().pid : qApp->applicationPid();
+    QStringList args{portable_ ? "apply-portable" : "apply", destination(), dir,
+                     QString::number(WWMM_BUILD_NUMBER), QString::number(pid), "restart"};
+    if (portable_) args << portableLauncher().digest;
+    if (!QFile::copy(helper(), copy) || !QProcess::startDetached(copy, args, dir)) {
         handingOff_ = false;
         if (session_) session_->releaseUpdate();
         return reset(tr("无法启动安装程序。"));

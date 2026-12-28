@@ -1,4 +1,4 @@
-"""Publish the Windows, macOS, and Android installers at the exact workflow commit."""
+"""在工作流的同一个提交上发布三端安装包和 Windows 便携版。"""
 
 import hashlib
 import json
@@ -13,19 +13,21 @@ def gh(*args):
 
 root = Path("packages")
 tag, sha, repository = (os.environ[k] for k in ("TAG", "GITHUB_SHA", "GITHUB_REPOSITORY"))
-names = ["WWMM-Remote-Setup.exe", "WWMM-Remote.dmg", "WWMM-Remote.apk"]
+downloads = {
+    "Windows 安装程序": "WWMM-Remote-Setup.exe",
+    "Windows 便携版": "WWMM-Remote-Portable.exe",
+    "macOS 安装包": "WWMM-Remote.dmg",
+    "Android 安装包": "WWMM-Remote.apk",
+}
+names = [*downloads.values(), "WWMM-Remote-Portable.update.json"]
 notes = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
 link = f"https://github.com/{repository}/releases/download/{tag}/"
-text = (
-    f"[下载 Windows 安装程序]({link}{names[0]}) · "
-    f"[下载 macOS 安装包]({link}{names[1]}) · "
-    f"[下载 Android 安装包]({link}{names[2]})\n\n"
-)
-text += Path(f"docs/releases/{tag}.md").read_text()
+text = " · ".join(f"[下载 {label}]({link}{name})" for label, name in downloads.items()) + "\n\n"
+text += Path(f"docs/releases/{tag}.md").read_text(encoding="utf-8")
 text += "\n## 发布签名\n\n" + "".join(
-    "- " + (root / f"{p}.txt").read_text().strip() + "\n" for p in ("darwin", "windows", "android")
+    "- " + (root / f"{p}.txt").read_text(encoding="utf-8").strip() + "\n" for p in ("darwin", "windows", "android")
 )
-notes.write_text(text)
+notes.write_text(text, encoding="utf-8")
 
 
 def sha256(p):

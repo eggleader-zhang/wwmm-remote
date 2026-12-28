@@ -21,10 +21,18 @@ WWMM Remote 的托盘更新会离线验证 GitHub Actions 为本仓库 main 分�
 ## Windows
 
 1. 向受信任的代码签名提供商申请 Authenticode 发布身份。先确认提供商的密钥交付方式。许多公开受信任的证书要求硬件或云端保管私钥。
-2. 对于提供商允许用于 CI 的可导出证书，添加 `WINDOWS_CERTIFICATE_PFX`（包含私钥的 PFX 的 Base64 编码）和 `WINDOWS_CERTIFICATE_PASSWORD`。流水线会签署两种架构的应用、更新组件、内部安装器和最终 EXE，并添加可信时间戳。
+2. 对于提供商允许用于 CI 的可导出证书，添加 `WINDOWS_CERTIFICATE_PFX`（包含私钥的 PFX 的 Base64 编码）和 `WINDOWS_CERTIFICATE_PASSWORD`。流水线会签署 x64 应用、辅助进程、内部安装器、安装版和便携版 EXE，并添加可信时间戳。
 3. 如果选择 Microsoft Artifact Signing 或硬件托管的证书，私钥留在该服务中。需要把仓库的 Windows 签名步骤接到提供商的官方签名工具。Microsoft 云签名通常通过 Entra 工作负载身份联合授权给特定仓库工作流，再配置签名账户、证书配置文件和服务地址。
 
 正式签名后可用 PowerShell 的 `Get-AuthenticodeSignature .\WWMM-Remote-Setup.exe` 核对发布者和 Valid 状态。SmartScreen 会单独评估新发布者与文件的信誉。[Microsoft 代码签名](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options) · [SmartScreen 信誉](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+
+### Windows 便携版
+
+Windows x64 的同一次构建同时提供安装版和便携版。组装便携版需要 Go 1.27、Windows SDK 的 `rc.exe` 和 LLVM 的 `llvm-cvtres.exe`。构建脚本将客户端、网络和更新组件、Qt 插件、运行库与许可文件封装为一个 EXE，排除安装标识、服务与驱动。完成可选的 Authenticode 签名后，脚本在不依赖开发环境 PATH 的情况下运行 `--installation-info`，校对架构、版本和便携版标志。
+
+同一份 `release.json` 以 `SHA256` 绑定内部安装程序，以 `PortableSHA256` 绑定完整便携 EXE。GitHub Actions 为清单生成一份 Sigstore 证明。安装版继续在 EXE 中包含清单和证明，便携版将两者的原始字节以 Base64 保存到 `WWMM-Remote-Portable.update.json`，以免写入证明改变 EXE 摘要。发布前使用更新器离线验证实际便携包与证明，两者都列入 `SHA256SUMS.txt`。
+
+用户只需下载 `WWMM-Remote-Portable.exe`。应用内更新会自动下载配套证明，核对签发工作流、平台、构建号及完整 EXE 摘要。更新器等待启动器退出，验证原文件未被换掉后，在同一目录备份并替换该文件。启动检查或重启失败时回滚，保留原文件名和旁边的其他文件。
 
 ## Android
 

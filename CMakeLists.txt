@@ -53,7 +53,7 @@ elseif(APPLE)
 endif()
 
 add_library(wwmm_widgets STATIC src/main_window.cpp src/main_window.h src/devices_panel.cpp src/devices_panel.h
-    src/auto_start.cpp src/auto_start.h
+    src/auto_start.cpp src/auto_start.h src/windows_portable.h
     src/dialog_kit.cpp src/dialog_kit.h src/internet_dialogs.cpp src/internet_dialogs.h src/wwmm_theme.h
     src/settings_dialog.cpp src/settings_dialog.h
     src/desktop_tray.cpp src/desktop_tray.h

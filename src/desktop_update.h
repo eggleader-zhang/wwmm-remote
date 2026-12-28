@@ -45,6 +45,7 @@ public:
     struct TestConfig {
         QUrl origin;
         QString directory;
+        bool portable = false;
     };
 
     DesktopUpdate(QMenu &menu, QWidget &window, QObject *parent, std::optional<TestConfig> test = std::nullopt);
@@ -55,7 +56,7 @@ public slots:
     void checkForUpdates();
 
 private:
-    enum class Request { Api, Latest, Sums, Package };
+    enum class Request { Api, Latest, Sums, PortableProof, Package };
     struct Download;
 
     QString cacheDirectory() const;
@@ -80,6 +81,8 @@ private:
     QWidget &window_;
     QAction *action_;
     const std::optional<TestConfig> test_;
+    const bool portable_;
+    const QString installerName_;
     QNetworkAccessManager *network_;
     QNetworkReply *reply_ = nullptr;
     QByteArray response_;

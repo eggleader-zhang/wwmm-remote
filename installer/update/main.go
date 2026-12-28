@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -18,7 +19,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/verify"
 )
@@ -33,11 +33,12 @@ const workflow = "https://github.com/eggleader-zhang/wwmm-remote/.github/workflo
 const appName = "WWMM Remote"
 
 type release struct {
-	Product  string
-	Platform string
-	Version  string
-	Build    int
-	SHA256   string
+	Product        string
+	Platform       string
+	Version        string
+	Build          int
+	SHA256         string
+	PortableSHA256 string `json:",omitempty"`
 }
 
 func fileDigest(path string) (string, error) {
@@ -103,10 +104,9 @@ func digest(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), err
 }
 
-func validate(stage string, installed int) (release, error) {
+func validate(stage string, installed int, portable bool) (release, error) {
 	var r release
-	path := filepath.Join(stage, "release.json")
-	raw, err := os.ReadFile(path)
+	raw, signed, err := readProof(stage, portable)
 	if err != nil {
 		return r, err
 	}
@@ -115,10 +115,6 @@ func validate(stage string, installed int) (release, error) {
 		return r, err
 	}
 	verifier, err := verify.NewVerifier(tr, verify.WithSignedCertificateTimestamps(1), verify.WithTransparencyLog(1), verify.WithObserverTimestamps(1))
-	if err != nil {
-		return r, err
-	}
-	signed, err := bundle.LoadJSONFromPath(filepath.Join(stage, "release.sigstore.json"))
 	if err != nil {
 		return r, err
 	}
@@ -133,20 +129,28 @@ func validate(stage string, installed int) (release, error) {
 	if err = json.Unmarshal(raw, &r); err != nil {
 		return r, err
 	}
+	return r, checkPayload(stage, installed, r, portable)
+}
+
+func checkPayload(stage string, installed int, r release, portable bool) error {
 	if r.Product != "dev.wwmm.remote" || r.Platform != runtime.GOOS || !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(r.Version) {
-		return r, errors.New("安装包不属于本机平台的 WWMM Remote")
+		return errors.New("安装包不属于本机平台的 WWMM Remote")
 	}
 	if r.Build <= installed {
-		return r, errors.New("已安装相同或更新的构建")
+		return errors.New("已安装相同或更新的构建")
 	}
-	value, err := digest(filepath.Join(stage, payloadName))
+	name, expected := payloadName, r.SHA256
+	if portable {
+		name, expected = portableName, r.PortableSHA256
+	}
+	value, err := digest(filepath.Join(stage, name))
 	if err != nil {
-		return r, err
+		return err
 	}
-	if value != r.SHA256 {
-		return r, errors.New("安装文件与已签名的发布记录不一致")
+	if value != expected {
+		return errors.New("安装文件与已签名的发布记录不一致")
 	}
-	return r, nil
+	return nil
 }
 
 func copyFile(src, dst string) error {
@@ -168,13 +172,23 @@ func copyFile(src, dst string) error {
 }
 
 func smoke(exe string, r release) error {
-	cmd := exec.Command(exe, "--installation-info")
+	return checkStartup(exe, r, false)
+}
+
+func checkStartup(exe string, r release, portable bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--installation-info")
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("新版无法启动: %w", err)
 	}
-	var info release
-	if json.Unmarshal(out, &info) != nil || info.Product != r.Product || info.Version != r.Version || info.Build != r.Build {
+	var info struct {
+		release
+		Portable bool
+	}
+	if json.Unmarshal(out, &info) != nil || info.Product != r.Product || info.Version != r.Version || info.Build != r.Build || info.Portable != portable {
 		return errors.New("安装后的程序身份或版本不匹配")
 	}
 	return nil
@@ -196,23 +210,35 @@ func run(args []string) error {
 	if err != nil || installed < 0 {
 		return errors.New("invalid installed build")
 	}
-	switch args[0] {
-	case "prepare":
+	action, launcherHash := args[0], ""
+	portable := action == "prepare-portable" || action == "apply-portable"
+	if portable {
+		if runtime.GOOS != "windows" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(args[len(args)-1]) {
+			return errors.New("无效的便携版更新参数")
+		}
+		launcherHash, args = args[len(args)-1], args[:len(args)-1]
+	}
+	switch action {
+	case "prepare", "prepare-portable":
 		if len(args) != 5 {
 			return errors.New("invalid package arguments")
 		}
-		if err = unpack(args[1], stage); err != nil {
+		if portable {
+			if filepath.Clean(args[1]) != filepath.Join(stage, portableName) {
+				return errors.New("无效的便携版更新文件")
+			}
+		} else if err = unpack(args[1], stage); err != nil {
 			return err
 		}
-		r, e := validate(stage, installed)
+		r, e := validate(stage, installed, portable)
 		if e != nil {
 			return e
 		}
-		if e = checkDestination(args[4]); e != nil {
+		if e = checkTarget(args[4], launcherHash); e != nil {
 			return e
 		}
 		return json.NewEncoder(os.Stdout).Encode(r)
-	case "apply":
+	case "apply", "apply-portable":
 		if len(args) != 6 {
 			return errors.New("invalid installation arguments")
 		}
@@ -220,11 +246,11 @@ func run(args []string) error {
 		if e != nil || pid <= 0 {
 			return errors.New("invalid application PID")
 		}
-		r, e := validate(stage, installed)
+		r, e := validate(stage, installed, portable)
 		if e != nil {
 			return e
 		}
-		if e = checkDestination(args[1]); e != nil {
+		if e = checkTarget(args[1], launcherHash); e != nil {
 			return e
 		}
 		// The parent commits to quitting only after the helper has authenticated its own staging copy.
@@ -244,6 +270,17 @@ func run(args []string) error {
 		if e = waitExit(pid, 45*time.Second); e != nil {
 			return e
 		}
+		if portable {
+			return replacePortable(stage, args[1], launcherHash, r.PortableSHA256, func(exe string) error {
+				if err := checkStartup(exe, r, true); err != nil {
+					return err
+				}
+				if args[5] == "restart" {
+					return startPortable(exe)
+				}
+				return nil
+			})
+		}
 		return install(stage, args[1], r, args[5] == "restart")
 	default:
 		return errors.New("unknown update action")
@@ -253,11 +290,16 @@ func main() {
 	a := os.Args[1:]
 	if err := run(a); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if len(a) == 6 && a[0] == "apply" {
+		portable := len(a) == 7 && a[0] == "apply-portable" && runtime.GOOS == "windows"
+		if portable || (len(a) == 6 && a[0] == "apply") {
 			os.WriteFile(filepath.Join(a[2], "error.txt"), []byte(err.Error()), 0600)
 			// Only the post-handoff helper may restart the previous app after failure.
 			if _, e := os.Stat(filepath.Join(a[2], "commit")); e == nil && a[5] == "restart" {
-				reopen(a[1])
+				if !portable {
+					reopen(a[1])
+				} else if checkLauncher(a[1], a[6]) == nil {
+					startPortable(a[1])
+				}
 			}
 		}
 		os.Exit(1)

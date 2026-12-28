@@ -139,7 +139,12 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: python3 scripts/release_installers.py prepare darwin "$VERSION"
-      - name: Assemble Windows x64 payload
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: runner.os == 'Windows'
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: installer/update/go.sum
+      - name: Assemble Windows x64 setup payload and portable EXE
         if: runner.os == 'Windows'
         env:
           WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
@@ -156,7 +161,7 @@ jobs:
         if: runner.os == 'macOS'
         env: *apple_signing
         run: python3 scripts/release_installers.py finish darwin "$VERSION" --bundle "${{ steps.provenance.outputs.bundle-path }}"
-      - name: Create Windows x64 setup EXE
+      - name: Create Windows x64 setup EXE and portable update proof
         if: runner.os == 'Windows'
         shell: cmd
         env:

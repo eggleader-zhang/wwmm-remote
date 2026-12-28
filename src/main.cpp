@@ -2,6 +2,7 @@
 #include "desktop_tray.h"
 #include "dialog_kit.h"
 #include "release_version.h"
+#include "windows_portable.h"
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QFile>
@@ -51,7 +52,9 @@ int main(int argc, char **argv)
         qWarning("无法设置 WWMM Remote 的 Windows 应用标识。");
 #endif
     QApplication app(argc, argv);
-    app.setOrganizationName(QStringLiteral("WWMM"));
+    // 分开 QSettings、设备身份、更新缓存及单实例锁，应用显示名称保持一致。
+    const auto &portable = wwmm::portableLauncher();
+    app.setOrganizationName(portable ? QStringLiteral("WWMM Portable") : QStringLiteral("WWMM"));
     app.setOrganizationDomain(QStringLiteral("wwmm.dev"));
     app.setApplicationName(QStringLiteral("WWMM Remote"));
     app.setApplicationVersion(QStringLiteral(WWMM_VERSION_STRING));
@@ -59,7 +62,7 @@ int main(int argc, char **argv)
         QFile out;
         if (!out.open(stdout, QIODevice::WriteOnly) || QIcon(":/icons/wwmm.png").pixmap(32).isNull()) return 1;
         out.write(QJsonDocument(QJsonObject{{"Product","dev.wwmm.remote"},{"Version",WWMM_VERSION_STRING},
-            {"Build",WWMM_BUILD_NUMBER},{"CPU",QSysInfo::buildCpuArchitecture()}}).toJson(QJsonDocument::Compact));
+            {"Build",WWMM_BUILD_NUMBER},{"Portable",bool(portable)},{"CPU",QSysInfo::buildCpuArchitecture()}}).toJson(QJsonDocument::Compact));
         return out.flush() ? 0 : 1;
     }
     const auto directory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
@@ -90,7 +93,8 @@ int main(int argc, char **argv)
     QLocalServer launcher;
 #ifdef Q_OS_WIN
     // 用户级安装程序通过此互斥量检测运行状态，并请求应用正常退出。
-    const auto runningMutex = CreateMutexW(nullptr, FALSE, L"Local\\WWMMRemote-Desktop");
+    const auto runningMutex = CreateMutexW(nullptr, FALSE, portable ? L"Local\\WWMMRemote-Portable"
+                                                                : L"Local\\WWMMRemote-Desktop");
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [runningMutex] {
         if (runningMutex) CloseHandle(runningMutex);
     });

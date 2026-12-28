@@ -1689,7 +1689,8 @@ class PairTest : public QObject
     void onlineReleaseDownload_data()
     {
         QTest::addColumn<QString>("mode");
-        for (const auto *mode : {"api", "api-without-digest", "rate-limited", "invalid-json", "tampered",
+        for (const auto *mode : {"api", "portable", "portable-fallback", "portable-missing-proof",
+                                 "api-without-digest", "rate-limited", "invalid-json", "tampered",
                                  "invalid-checksums", "untrusted-redirect", "cancel", "cancel-escape", "cancel-close"})
             QTest::newRow(mode) << QString::fromLatin1(mode);
     }
@@ -1708,11 +1709,17 @@ class PairTest : public QObject
         const auto tag = QStringLiteral("v" WWMM_VERSION_STRING "-r2");
         const QByteArray base = "/releases/download/" + tag.toLatin1() + '/';
         const auto sumsPath = base + "SHA256SUMS.txt";
-        const auto packagePath = base + releaseInstaller;
+        const bool portable = mode.startsWith("portable");
+        const bool noProof = mode == "portable-missing-proof";
+        const auto asset = portable ? "WWMM-Remote-Portable.exe" : releaseInstaller;
+        const auto packagePath = base + asset;
+        const auto proofPath = base + "WWMM-Remote-Portable.update.json";
+        if (portable && !noProof)
+            server.responses[proofPath] = {"proof"};
         const QByteArray finalPath = "/objects/installer";
         const QByteArray package(768 * 1024, 'w');
         const auto checksum = QCryptographicHash::hash(package, QCryptographicHash::Sha256).toHex();
-        const bool fallback = mode == "rate-limited" || mode == "invalid-json";
+        const bool fallback = mode == "portable-fallback" || mode == "rate-limited" || mode == "invalid-json";
         const bool badSums = mode == "invalid-checksums";
         const bool needsSums = fallback || badSums || mode == "api-without-digest";
         if (fallback) {
@@ -1722,19 +1729,25 @@ class PairTest : public QObject
             server.responses["/releases/latest"] = {{}, "302 Found", "Location: /releases/tag/" + tag.toLatin1() + "\r\n"};
         } else {
             const auto root = server.origin().resolved(QUrl("/releases/"));
-            const auto json = releaseJson(root, tag, QString::fromLatin1(releaseInstaller), package.size(),
+            auto json = releaseJson(root, tag, QString::fromLatin1(asset), package.size(),
                                           needsSums ? QByteArray{} : "sha256:" + checksum);
+            if (portable) {
+                auto assets = json["assets"].toArray();
+                const auto setup = releaseJson(root, tag, "WWMM-Remote-Setup.exe", 1, {});
+                assets.prepend(setup["assets"].toArray().first());
+                json["assets"] = assets;
+            }
             server.responses[releaseApiPath] = {QJsonDocument(json).toJson()};
         }
         if (needsSums)
-            server.responses[sumsPath] = {(badSums ? QByteArray("invalid") : checksum) + "  " + releaseInstaller + "\n"};
+            server.responses[sumsPath] = {(badSums ? QByteArray("invalid") : checksum) + "  " + asset + "\n"};
         const auto redirect = untrustedRedirect ? otherServer.origin().resolved(QUrl(finalPath)).toEncoded() : finalPath;
         server.responses[packagePath] = {"redirect", "302 Found", "Location: " + redirect + "\r\n"};
         auto payload = package;
         if (mode == "tampered") payload[payload.size() - 1] = 'x';
         server.responses[finalPath] = {payload, "200 OK", {}, true};
         const auto downloads = QDir(files.filePath("Downloads"));
-        const QFileInfo installer{QString::fromLatin1(releaseInstaller)};
+        const QFileInfo installer{QString::fromLatin1(asset)};
         const auto baseName = installer.completeBaseName() + '-' + tag;
         const auto suffix = u'.' + installer.suffix();
         const auto firstName = baseName + suffix;
@@ -1747,7 +1760,7 @@ class PairTest : public QObject
 
         QWidget window;
         QMenu menu;
-        DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path()});
+        DesktopUpdate updater(menu, window, &window, DesktopUpdate::TestConfig{server.origin(), files.path(), portable});
         auto *action = menu.findChild<QAction *>("checkForUpdates");
         QVERIFY(action);
         QCOMPARE(action->text(), QStringLiteral("检查更新…"));
@@ -1792,15 +1805,16 @@ class PairTest : public QObject
         QCOMPARE(progress->size(), QSize(400, 226));
         QCOMPARE(progress->minimumSize(), progress->maximumSize());
         QCOMPARE(progress->value(), 0);
-        QCOMPARE(progress->maximum(), needsSums ? 0 : 100);
-        QVERIFY(progress->statusText().contains(needsSums ? "SHA-256" : "下载安装包"));
+        QCOMPARE(progress->maximum(), (needsSums || portable) ? 0 : 100);
+        QVERIFY(progress->statusText().contains((needsSums || portable) ? "SHA-256" : "下载安装包"));
         QSignalSpy canceled(progress, &ProgressDialog::canceled);
         const bool cancelDownload = mode.startsWith("cancel");
         QList<QByteArray> expectedPaths{releaseApiPath};
         if (fallback) expectedPaths.append("/releases/latest");
         if (needsSums) expectedPaths.append(sumsPath);
-        if (!badSums) expectedPaths.append(packagePath);
-        if (!untrustedRedirect && !badSums) {
+        if (portable) expectedPaths.append(proofPath);
+        if (!badSums && !noProof) expectedPaths.append(packagePath);
+        if (!untrustedRedirect && !badSums && !noProof) {
             expectedPaths.append(finalPath);
             QTRY_VERIFY_WITH_TIMEOUT(progress && progress->value() == 50, 3000);
             QCOMPARE(progress->size(), QSize(400, 226));
@@ -1831,11 +1845,12 @@ class PairTest : public QObject
 
         const auto error = [&] { return visibleUpdateMessage(window, "updateErrorDialog"); };
         const auto saved = [&] { return visibleUpdateMessage(window, "updateSavedDialog"); };
-        if (mode == "tampered" || untrustedRedirect || badSums) {
+        if (mode == "tampered" || untrustedRedirect || badSums || noProof) {
             QTRY_VERIFY_WITH_TIMEOUT(error(), 3000);
             verifyFixedDialogSize(*error(), 400);
             QCOMPARE(error()->headerIcon(), UnifiedDialog::Icon::Error);
-            const auto detail = mode == "tampered" ? QStringLiteral("SHA-256 校验失败")
+            const auto detail = noProof ? QStringLiteral("无法检查更新")
+                : mode == "tampered" ? QStringLiteral("SHA-256 校验失败")
                 : untrustedRedirect ? QStringLiteral("重定向地址不受信任") : QStringLiteral("缺少有效的安装包摘要");
             QVERIFY(error()->text().contains(detail));
             auto *ok = error()->findChild<QPushButton *>("messageAcceptButton");

@@ -1,4 +1,5 @@
 #include "auto_start.h"
+#include "windows_portable.h"
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -66,7 +67,16 @@ QString macAutoStartPath()
 }
 #elif defined(Q_OS_WIN)
 constexpr auto windowsRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr auto windowsRunValue = L"WWMM Remote";
+const wchar_t *windowsRunValue()
+{
+    return portableLauncher() ? L"WWMM Remote Portable" : L"WWMM Remote";
+}
+
+QString windowsStartPath()
+{
+    // 运行目录会在退出后清除，用户启用自启动时始终指向外层便携文件。
+    return portableLauncher() ? portableLauncher().path : QCoreApplication::applicationFilePath();
+}
 
 QString readWindowsAutoStartCommand()
 {
@@ -76,11 +86,11 @@ QString readWindowsAutoStartCommand()
     const auto closeKey = qScopeGuard([key] { RegCloseKey(key); });
 
     DWORD type = 0, bytes = 0;
-    if (RegQueryValueExW(key, windowsRunValue, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+    if (RegQueryValueExW(key, windowsRunValue(), nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
         type != REG_SZ || bytes <= sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0)
         return {};
     std::vector<wchar_t> value(bytes / sizeof(wchar_t) + 1, L'\0');
-    if (RegQueryValueExW(key, windowsRunValue, nullptr, &type, reinterpret_cast<BYTE *>(value.data()), &bytes) !=
+    if (RegQueryValueExW(key, windowsRunValue(), nullptr, &type, reinterpret_cast<BYTE *>(value.data()), &bytes) !=
         ERROR_SUCCESS)
         return {};
     // 再次核对实际类型和长度，注册表读取成功时也可能缺少终止符。
@@ -238,7 +248,7 @@ bool isAutoStartEnabled()
 #ifdef Q_OS_MACOS
     return readMacAutoStartPlistAt(macAutoStartPath());
 #elif defined(Q_OS_WIN)
-    return windowsAutoStartMatches(readWindowsAutoStartCommand(), QCoreApplication::applicationFilePath());
+    return windowsAutoStartMatches(readWindowsAutoStartCommand(), windowsStartPath());
 #else
     return false;
 #endif
@@ -249,7 +259,7 @@ bool setAutoStartEnabled(bool enabled, QString *error)
 #ifdef Q_OS_MACOS
     return setMacAutoStartPlistAt(macAutoStartPath(), QCoreApplication::applicationFilePath(), enabled, error);
 #elif defined(Q_OS_WIN)
-    const auto command = enabled ? windowsAutoStartCommand(QCoreApplication::applicationFilePath()) : QString{};
+    const auto command = enabled ? windowsAutoStartCommand(windowsStartPath()) : QString{};
     if (enabled && command.isEmpty())
         return autoStartError(error, QObject::tr("开机自动启动的程序路径无效。"));
     HKEY key = nullptr;
@@ -265,13 +275,13 @@ bool setAutoStartEnabled(bool enabled, QString *error)
     if (enabled) {
         const auto value = command.toStdWString();
         const auto bytes = DWORD((value.size() + 1) * sizeof(wchar_t));
-        const LSTATUS result = RegSetValueExW(key, windowsRunValue, 0, REG_SZ,
+        const LSTATUS result = RegSetValueExW(key, windowsRunValue(), 0, REG_SZ,
                                               reinterpret_cast<const BYTE *>(value.c_str()), bytes);
         if (result == ERROR_SUCCESS)
             return true;
         return autoStartError(error, QObject::tr("无法写入 Windows 开机自动启动设置（错误码 %1）。").arg(result));
     }
-    const LSTATUS result = RegDeleteValueW(key, windowsRunValue);
+    const LSTATUS result = RegDeleteValueW(key, windowsRunValue());
     if (result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND)
         return true;
     return autoStartError(error, QObject::tr("无法删除 Windows 开机自动启动设置（错误码 %1）。").arg(result));

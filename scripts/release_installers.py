@@ -1,6 +1,7 @@
-"""Assemble two native offline installers and embed their repository attestations."""
+"""组装安装包和 Windows 单文件便携版，生成可离线验证的发布证明。"""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -11,10 +12,13 @@ import sys
 import tempfile
 import zipfile
 
+from build_windows_vdd import msvc_environment
 from release_sign import apple_identity, apple_sign, notarize, windows_sign, windows_vdd_sign
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "WWMM Remote"
+PORTABLE = "WWMM-Remote-Portable.exe"
+PORTABLE_PROOF = "WWMM-Remote-Portable.update.json"
 APP = NAME + ".app"
 # 单架构和多架构 Mach-O 的魔数，涵盖两种字节序。
 FAT_MACH = {bytes.fromhex(s) for s in ("cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
@@ -116,6 +120,95 @@ def inno_tool():
     return next(str(p) for p in candidates if p and Path(p).is_file())
 
 
+def windows_resources(rc, version, resources, filename=None):
+    template = (ROOT / "platform/windows/version.rc.in").read_text()
+    nums = version.split(".")
+    for key, value in {
+        "CMAKE_CURRENT_SOURCE_DIR": ROOT.as_posix(),
+        "PROJECT_VERSION": version,
+        "PROJECT_VERSION_MAJOR": nums[0],
+        "PROJECT_VERSION_MINOR": nums[1],
+        "PROJECT_VERSION_PATCH": nums[2],
+        "WWMM_BUILD_NUMBER": os.environ["GITHUB_RUN_NUMBER"],
+    }.items():
+        template = template.replace("@" + key + "@", value)
+    if filename:
+        template = template.replace(NAME + ".exe", filename)
+    rc.write_text(
+        template + f'\n1 24 "{(ROOT / "installer/windows/launcher.manifest").as_posix()}"\n'
+        + "".join(f'{idx} RCDATA "{path.resolve().as_posix()}"\n' for idx, path in resources),
+        encoding="utf-8",
+    )
+
+
+def portable_zip(payload, archive):
+    # 便携版只带用户态组件。服务、驱动、安装器和安装版标识均不应被提取。
+    programs = {NAME + ".exe", "wwmm-update.exe", "wwmm-network.exe"}
+    required = programs | {"plugins/platforms/qwindows.dll", "Qt6Core.dll", "Qt6Gui.dll",
+                           "Qt6Network.dll", "Qt6Widgets.dll", "vcruntime140.dll", "msvcp140.dll"}
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(payload.rglob("*")):
+            rel = path.relative_to(payload)
+            if not path.is_file() or rel.parts[0].lower() == "vdd" or rel.name in {
+                "wwmm-install.id", "wwmm-portable.json"
+            }:
+                continue
+            if path.suffix.lower() == ".exe" and rel.as_posix() not in programs:
+                continue
+            z.write(path, rel.as_posix())
+        if "LICENSE" not in z.namelist():
+            z.write(ROOT / "LICENSE", "LICENSE")
+        missing = required.difference(z.namelist())
+        if missing:
+            raise ValueError(f"便携版缺少运行文件 {sorted(missing)}")
+
+
+def build_portable(payload, work, version):
+    archive = work / "portable.zip"
+    portable_zip(payload, archive)
+    # 用独立工作目录编译 Go 入口，避免资源文件混入安装版更新器或本地源码。
+    with tempfile.TemporaryDirectory(dir=work) as temporary:
+        launcher = Path(temporary)
+        module = ROOT / "installer/update"
+        for name in ("go.mod", "go.sum"):
+            shutil.copy2(module / name, launcher / name)
+        shutil.copy2(module / "cmd/portable/main_windows.go", launcher)
+        shutil.copytree(module / "internal/portable", launcher / "internal/portable",
+                        ignore=shutil.ignore_patterns("*_test.go"))
+        rc = launcher / "portable.rc"
+        windows_resources(rc, version, [(204, archive)], PORTABLE)
+        env = msvc_environment()
+        # MSVC cvtres 写入的 @comp.id 绝对符号不被 Go 链接器接受，使用 LLVM 的资源转换工具。
+        compiler = shutil.which("rc.exe", path=env["PATH"])
+        converters = [
+            shutil.which("llvm-cvtres.exe"),
+            Path(os.environ["ProgramFiles"]) / "LLVM/bin/llvm-cvtres.exe",
+            Path(env.get("VCINSTALLDIR", "")) / "Tools/Llvm/x64/bin/llvm-cvtres.exe",
+        ]
+        converter = next((p for p in converters if p and Path(p).is_file()), None)
+        if not compiler or not converter:
+            raise FileNotFoundError("便携版需要 Windows SDK 的 rc.exe 和 LLVM 的 llvm-cvtres.exe")
+        run(compiler, "/nologo", "/fo", "portable.res", rc, cwd=launcher, env=env)
+        run(converter, "/machine:x64", "/out:portable.syso", "portable.res", cwd=launcher, env=env)
+        exe = work / PORTABLE
+        run("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -H=windowsgui",
+            "-o", exe, ".", cwd=launcher, env=dict(os.environ, GOOS="windows", GOARCH="amd64", CGO_ENABLED="0"))
+    windows_sign(exe)
+    # 运行最终成品，同时验证解包、Qt 插件加载、入口识别和版本，失败即阻止发布。
+    system = Path(os.environ["SystemRoot"])
+    clean = dict(os.environ, PATH=os.pathsep.join([str(system / "System32"), str(system)]))
+    for key in list(clean):
+        if key.startswith(("QT_", "WINDOWS_CERTIFICATE_", "WINDOWS_VDD_")):
+            clean.pop(key)
+    info = json.loads(subprocess.check_output([exe, "--installation-info"], env=clean, timeout=90))
+    if (info.get("Product") != "dev.wwmm.remote" or info.get("Version") != version or
+            info.get("Build") != int(os.environ["GITHUB_RUN_NUMBER"]) or info.get("Portable") is not True or
+            info.get("CPU") != "x86_64"):
+        raise ValueError(f"Windows 便携版启动验证失败 {info}")
+    with exe.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def win_payload(inputs, work, version):
     target = work / "x64"
     payload = target / NAME
@@ -193,6 +286,9 @@ def prepare(platform, inputs, work, version):
         "Build": int(os.environ["GITHUB_RUN_NUMBER"]),
         "SHA256": sha,
     }
+    if platform == "windows":
+        # 复用同一份工作流证明。签名覆盖整个便携 EXE，包含启动器和全部依赖。
+        receipt["PortableSHA256"] = build_portable(work / "x64" / NAME, work, version)
     (work / "release.json").write_bytes((json.dumps(receipt, sort_keys=True) + "\n").encode())
 
 
@@ -229,32 +325,8 @@ def finish(platform, work, output, version, bundle):
                 )
             )
     else:
-
-        def rcpath(p):
-            return str(p.resolve()).replace("\\", "/")
-
         rc = work / "wrapper.rc"
-        template = (ROOT / "platform/windows/version.rc.in").read_text()
-        nums = version.split(".")
-        for key, value in {
-            "CMAKE_CURRENT_SOURCE_DIR": rcpath(ROOT),
-            "PROJECT_VERSION": version,
-            "PROJECT_VERSION_MAJOR": nums[0],
-            "PROJECT_VERSION_MINOR": nums[1],
-            "PROJECT_VERSION_PATCH": nums[2],
-            "WWMM_BUILD_NUMBER": os.environ["GITHUB_RUN_NUMBER"],
-        }.items():
-            template = template.replace("@" + key + "@", value)
-        rc.write_text(
-            template
-            + '\n1 24 "'
-            + rcpath(ROOT / "installer/windows/launcher.manifest")
-            + '"\n'
-            + "".join(
-                f'{idx} RCDATA "{rcpath(p)}"\n'
-                for idx, p in [(201, work / "install.exe"), (202, work / "release.json"), (203, bundle)]
-            )
-        )
+        windows_resources(rc, version, [(201, work / "install.exe"), (202, work / "release.json"), (203, bundle)])
         run("rc", "/nologo", "/fo", "wrapper.res", rc, cwd=work)
         exe = output / "WWMM-Remote-Setup.exe"
         run(
@@ -278,6 +350,15 @@ def finish(platform, work, output, version, bundle):
             cwd=work,
         )
         status = windows_sign(exe)
+        shutil.copy2(work / PORTABLE, output / PORTABLE)
+        # 签名不能嵌回已经计算摘要的 EXE，只有应用内更新会额外获取此小文件。
+        proof = {"Manifest": base64.b64encode((work / "release.json").read_bytes()).decode("ascii"),
+                 "Bundle": base64.b64encode(bundle.read_bytes()).decode("ascii")}
+        (output / PORTABLE_PROOF).write_text(json.dumps(proof), encoding="utf-8")
+        # 用真实更新器在上传前验证最终证明与整包，仅读取发布文件，不执行更新。
+        digest = json.loads((work / "release.json").read_bytes())["PortableSHA256"]
+        verifier = work / "x64" / NAME / "wwmm-update.exe"
+        run(verifier, "prepare-portable", output / PORTABLE, output, "0", work / PORTABLE, digest)
     (output / (platform + ".txt")).write_text(status + "\n", encoding="utf-8")
 
 

@@ -16,15 +16,20 @@
 
 ## 安装与升级
 
-在 [GitHub Releases](https://github.com/eggleader-zhang/wwmm-remote/releases/latest) 下载对应平台的安装包。被控电脑需要运行 WWMM Remote，手机只作为主控端。
+在 [GitHub Releases](https://github.com/eggleader-zhang/wwmm-remote/releases/latest) 下载对应平台的文件。被控电脑需要运行 WWMM Remote，手机只作为主控端。
 
-| 平台 | 系统与架构 | 安装包 | 可用角色 |
+| 平台 | 系统与架构 | 下载文件 | 可用角色 |
 | --- | --- | --- | --- |
 | macOS | 14.4 及以上，Apple Silicon | `WWMM-Remote.dmg`，拖入「应用程序」 | 主控、被控 |
-| Windows | Windows 10 / 11，x64 | `WWMM-Remote-Setup.exe`，可选装虚拟显示驱动 | 主控、被控 |
+| Windows 安装版 | Windows 10 / 11，x64 | `WWMM-Remote-Setup.exe`，可选装会话服务和虚拟显示驱动 | 主控、被控 |
+| Windows 便携版 | Windows 10 / 11，x64 | `WWMM-Remote-Portable.exe`，双击直接运行 | 主控、被控 |
 | Android | Android 8.0 及以上，arm64-v8a | `WWMM-Remote.apk`，按系统提示安装 | 仅主控，支持直板机和折叠屏 |
 
-桌面端可在「设置 → 关于与更新」或托盘菜单中检查更新。Android 可在「账号与设置 → 关于与检查更新」下载并校验 APK，再由系统安装。使用早期 Android 测试签名包的用户，请先查看 [v3.3.0 升级提示](docs/releases/v3.3.0.md)。卸载会清除本地设备身份、登录状态、配对和设置。
+**Windows 便携版**只需下载一个 EXE。首次使用按系统提示允许网络访问，配对和授权方式与安装版相同。临时协助结束后，从托盘退出即可清理运行文件。要接回锁屏或已断开的 Windows 会话，或为无屏主机安装虚拟显示驱动，请使用安装版。
+
+便携版在当前 Windows 用户下独立保存设备身份、登录、配对和偏好。删除 EXE 不会清除这些数据，复制 EXE 到其他电脑也不会带走凭据。在共用电脑上使用后，请先退出账号、移除配对，并按需关闭开机自动启动。
+
+桌面端可在「设置 → 关于与更新」或托盘菜单中检查更新。便携版会自动获取更新证明，等远程会话结束后在原位置替换 EXE 并重启。请将文件放在可写目录中，无需手动下载 `.update.json`。Android 可在「账号与设置 → 关于与检查更新」下载并校验 APK，再由系统安装。使用早期 Android 测试签名包的用户，请先查看 [v3.3.0 升级提示](docs/releases/v3.3.0.md)。卸载 Android 应用会清除本地设备身份、登录状态、配对和设置。
 
 ## 快速上手
 
