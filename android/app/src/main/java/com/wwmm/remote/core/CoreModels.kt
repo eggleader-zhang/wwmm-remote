@@ -221,6 +221,18 @@ data class PairedPeer(
     val savedPort: Int = 0
 )
 
+/** 以整数百分比存储，避免每次拖动和保存时累积浮点误差。 */
+object PointerSpeed {
+    const val MIN = 25
+    const val MAX = 150
+    const val STEP = 5
+    const val TRACKPAD = 75
+    const val MOUSE = 100
+
+    fun validated(percent: Int?, fallback: Int): Int =
+        percent?.takeIf { it in MIN..MAX && it % STEP == 0 } ?: fallback
+}
+
 /** 用户偏好；默认值与需求约定一致。 */
 data class UserPreferences(
     val autoAudio: Boolean = true,
@@ -232,7 +244,9 @@ data class UserPreferences(
     /** 默认视频编码偏好：仅允许 H264/HEVC，本机或对端不支持 HEVC 时自动回退 H264。 */
     val preferredCodec: VideoCodec = VideoCodec.HEVC,
     /** 默认视频码率上限（Mbps，0=自动，合法值 0/4/8/15/30）。 */
-    val preferredBitrateMbps: Int = 0
+    val preferredBitrateMbps: Int = 0,
+    val trackpadSpeed: Int = PointerSpeed.TRACKPAD,
+    val virtualMouseSpeed: Int = PointerSpeed.MOUSE
 )
 
 /** 身份与状态仓库对外暴露的不可变快照。 */

@@ -1,5 +1,6 @@
 package com.wwmm.remote.core
 
+import android.graphics.Bitmap
 import android.view.Surface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -19,9 +20,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,6 +60,7 @@ import java.security.SecureRandom
 class RemoteSessionController(
     private val identityStore: DeviceIdentityStore,
     private val networkBridge: NetworkBridge,
+    private val devices: StateFlow<List<MergedDevice>>? = null,
     /** 本机 H.265 解码能力探测入口，默认调用 VideoDecoder；单测可注入固定结果。 */
     private val hevcSupportProvider: () -> Boolean = { VideoDecoder.supportsHevcDecoding() }
 ) {
@@ -244,6 +250,10 @@ class RemoteSessionController(
     private var lastDevice: MergedDevice? = null
     @Volatile
     private var lastViewOnly: Boolean = false
+    @Volatile
+    private var lastAccountUser: String? = null
+    @Volatile
+    private var viewingSinceNanos: Long = 0L
 
     // 会话级资源
     @Volatile
@@ -387,9 +397,11 @@ class RemoteSessionController(
     private val announcedDisplays = mutableListOf<RemoteDisplay>()
 
     @Volatile
-    private var pointerSequence: Int = 0
-    @Volatile
-    private var pointerFence: Int = 0
+    private var pointerSender: PointerSender? = null
+    private val cursorLock = Any()
+    private var cursorReceiver: CursorShapeReceiver<Bitmap>? = null
+    private val _cursorShape = MutableStateFlow<CursorShape<Bitmap>?>(null)
+    val cursorShape: StateFlow<CursorShape<Bitmap>?> = _cursorShape.asStateFlow()
 
     @Volatile
     private var localSound: Int = 0
@@ -472,6 +484,7 @@ class RemoteSessionController(
             return
         }
         lastDevice = device
+        lastAccountUser = identityStore.snapshot().account?.userId
         lastViewOnly = viewOnly
         stopRequested = false
         val epoch = ++sessionEpoch
@@ -479,7 +492,7 @@ class RemoteSessionController(
         sessionJob?.cancel()
         sessionJob = internalScope.launch {
             sessionMutex.withLock {
-                if (epoch == sessionEpoch) runOne(device, viewOnly, epoch)
+                if (epoch == sessionEpoch) runWithRecovery(device, viewOnly, epoch)
             }
         }
     }
@@ -488,7 +501,12 @@ class RemoteSessionController(
     fun retry() {
         val device = lastDevice ?: return
         if (uiState.value.phase !is SessionPhase.Interrupted) return
-        connect(device, lastViewOnly)
+        val latest = if (devices == null) device else device.recoveryTarget(
+            devices.value, identityStore.snapshot(), networkBridge.accountState.value.phase == AccountPhase.ONLINE,
+            lastAccountUser, lastViewOnly
+        )
+        if (latest != null) connect(latest, lastViewOnly)
+        else updateState { it.copy(phase = SessionPhase.Interrupted("设备当前不可连接。", true)) }
     }
 
     /** 用户主动断开并释放全部资源。 */
@@ -609,7 +627,7 @@ class RemoteSessionController(
             needDisplayIdr = false
         }
         if (!sendControl(RemoteProtocol.buildChooseDisplayMessage(displayId))) {
-            requestEnd(SessionEnd("无法切换显示器。", true, true, true))
+            requestEnd(SessionEnd("无法切换显示器。", true, true, false))
         } else {
             updateState { current ->
                 current.copy(
@@ -659,7 +677,7 @@ class RemoteSessionController(
         }
         updateMetrics { it.copy(audioEnabled = enabled) }
         if (!sendControl(RemoteProtocol.buildSoundMessage(id))) {
-            requestEnd(SessionEnd("声音控制连接已断开。", true, true, true))
+            requestEnd(SessionEnd("声音控制连接已断开。", true, true, false))
         }
     }
 
@@ -732,25 +750,18 @@ class RemoteSessionController(
 
     // ============================ 输入事件发送 ============================
 
-    suspend fun sendPointerMove(x: Int, y: Int) {
-        if (!canSendInput()) return
-        val seq = ++pointerSequence
-        val fence = pointerFence
-        val move = InputEncoder.packMove(fence, seq, x.coerceIn(0, 0xffff), y.coerceIn(0, 0xffff))
-        val rtcp = RemoteProtocol.buildPointerRtcp(move) ?: return
-        val protected = feedbackSrtp?.protectRtcp(rtcp) ?: return
-        sendMediaPacket(protected)
+    fun sendPointerMove(x: Int, y: Int) {
+        if (canSendInput()) pointerSender?.move(x, y)
     }
 
-    suspend fun sendPointerButton(down: Boolean, x: Int, y: Int, button: Int = 1, mods: Int = 0) {
+    fun sendPointerButton(down: Boolean, x: Int, y: Int, button: Int = 1, mods: Int = 0) {
         if (!canSendInput()) return
-        val seq = ++pointerSequence
-        pointerFence = seq
-        val frame = InputEncoder.packButton(down, seq, x.coerceIn(0, 0xffff), y.coerceIn(0, 0xffff), mods, button)
-        if (sendControl(frame)) pointerFence = seq
+        pointerSender?.boundary { seq ->
+            InputEncoder.packButton(down, seq, x.coerceIn(0, 0xffff), y.coerceIn(0, 0xffff), mods, button)
+        }
     }
 
-    suspend fun sendPointerWheel(
+    fun sendPointerWheel(
         x: Int,
         y: Int,
         dx: Int,
@@ -759,10 +770,9 @@ class RemoteSessionController(
         mods: Int = 0
     ) {
         if (!canSendInput()) return
-        val seq = ++pointerSequence
-        pointerFence = seq
-        val frame = InputEncoder.packWheel(seq, x.coerceIn(0, 0xffff), y.coerceIn(0, 0xffff), mods, pixels, dx, dy)
-        sendControl(frame)
+        pointerSender?.boundary { seq ->
+            InputEncoder.packWheel(seq, x.coerceIn(0, 0xffff), y.coerceIn(0, 0xffff), mods, pixels, dx, dy)
+        }
     }
 
     suspend fun sendKey(down: Boolean, usage: Int, letter: Char? = null, mods: Int = 0) {
@@ -804,9 +814,7 @@ class RemoteSessionController(
 
     suspend fun sendReset() {
         if (uiState.value.phase != SessionPhase.Viewing || !interactive) return
-        val seq = ++pointerSequence
-        pointerFence = seq
-        sendControl(InputEncoder.packReset(seq))
+        pointerSender?.boundary(InputEncoder::packReset)?.join()
     }
 
     /**
@@ -859,32 +867,62 @@ class RemoteSessionController(
 
     // ============================ 会话执行与连接选路 ============================
 
-    private suspend fun runOne(device: MergedDevice, viewOnly: Boolean, epoch: Long) {
-        var end: SessionEnd? = null
+    private suspend fun runWithRecovery(device: MergedDevice, viewOnly: Boolean, epoch: Long) {
+        val recovery = SessionRecovery()
+        val originalUser = lastAccountUser
+        var target = device
+        var recovering = false
+        val stopped = SessionEnd("本次桌面会话已结束。", false, false, true)
+        var end = stopped
         try {
-            val abort = CompletableDeferred<SessionEnd>()
-            activeAbort = abort
-            end = runSession(device, viewOnly, abort)
-        } catch (abort: SessionAbort) {
-            end = abort.end
-        } catch (cancelled: CancellationException) {
-            end = if (stopRequested) {
-                SessionEnd("本次桌面会话已结束。", false, false, true)
-            } else {
-                SessionEnd("已切换会话。", false, true, false)
+            while (epoch == sessionEpoch && !stopRequested) {
+                end = runOne(target, viewOnly, recovering, recovery.forceRelay)
+                if (epoch != sessionEpoch || stopRequested || devices == null) break
+                val wait = recovery.nextDelay(
+                    uiState.value.phase, routeKind, end.canRetry && end.transportLost && !end.userInitiated,
+                    System.nanoTime() - viewingSinceNanos
+                ) ?: break
+                // 旧会话已完整释放。等待期间仍允许取消或切换设备，不重放任何输入。
+                recovering = true
+                updateState { it.copy(phase = SessionPhase.Connecting) }
+                delay(wait)
+                if (device.accountDevice != null) networkBridge.restoreSignaling()
+                target = withTimeoutOrNull(10_000L) {
+                    combine(devices, identityStore.state, networkBridge.accountState) { list, identity, account ->
+                        device.recoveryTarget(list, identity, account.phase == AccountPhase.ONLINE, originalUser, viewOnly)
+                    }.filterNotNull().first()
+                } ?: break
             }
-        } catch (_: Throwable) {
-            end = SessionEnd("连接异常中断。", true, true, false)
         } finally {
-            val finalEnd = end ?: SessionEnd("本次桌面会话已结束。", false, false, stopRequested)
+            if (epoch == sessionEpoch) applyFinalState(if (stopRequested) stopped else end)
+        }
+    }
+
+    private suspend fun runOne(
+        device: MergedDevice, viewOnly: Boolean, recovering: Boolean, forceRelay: Boolean
+    ): SessionEnd {
+        val abort = CompletableDeferred<SessionEnd>()
+        activeAbort = abort
+        var end = SessionEnd("连接异常中断。", true, true, false)
+        try {
+            end = runSession(device, viewOnly, abort, recovering, forceRelay)
+        } catch (failure: SessionAbort) {
+            end = failure.end
+        } catch (cancelled: CancellationException) {
+            end = if (stopRequested) SessionEnd("本次桌面会话已结束。", false, false, true)
+            else SessionEnd("已切换会话。", false, true, false)
+        } catch (_: Exception) {
+            // 保留上面的通用中断提示，不向界面暴露地址和底层错误信息。
+        } finally {
+            abort.complete(end)
             withContext(NonCancellable) {
-                if (finalEnd.userInitiated && controlAuthenticated) {
+                if (end.userInitiated && controlAuthenticated) {
                     runCatching { controlIo?.sendFrame(RemoteProtocol.buildStopMessage()) }
                 }
-                cleanupResources(finalEnd.transportLost)
-                if (epoch == sessionEpoch) applyFinalState(finalEnd)
+                cleanupResources(end.transportLost)
             }
         }
+        return end
     }
 
     private fun applyFinalState(end: SessionEnd) {
@@ -933,9 +971,10 @@ class RemoteSessionController(
     private suspend fun runSession(
         device: MergedDevice,
         viewOnly: Boolean,
-        abort: CompletableDeferred<SessionEnd>
+        abort: CompletableDeferred<SessionEnd>,
+        recovering: Boolean,
+        forceRelay: Boolean
     ): SessionEnd {
-        stopRequested = false
         resetSessionFields()
         val children = SupervisorJob(internalScope.coroutineContext[Job])
         sessionChildren = children
@@ -955,8 +994,8 @@ class RemoteSessionController(
                 phase = SessionPhase.Connecting,
                 viewOnly = viewOnly,
                 deviceName = device.name,
-                touchMode = prefs.defaultTouchMode,
-                clipboardSyncEnabled = prefs.autoClipboard,
+                touchMode = if (recovering) it.touchMode else prefs.defaultTouchMode,
+                clipboardSyncEnabled = if (recovering) it.clipboardSyncEnabled else prefs.autoClipboard,
                 videoCodec = VideoCodec.H264,
                 hevcSupported = false,
                 bitrateLimitMbps = 0,
@@ -990,7 +1029,9 @@ class RemoteSessionController(
         var lanFailureReason: String? = null
         if (lan != null) {
             val established = try {
-                establishLan(lan, device, viewOnly, abort)
+                establishLan(lan, device, abort)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (abortException: SessionAbort) {
                 throw abortException
             } catch (t: Throwable) {
@@ -1011,7 +1052,7 @@ class RemoteSessionController(
             updateState { it.copy(phase = SessionPhase.Connecting) }
         }
         if (account != null) {
-            establishWan(device, account, viewOnly, abort)
+            establishWan(device, account, viewOnly, abort, forceRelay)
             return awaitSessionEnd(abort)
         }
         throw SessionAbort(SessionEnd(lanFailureReason ?: "无法连接设备。", true, true, false))
@@ -1074,8 +1115,6 @@ class RemoteSessionController(
         displayBoundary = 0
         listingDisplays = false
         announcedDisplays.clear()
-        pointerSequence = 0
-        pointerFence = 0
         localSound = 0
         peerSound = 0
         lastAuthMode = ""
@@ -1111,7 +1150,6 @@ class RemoteSessionController(
     private suspend fun establishLan(
         lan: LanDevice,
         device: MergedDevice,
-        viewOnly: Boolean,
         abort: CompletableDeferred<SessionEnd>
     ): Boolean = withContext(Dispatchers.IO) {
         val deadline = System.nanoTime() + LAN_TIMEOUT_MS * 1_000_000L
@@ -1138,8 +1176,7 @@ class RemoteSessionController(
                 return@withContext false
             }
             if (status < 0) {
-                lastLanFailure = "双方设备身份验证失败，请检查配对记录。"
-                return@withContext false
+                throw SessionAbort(SessionEnd("双方设备身份验证失败，请检查配对记录。", false, false, false))
             }
             val input = socket.getInputStream()
             while (status == TlsRpkSession.FEED_CONTINUE) {
@@ -1158,11 +1195,10 @@ class RemoteSessionController(
                     return@withContext false
                 }
                 if (status < 0) {
-                    lastLanFailure = if (status == TlsRpkSession.FEED_IDENTITY_REJECTED) {
-                        "双方设备身份验证失败，请检查配对记录。"
-                    } else {
-                        "桌面连接已断开。"
+                    if (status == TlsRpkSession.FEED_IDENTITY_REJECTED) {
+                        throw SessionAbort(SessionEnd("双方设备身份验证失败，请检查配对记录。", false, false, false))
                     }
+                    lastLanFailure = "桌面连接已断开。"
                     return@withContext false
                 }
             }
@@ -1199,7 +1235,8 @@ class RemoteSessionController(
             expectedFrameRateLimit = selectedFrameRateLimit(identityStore.snapshot().preferences)
             updateRouteState(routeKind)
 
-            // 启动控制读取协程。
+            // 先确认请求写入。失败后可以改走公网，不能让旧局域网读协程再结束新连接。
+            if (!sendViewerRequest(udp.localPort, lan)) return@withContext false
             val scope = sessionScope
             if (scope != null) {
                 lanReaderActive = true
@@ -1225,13 +1262,14 @@ class RemoteSessionController(
                     }
                 }
             }
-            if (!sendViewerRequest(udp.localPort, lan, viewOnly, abort)) {
-                return@withContext false
-            }
             startMaintenance(abort)
             lastLanFailure = null
             established = true
             true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: SessionAbort) {
+            throw failure
         } catch (_: java.net.SocketTimeoutException) {
             lastLanFailure = "本地连接超时。"
             runCatching { tls?.close() }
@@ -1288,10 +1326,11 @@ class RemoteSessionController(
         device: MergedDevice,
         account: AccountDevice,
         viewOnly: Boolean,
-        abort: CompletableDeferred<SessionEnd>
+        abort: CompletableDeferred<SessionEnd>,
+        forceRelay: Boolean
     ) {
         val control = !viewOnly
-        val sid = networkBridge.dial(account.id, device.publicKey, control)
+        val sid = networkBridge.dial(account.id, device.publicKey, control, forceRelay)
             ?: throw SessionAbort(SessionEnd("无法发起公网连接。", true, true, false))
         wanSid = sid
         internet = true
@@ -1302,22 +1341,20 @@ class RemoteSessionController(
         val scope = sessionScope
             ?: throw SessionAbort(SessionEnd("无法建立公网连接。", true, true, false))
 
-        val connected = CompletableDeferred<Result<ConnectedCall>>()
+        val connected = CompletableDeferred<ConnectedCall>()
         val controlIncoming = Channel<ByteArray>(Channel.UNLIMITED)
         val dataIncoming = Channel<ByteArray>(Channel.UNLIMITED)
-        val mediaIncoming = Channel<ByteArray>(Channel.UNLIMITED)
+        // 媒体突发时限制积压，满时丢弃多余媒体包，保留已入队的重组唤醒信号。
+        val mediaIncoming = Channel<ByteArray>(512)
         wanDataIncoming = dataIncoming
         // 事件收集协程：按类型分发 connected/ended/通道密文。
         scope.launch {
             networkBridge.eventsFor(sid).collect { event ->
                 when (event) {
                     is CallConnected -> {
-                        if (!connected.isCompleted) connected.complete(Result.success(event.call))
+                        connected.complete(event.call)
                     }
                     is CallEnded -> {
-                        if (!connected.isCompleted) {
-                            connected.complete(Result.failure(IllegalStateException(event.message)))
-                        }
                         val lost = event.message == "transport" || event.message == "timeout" ||
                             event.message == "offline" || event.message == "unavailable"
                         val reason = when (event.message) {
@@ -1351,12 +1388,11 @@ class RemoteSessionController(
         }
 
         val call = withTimeoutOrNull(WAN_CONNECT_TIMEOUT_MS) {
-            connected.await().getOrNull()
-        } ?: run {
-            val end = if (abort.isCompleted) abort.await()
-            else SessionEnd("公网连接超时。", true, true, false)
-            throw SessionAbort(end)
-        }
+            select<ConnectedCall> {
+                abort.onAwait { throw SessionAbort(it) }
+                connected.onAwait { it }
+            }
+        } ?: throw SessionAbort(SessionEnd("公网连接超时。", true, true, false))
 
         // 严格校验 connected 事件身份与访问模式。
         val expectedKind = if (control) "control" else "view"
@@ -1442,13 +1478,18 @@ class RemoteSessionController(
             }
         }
 
-        val authOk = withTimeoutOrNull(WAN_TLS_TIMEOUT_MS) { authSignal.await() }
+        val authOk = withTimeoutOrNull(WAN_TLS_TIMEOUT_MS) {
+            select<Unit> {
+                abort.onAwait { throw SessionAbort(it) }
+                authSignal.onAwait { Unit }
+            }
+        }
         if (authOk == null) {
             throw SessionAbort(SessionEnd("公网加密握手超时。", true, true, false))
         }
         // 对端可能同步确认桌面请求，发送前就要准备好媒体队列。
         pendingWanMediaIncoming = mediaIncoming
-        if (!sendViewerRequest(0, null, viewOnly, abort)) {
+        if (!sendViewerRequest(0, null)) {
             throw SessionAbort(SessionEnd("无法发送桌面请求。", true, true, false))
         }
         startMaintenance(abort)
@@ -1459,12 +1500,7 @@ class RemoteSessionController(
 
     // ============================ 请求与响应 ============================
 
-    private suspend fun sendViewerRequest(
-        localUdpPort: Int,
-        lan: LanDevice?,
-        viewOnly: Boolean,
-        abort: CompletableDeferred<SessionEnd>
-    ): Boolean {
+    private suspend fun sendViewerRequest(localUdpPort: Int, lan: LanDevice?): Boolean {
         val prefs = identityStore.snapshot().preferences
         val version = if (internet) RemoteProtocol.OPTIONS_VERSION_23 else requestedVersion
         val qualityLimit = expectedQualityLimit
@@ -1502,7 +1538,10 @@ class RemoteSessionController(
             localUdpPort = localUdpPort,
             platform = ANDROID_AGENT_PLATFORM,
             version = version,
-            captureCursor = true,
+            // 只读、旧版或不支持独立形状的主机继续把光标录入视频。
+            captureCursor = !RemoteProtocol.canSeparateCursor(
+                interactive, version, codecProtocol, cursorProtocol, cursorShapeProtocol
+            ),
             formatLimit = formatLimit,
             preferredFormat = preferredFormat,
             qualityLimit = qualityLimit,
@@ -1573,6 +1612,7 @@ class RemoteSessionController(
                         }
                     }
                 } else if (phase == SessionPhase.Viewing) {
+                    updateLocalCursor(null, now)
                     val timeoutMs = if (!internet && interactive) LAN_TIMEOUT_HEARTBEAT_MS else WAN_TIMEOUT_HEARTBEAT_MS
                     if (lastSeenNanos > 0 && now - lastSeenNanos > timeoutMs * 1_000_000L) {
                         requestEnd(
@@ -1631,6 +1671,29 @@ class RemoteSessionController(
     }
 
     // ============================ 控制消息处理 ============================
+
+    /** 控制读协程处理形状，维护协程只检查超时。两者最多发出一次回退请求。 */
+    private suspend fun updateLocalCursor(frame: ByteArray?, now: Long = System.nanoTime()) {
+        synchronized(cursorLock) {
+            val receiver = cursorReceiver ?: return
+            if (frame == null) {
+                if (!receiver.timedOut(now)) return
+            } else if (frame.size == 1 && frame[0] == 'p'.code.toByte()) {
+                // 主机已主动切回视频内光标，无须再发送设置。
+                cursorReceiver = null
+                _cursorShape.value = null
+                return
+            } else if (receiver.receive(frame)) {
+                _cursorShape.value = receiver.current
+                return
+            }
+            cursorReceiver = null
+            _cursorShape.value = null
+        }
+        if (!sendControl(byteArrayOf('P'.code.toByte(), 1))) {
+            requestEnd(SessionEnd("桌面连接已断开。", true, true, false))
+        }
+    }
 
     private suspend fun handleControlFrame(frame: ByteArray) {
         lastSeenNanos = System.nanoTime()
@@ -1696,7 +1759,10 @@ class RemoteSessionController(
                 }
             }
         }
-        if (frame.size == 1 && frame[0] == 'p'.code.toByte()) return
+        when (frame[0].toInt().toChar()) {
+            'm', 'n', 'M' -> return updateLocalCursor(frame)
+            'p' -> if (frame.size == 1) return updateLocalCursor(frame)
+        }
         if (frame[0] == 'X'.code.toByte()) {
             val reason = decodeUtf8Strict(frame.copyOfRange(1, frame.size)).orEmpty()
             requestEnd(SessionEnd(reason.ifEmpty { "对方已结束本次桌面会话。" }, false, false, false))
@@ -1748,7 +1814,7 @@ class RemoteSessionController(
                 } else if (!internet && interactive && frame.size == 19) {
                     val port = frame.readU16Be(1)
                     val token = frame.copyOfRange(3, 19)
-                    val host = lastDevice?.lanDevice?.address
+                    val host = remoteUdpAddress?.hostAddress
                     if (port > 0 && host != null) {
                         sessionScope?.launch { setupLanDataChannel(host, port, token) }
                     }
@@ -1979,6 +2045,25 @@ class RemoteSessionController(
         codecProtocol = reply.codecProtocol
         cursorProtocol = reply.cursorProtocol
         cursorShapeProtocol = reply.cursorShapeProtocol
+        if (interactive && cursorProtocol && cursorShapeProtocol && !reply.captureCursor) {
+            synchronized(cursorLock) { cursorReceiver = CursorShapeReceiver(::decodeCursorPng) }
+        }
+        if (interactive) {
+            val io = controlIo ?: return
+            val abort = activeAbort ?: return
+            pointerSender = PointerSender(
+                scope = sessionScope ?: return,
+                sendFast = { move ->
+                    RemoteProtocol.buildPointerRtcp(move)?.let { feedbackCtx.protectRtcp(it) }
+                        ?.let { sendMediaPacket(it) }
+                },
+                sendReliable = { frame ->
+                    if (!abort.isCompleted && !io.sendFrame(frame)) {
+                        abort.complete(SessionEnd("桌面连接已断开。", true, true, false))
+                    }
+                }
+            )
+        }
         capsLockProtocol = reply.capsLockProtocol
         initialMediaPrefsProtocol = reply.initialMediaPrefsProtocol
         stopReasonProtocol = reply.stopReasonProtocol
@@ -2034,6 +2119,7 @@ class RemoteSessionController(
             ?: lastDevice?.os?.let { DesktopOs.fromName(it) }
             ?: 0
 
+        viewingSinceNanos = System.nanoTime()
         updateState {
             it.copy(
                 phase = SessionPhase.Viewing,
@@ -2710,9 +2796,7 @@ class RemoteSessionController(
     // ============================ 公共辅助与资源释放 ============================
 
     private fun canSendInput(): Boolean =
-        uiState.value.phase == SessionPhase.Viewing && interactive && !cursorOnlyBlock()
-
-    private fun cursorOnlyBlock(): Boolean = false
+        uiState.value.phase == SessionPhase.Viewing && interactive
 
     private suspend fun sendControl(payload: ByteArray): Boolean {
         val io = controlIo ?: return false
@@ -2793,6 +2877,11 @@ class RemoteSessionController(
         remoteUdpPort = 0
         // 先关闭套接字唤醒阻塞读，再等待旧读写协程退出，避免误清下一次会话的资源。
         children?.join()
+        pointerSender = null
+        synchronized(cursorLock) {
+            cursorReceiver = null
+            _cursorShape.value = null
+        }
         runCatching { videoSrtp?.close() }
         runCatching { feedbackSrtp?.close() }
         runCatching { audioSrtp?.close() }

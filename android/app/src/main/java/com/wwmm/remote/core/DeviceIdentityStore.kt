@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -415,6 +416,8 @@ class DeviceIdentityStore(
                 put("preferredFps", prefs.preferredFps)
                 put("preferredCodec", prefs.preferredCodec.name)
                 put("preferredBitrateMbps", prefs.preferredBitrateMbps)
+                put("trackpadSpeed", prefs.trackpadSpeed)
+                put("virtualMouseSpeed", prefs.virtualMouseSpeed)
             })
         }
         return root.toString()
@@ -495,7 +498,13 @@ class DeviceIdentityStore(
             preferredQuality = quality,
             preferredFps = fps,
             preferredCodec = preferredCodec,
-            preferredBitrateMbps = preferredBitrateMbps
+            preferredBitrateMbps = preferredBitrateMbps,
+            trackpadSpeed = PointerSpeed.validated(
+                (prefsObj?.get("trackpadSpeed") as? JsonPrimitive)?.intOrNull, PointerSpeed.TRACKPAD
+            ),
+            virtualMouseSpeed = PointerSpeed.validated(
+                (prefsObj?.get("virtualMouseSpeed") as? JsonPrimitive)?.intOrNull, PointerSpeed.MOUSE
+            )
         )
 
         return IdentityState(

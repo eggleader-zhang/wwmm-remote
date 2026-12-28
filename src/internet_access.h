@@ -131,6 +131,7 @@ class InternetAccess final : public QObject {
     bool send(const QJsonObject &command);
     bool write(quint8 type, const QByteArray &body);
     void stopCall(bool notify, bool lost = false);
+    void waitForRelayRecovery(const QByteArray &sid, int attempt = 0);
     void startPair(SessionTransport *t);
     void completePair(bool ok, const QString &text);
     void clearOffer();

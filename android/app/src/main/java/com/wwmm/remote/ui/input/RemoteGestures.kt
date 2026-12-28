@@ -10,8 +10,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerInputScope
 import com.wwmm.remote.core.TouchMode
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
@@ -63,7 +61,7 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
     viewportState: State<VideoViewport>?,
     zoomState: RemoteZoomState?,
     allowPinch: Boolean = true
-) = coroutineScope {
+) {
     val touchSlop = viewConfiguration.touchSlop
     var lastTapTime = 0L
     var lastTapPos = Offset.Zero
@@ -82,20 +80,18 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
             if (dt in 0..350 && (down.position - lastTapPos).getDistance() < 56f) {
                 doubleTapDrag = true
                 lastTapTime = 0L
-                launch { pointerState.buttonDown(1) }
+                pointerState.buttonDown(1)
             }
         }
         // 触屏直点：按下即定位并按住左键，移动时持续更新绝对坐标。
         if (touchMode == TouchMode.DIRECT_TOUCH) {
             val viewport = viewportState?.value
             if (viewport != null) {
-                launch {
-                    pointerState.moveAbsolute(
-                        directTouchToNormalized(down.position.x, down.position.y, viewport)
-                    )
-                }
+                pointerState.moveAbsolute(
+                    directTouchToNormalized(down.position.x, down.position.y, viewport)
+                )
             }
-            launch { pointerState.buttonDown(1) }
+            pointerState.buttonDown(1)
             directButtonDown = true
         }
 
@@ -119,25 +115,23 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                             if (directButtonDown) {
                                 val viewport = viewportState?.value
                                 if (viewport != null) {
-                                    launch {
-                                        pointerState.moveAbsolute(
-                                            directTouchToNormalized(
-                                                lastSinglePos.x,
-                                                lastSinglePos.y,
-                                                viewport
-                                            )
+                                    pointerState.moveAbsolute(
+                                        directTouchToNormalized(
+                                            lastSinglePos.x,
+                                            lastSinglePos.y,
+                                            viewport
                                         )
-                                    }
+                                    )
                                 }
-                                launch { pointerState.buttonUp(1) }
+                                pointerState.buttonUp(1)
                                 directButtonDown = false
                             }
                         } else if (doubleTapDrag) {
-                            launch { pointerState.buttonUp(1) }
+                            pointerState.buttonUp(1)
                             doubleTapDrag = false
                         } else if (!singleMoved && upTime - startTime < 320) {
                             // 单指轻点：在虚拟指针当前位置产生左键单击。
-                            launch { pointerState.click(button = 1) }
+                            pointerState.click(button = 1)
                             lastTapTime = upTime
                             lastTapPos = down.position
                         }
@@ -148,7 +142,7 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                                 directTouchToNormalized(lastCentroid.x, lastCentroid.y, viewport)
                             }
                         } else null
-                        launch { pointerState.click(button = 2, point = point) }
+                        pointerState.click(button = 2, point = point)
                     }
                     break
                 }
@@ -163,11 +157,11 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                         active.size.toFloat()
                     lastDistance = (active[0].position - active[1].position).getDistance()
                     if (directButtonDown) {
-                        launch { pointerState.buttonUp(1) }
+                        pointerState.buttonUp(1)
                         directButtonDown = false
                     }
                     if (doubleTapDrag) {
-                        launch { pointerState.buttonUp(1) }
+                        pointerState.buttonUp(1)
                         doubleTapDrag = false
                     }
                 }
@@ -198,7 +192,7 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                                 val sendX = wheelAccumX.toInt()
                                 val sendY = wheelAccumY.toInt()
                                 if (sendX != 0 || sendY != 0) {
-                                    launch { pointerState.wheel(sendX, sendY) }
+                                    pointerState.wheel(sendX, sendY)
                                     wheelAccumX -= sendX
                                     wheelAccumY -= sendY
                                 }
@@ -227,15 +221,13 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                             if (touchMode == TouchMode.DIRECT_TOUCH) {
                                 val viewport = viewportState?.value
                                 if (viewport != null) {
-                                    launch {
-                                        pointerState.moveAbsolute(
-                                            directTouchToNormalized(
-                                                change.position.x,
-                                                change.position.y,
-                                                viewport
-                                            )
+                                    pointerState.moveAbsolute(
+                                        directTouchToNormalized(
+                                            change.position.x,
+                                            change.position.y,
+                                            viewport
                                         )
-                                    }
+                                    )
                                 }
                                 if ((change.position - down.position).getDistance() > touchSlop) {
                                     singleMoved = true
@@ -247,14 +239,12 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
                                     singleMoved = true
                                 }
                                 if (singleMoved) {
-                                    launch {
-                                        pointerState.moveRelative(
-                                            dxPx = delta.x,
-                                            dyPx = delta.y,
-                                            areaWidthPx = size.width.toFloat(),
-                                            areaHeightPx = size.height.toFloat()
-                                        )
-                                    }
+                                    pointerState.moveRelative(
+                                        dxPx = delta.x,
+                                        dyPx = delta.y,
+                                        areaWidthPx = size.width.toFloat(),
+                                        areaHeightPx = size.height.toFloat()
+                                    )
                                 }
                             }
                             lastSinglePos = change.position
@@ -265,8 +255,8 @@ suspend fun PointerInputScope.detectRemoteViewerGestures(
             }
         } finally {
             // 手势被系统取消时兜底释放本地按住的鼠标按键，避免远端出现“粘键”。
-            if (directButtonDown) launch { pointerState.buttonUp(1) }
-            if (doubleTapDrag) launch { pointerState.buttonUp(1) }
+            if (directButtonDown) pointerState.buttonUp(1)
+            if (doubleTapDrag) pointerState.buttonUp(1)
         }
     }
 }

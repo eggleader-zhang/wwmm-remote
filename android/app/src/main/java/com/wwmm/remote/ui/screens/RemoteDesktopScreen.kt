@@ -7,11 +7,15 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,9 +23,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -32,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,6 +49,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -64,6 +74,7 @@ import com.wwmm.remote.ui.foldable.DevicePosture
 import com.wwmm.remote.ui.foldable.LocalIsHalfOpenedAny
 import com.wwmm.remote.ui.foldable.computeWideFoldableCompact
 import com.wwmm.remote.ui.input.AndroidKeyMapper
+import com.wwmm.remote.ui.input.NormalizedPoint
 import com.wwmm.remote.ui.input.RemotePointerState
 import com.wwmm.remote.ui.input.RemoteZoomState
 import com.wwmm.remote.ui.input.computeVideoViewport
@@ -109,7 +120,19 @@ fun RemoteDesktopScreen(
     val controller = container.remoteSessionController
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val fileStatus by controller.fileStatus.collectAsStateWithLifecycle()
-    val pointerState = remember(controller) { RemotePointerState(controller) }
+    // Activity 因系统配置重建时仅保留落点，绝不恢复按下状态。
+    fun pointerAt(point: NormalizedPoint) =
+        RemotePointerState(controller, point) { container.identityStore.snapshot().preferences }
+    val pointerState = rememberSaveable(
+        controller,
+        saver = listSaver(
+            save = { listOf(it.x, it.y) },
+            restore = { pointerAt(NormalizedPoint(it[0], it[1])) }
+        )
+    ) { pointerAt(NormalizedPoint.Center) }
+    LaunchedEffect(uiState.phase) {
+        if (uiState.phase != SessionPhase.Viewing) pointerState.clearHeldInput()
+    }
     val zoomState = remember(controller) { RemoteZoomState() }
     val snackbarHostState = remember { SnackbarHostState() }
     val rootFocusRequester = remember { FocusRequester() }
@@ -184,6 +207,7 @@ fun RemoteDesktopScreen(
     /** 鼠标开关：触控板模式强制关闭拟物鼠标；开启鼠标时退出触控板模式确保鼠标可见。 */
     fun toggleMouseOverlay() {
         if (!mouseEnabled && bottomMode == BottomConsoleMode.TRACKPAD) {
+            if (bottomPanelOpen && !isHalfOpened) collapseBottomPanel()
             selectBottomMode(BottomConsoleMode.COMPUTER_KEYBOARD)
         }
         mouseEnabled = !mouseEnabled
@@ -241,8 +265,8 @@ fun RemoteDesktopScreen(
 
     BackHandler {
         when {
-            drawerOpen -> drawerOpen = false
-            bottomPanelOpen -> collapseBottomPanel(manual = true)
+            uiState.phase == SessionPhase.Viewing && drawerOpen -> drawerOpen = false
+            uiState.phase == SessionPhase.Viewing && bottomPanelOpen -> collapseBottomPanel(manual = true)
             else -> {
                 when (uiState.phase) {
                     is SessionPhase.Viewing,
@@ -511,6 +535,8 @@ private fun DesktopViewingContent(
                                     effectiveViewport.top.roundToInt()
                                 )
                             }
+                            // 缩放后允许视频超出父容器，由外层裁切，坐标映射与画面使用同一视口。
+                            .wrapContentSize(Alignment.TopStart, unbounded = true)
                             .width(widthDp)
                             .height(heightDp)
                     ) {
@@ -518,6 +544,7 @@ private fun DesktopViewingContent(
                             controller = controller,
                             modifier = Modifier.fillMaxSize()
                         )
+                        LocalCursor(controller, pointerState)
                     }
                 }
 
@@ -547,29 +574,36 @@ private fun DesktopViewingContent(
                         .padding(start = 12.dp, top = 10.dp)
                 )
 
-                // 可选半透明拟物鼠标：仅鼠标开关开启且非触控板模式显示。
-                if (mouseEnabled && bottomMode != BottomConsoleMode.TRACKPAD) {
-                    VirtualMouseOverlay(
-                        containerSize = videoAreaSize,
-                        pointerState = pointerState,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                // 只给悬浮控件预留系统导航区，避免三键导航挡住鼠标和触控板入口。
+                val insets = if (bottomPanelOpen) {
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                } else WindowInsets.safeDrawing
+                BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
+                    val controlsSize = IntSize(constraints.maxWidth, constraints.maxHeight)
+                    // 可选半透明拟物鼠标：仅鼠标开关开启且非触控板模式显示。
+                    if (mouseEnabled && bottomMode != BottomConsoleMode.TRACKPAD) {
+                        VirtualMouseOverlay(
+                            containerSize = controlsSize,
+                            pointerState = pointerState,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
-                // 右下角可拖动毛玻璃悬浮胶囊 Dock（控制中心抽屉展开时隐藏，由抽屉自身关闭按钮/返回键收起）。
-                if (!drawerOpen) {
-                    OppoFloatingDock(
-                        containerSize = videoAreaSize,
-                        mouseEnabled = mouseEnabled,
-                        keyboardActive = bottomPanelOpen && bottomMode == BottomConsoleMode.COMPUTER_KEYBOARD,
-                        trackpadActive = bottomPanelOpen && bottomMode == BottomConsoleMode.TRACKPAD,
-                        drawerOpen = drawerOpen,
-                        onToggleMouse = onToggleMouse,
-                        onToggleKeyboard = onToggleKeyboardDock,
-                        onToggleTrackpad = onToggleTrackpadDock,
-                        onToggleMore = { if (drawerOpen) onCloseDrawer() else onOpenDrawer() },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    // 右下角可拖动毛玻璃悬浮胶囊 Dock（控制中心抽屉展开时隐藏，由抽屉自身关闭按钮/返回键收起）。
+                    if (!drawerOpen) {
+                        OppoFloatingDock(
+                            containerSize = controlsSize,
+                            mouseEnabled = mouseEnabled,
+                            keyboardActive = bottomPanelOpen && bottomMode == BottomConsoleMode.COMPUTER_KEYBOARD,
+                            trackpadActive = bottomPanelOpen && bottomMode == BottomConsoleMode.TRACKPAD,
+                            drawerOpen = drawerOpen,
+                            onToggleMouse = onToggleMouse,
+                            onToggleKeyboard = onToggleKeyboardDock,
+                            onToggleTrackpad = onToggleTrackpadDock,
+                            onToggleMore = { if (drawerOpen) onCloseDrawer() else onOpenDrawer() },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
 
@@ -655,7 +689,6 @@ private fun DesktopViewingContent(
                     fileStatus = fileStatus,
                     onResetView = {
                         zoomState.reset()
-                        pointerState.resetVirtualPointer()
                         onShowMessage("已复位画面缩放。")
                     },
                     onPushClipboard = onPushClipboard,
@@ -666,6 +699,26 @@ private fun DesktopViewingContent(
                 )
             }
         }
+    }
+}
+
+/** 光标与视频共享缩放、平移和裁切范围。只在绘制阶段读取位置，避免逐帧重组视频。 */
+@Composable
+private fun LocalCursor(controller: RemoteSessionController, pointer: RemotePointerState) {
+    val shape by controller.cursorShape.collectAsStateWithLifecycle()
+    val cursor = shape ?: return
+    val image = remember(cursor.image) { cursor.image.asImageBitmap() }
+    Canvas(Modifier.fillMaxSize().clipToBounds()) {
+        val scale = density * 1000f / cursor.scaleMilli
+        val width = (image.width * scale).roundToInt().coerceAtLeast(1)
+        val height = (image.height * scale).roundToInt().coerceAtLeast(1)
+        val left = pointer.x * ((size.width - 1f) / NormalizedPoint.MAX) - cursor.hotX * scale
+        val top = pointer.y * ((size.height - 1f) / NormalizedPoint.MAX) - cursor.hotY * scale
+        drawImage(
+            image = image,
+            dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+            dstSize = IntSize(width, height)
+        )
     }
 }
 

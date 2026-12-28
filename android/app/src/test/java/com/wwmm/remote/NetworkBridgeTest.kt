@@ -1,13 +1,19 @@
 package com.wwmm.remote
 
+import com.wwmm.remote.core.AccountDevice
 import com.wwmm.remote.core.AccountProfile
 import com.wwmm.remote.core.ApiResult
+import com.wwmm.remote.core.CallEnded
 import com.wwmm.remote.core.DeviceIdentityStore
+import com.wwmm.remote.core.DeviceRepository
 import com.wwmm.remote.core.NetworkBridge
 import com.wwmm.remote.core.RemoteSessionController
+import com.wwmm.remote.core.SessionPhase
 import com.wwmm.remote.core.readU32Be
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -133,6 +139,65 @@ class NetworkBridgeTest {
                 assertEquals(sid, dial.getValue("SID").jsonPrimitive.content)
                 assertEquals(if (onlyRelay) "view" else "control", dial.getValue("Kind").jsonPrimitive.content)
             }
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun rejectedCallEndsImmediatelyWithoutTimeoutOrRetry() = runBlocking {
+        val store = store()
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        val peer = AccountDevice("000000000043", ByteArray(32) { 6 }, "电脑", 1, true, true, false, "direct", 1, false)
+        val devices = MutableStateFlow(DeviceRepository.merge(accountDevices = listOf(peer)))
+        val controller = RemoteSessionController(store, bridge, devices)
+        try {
+            bridge.start()
+            helper.expectRoute("start", true)
+            helper.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            helper.expectRoute("settings", true)
+            controller.connect(devices.value.single())
+            val dial = helper.command("dial")
+            // 让 ended 先于 connected 到达，不能被错误覆盖为可重试的握手超时。
+            helper.emit("""{"Op":"ended","SID":${dial["SID"]},"Message":"revoked"}""")
+            val end = withTimeout(3000) {
+                controller.uiState.first { it.phase is SessionPhase.Interrupted }.phase as SessionPhase.Interrupted
+            }
+            assertFalse(end.canRetry)
+            assertTrue(end.reason.contains("撤销"))
+            assertEquals(dial["SID"], helper.command("stop")["SID"])
+        } finally {
+            controller.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun recoveryRelayDoesNotChangePreferencesAndDeadHelperWakesWaiters() = runBlocking {
+        val store = store()
+        store.updateAccount(account.copy(relayOnly = false))
+        val first = Helper()
+        val second = Helper()
+        val helpers = ArrayDeque(listOf(first, second))
+        val bridge = NetworkBridge(store) { helpers.removeFirst() }
+        try {
+            bridge.start()
+            first.expectRoute("start", false)
+            first.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            first.expectRoute("settings", false)
+            val sid = requireNotNull(bridge.dial("000000000043", ByteArray(32), control = false, forceRelay = true))
+            first.expectRoute("dial", true)
+            assertEquals(false, store.snapshot().account?.relayOnly)
+            first.destroy()
+            assertEquals(CallEnded(sid, "transport"), withTimeout(3000) { bridge.eventsFor(sid).first() })
+            bridge.restoreSignaling()
+            second.expectRoute("start", false)
+            second.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            second.expectRoute("settings", false)
+            assertNotNull(bridge.dial("000000000043", ByteArray(32), control = true))
+            second.expectRoute("dial", false)
+            Unit
         } finally {
             bridge.close()
         }

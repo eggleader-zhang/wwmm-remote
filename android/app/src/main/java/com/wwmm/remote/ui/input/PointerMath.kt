@@ -91,7 +91,9 @@ fun trackpadMoveNormalized(
         )
     }
     val dx = deltaX / touchpadWidth * NormalizedPoint.MAX * sensitivity
-    val dy = deltaY / touchpadHeight * NormalizedPoint.MAX * sensitivity
+    // 横屏和半折时下方面板可能非常矮，限制纵向增益，避免轻划就跨越整屏。
+    val effectiveHeight = maxOf(touchpadHeight, touchpadWidth * 0.5f)
+    val dy = deltaY / effectiveHeight * NormalizedPoint.MAX * sensitivity
     return NormalizedPoint(
         x = (currentX + dx).roundToInt().coerceIn(0, NormalizedPoint.MAX),
         y = (currentY + dy).roundToInt().coerceIn(0, NormalizedPoint.MAX)

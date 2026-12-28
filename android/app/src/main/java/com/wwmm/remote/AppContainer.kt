@@ -62,7 +62,7 @@ class AppContainer private constructor(context: Context) {
         scope = appScope
     )
     val remoteSessionController: RemoteSessionController =
-        RemoteSessionController(identityStore, networkBridge)
+        RemoteSessionController(identityStore, networkBridge, devices = deviceRepository.devices)
     // 在线更新引擎单例：启动后静默检查一次，失败不弹窗打扰用户。
     val appUpdater: AppUpdater = AppUpdater(appContext)
 

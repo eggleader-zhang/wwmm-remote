@@ -99,20 +99,21 @@ fun OppoFloatingDock(
         }
     }
 
+    // 未拖动时始终贴合当前右下角。面板收起、旋转或系统导航区变化都不保留旧像素位置。
     var position by remember { mutableStateOf<Offset?>(null) }
     var wasInset by remember { mutableStateOf(false) }
     LaunchedEffect(containerSize, rightInsetPx) {
         val existing = position
         val insetActive = rightInsetPx > 0f
         position = when {
-            existing == null -> clamp(Offset(maxX, maxY))
+            existing == null -> null
             insetActive -> clamp(Offset(maxX, existing.y))
             wasInset -> snap(existing)
             else -> clamp(existing)
         }
         wasInset = insetActive
     }
-    val currentPosition = position ?: return
+    val currentPosition = position ?: Offset(maxX, maxY)
 
     val currentToggleMouse by rememberUpdatedState(onToggleMouse)
     val currentToggleKeyboard by rememberUpdatedState(onToggleKeyboard)

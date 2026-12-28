@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,7 @@ import com.wwmm.remote.core.AccountDevice
 import com.wwmm.remote.core.AccountPhase
 import com.wwmm.remote.core.ApiResult
 import com.wwmm.remote.core.DesktopOs
+import com.wwmm.remote.core.PointerSpeed
 import com.wwmm.remote.core.ReleaseInfo
 import com.wwmm.remote.core.SUPPORTED_BITRATE_LIMITS_MBPS
 import com.wwmm.remote.core.TouchMode
@@ -56,6 +59,7 @@ import com.wwmm.remote.core.isValidDeviceName
 import com.wwmm.remote.ui.components.AccessModeBadge
 import com.wwmm.remote.ui.components.OutlineBox
 import com.wwmm.remote.ui.components.OsIcon
+import com.wwmm.remote.ui.components.PointerSpeedSlider
 import com.wwmm.remote.ui.components.SectionTitle
 import com.wwmm.remote.ui.components.SegmentedOptions
 import com.wwmm.remote.ui.components.SettingRow
@@ -89,7 +93,7 @@ enum class SettingsSection(
     ),
     REMOTE_PREFS(
         title = "远控默认偏好",
-        subtitle = "触控模式、画质/帧率/编码/码率、声音与剪贴板"
+        subtitle = "触控模式、指针速度、画面、声音与剪贴板"
     ),
     ABOUT_UPDATE(
         title = "关于与检查更新",
@@ -429,6 +433,7 @@ fun SettingsSectionDetail(
     onOpenAuth: () -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
+    twoPane: Boolean = false,
     showAccountSummary: Boolean = false
 ) {
     val colors = LocalWwmmColors.current
@@ -657,28 +662,8 @@ fun SettingsSectionDetail(
             }
 
             SettingsSection.REMOTE_PREFS -> {
-                SectionTitle("远控默认偏好")
-                Spacer(Modifier.height(8.dp))
-                WwmmCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        PreferenceLabel("默认触控模式")
-                        Spacer(Modifier.height(6.dp))
-                        val touchOptions = listOf("虚拟触控板", "触屏直点")
-                        SegmentedOptions(
-                            options = touchOptions,
-                            selectedIndex = if (prefs.defaultTouchMode == TouchMode.DIRECT_TOUCH) 1 else 0,
-                            onSelect = { index ->
-                                val mode = if (index == 1) TouchMode.DIRECT_TOUCH else TouchMode.TRACKPAD
-                                scope.launch {
-                                    container.updatePreferences { it.copy(defaultTouchMode = mode) }
-                                    container.remoteSessionController.setTouchMode(mode)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        PreferenceLabel("默认画质")
-                        Spacer(Modifier.height(6.dp))
+                val pictureOptions: @Composable () -> Unit = {
+                    Column {
                         val qualityOptions = listOf("720p", "1080p", "1440p", "4K")
                         val qualityIndex = when (prefs.preferredQuality) {
                             VideoQuality.HD -> 0
@@ -686,7 +671,9 @@ fun SettingsSectionDetail(
                             VideoQuality.QHD -> 2
                             VideoQuality.UHD -> 3
                         }
-                        SegmentedOptions(
+                        PreferenceOptions(
+                            label = "默认画质",
+                            twoPane = twoPane,
                             options = qualityOptions,
                             selectedIndex = qualityIndex,
                             onSelect = { index ->
@@ -699,19 +686,18 @@ fun SettingsSectionDetail(
                                 scope.launch {
                                     container.updatePreferences { it.copy(preferredQuality = quality) }
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                            }
                         )
-                        Spacer(Modifier.height(12.dp))
-                        PreferenceLabel("默认帧率")
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(if (twoPane) 6.dp else 10.dp))
                         val fpsOptions = listOf("30 fps", "60 fps", "120 fps")
                         val fpsIndex = when (prefs.preferredFps) {
                             30 -> 0
                             120 -> 2
                             else -> 1
                         }
-                        SegmentedOptions(
+                        PreferenceOptions(
+                            label = "默认帧率",
+                            twoPane = twoPane,
                             options = fpsOptions,
                             selectedIndex = fpsIndex,
                             onSelect = { index ->
@@ -723,15 +709,14 @@ fun SettingsSectionDetail(
                                 scope.launch {
                                     container.updatePreferences { it.copy(preferredFps = fps) }
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                            }
                         )
-                        Spacer(Modifier.height(12.dp))
-                        PreferenceLabel("默认编码")
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(if (twoPane) 6.dp else 10.dp))
                         val codecOptions = listOf("H.264", "H.265")
                         val codecIndex = if (prefs.preferredCodec == VideoCodec.HEVC) 1 else 0
-                        SegmentedOptions(
+                        PreferenceOptions(
+                            label = "默认编码",
+                            twoPane = twoPane,
                             options = codecOptions,
                             selectedIndex = codecIndex,
                             onSelect = { index ->
@@ -739,17 +724,16 @@ fun SettingsSectionDetail(
                                 scope.launch {
                                     container.updatePreferences { it.copy(preferredCodec = codec) }
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                            }
                         )
-                        Spacer(Modifier.height(12.dp))
-                        PreferenceLabel("默认码率上限")
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(if (twoPane) 6.dp else 10.dp))
                         val bitrateOptions = SUPPORTED_BITRATE_LIMITS_MBPS.map { bitrateLimitLabel(it) }
                         val bitrateIndex = SUPPORTED_BITRATE_LIMITS_MBPS
                             .indexOf(prefs.preferredBitrateMbps)
                             .takeIf { it >= 0 } ?: 0
-                        SegmentedOptions(
+                        PreferenceOptions(
+                            label = "码率上限",
+                            twoPane = twoPane,
                             options = bitrateOptions,
                             selectedIndex = bitrateIndex,
                             onSelect = { index ->
@@ -759,10 +743,53 @@ fun SettingsSectionDetail(
                                         it.copy(preferredBitrateMbps = mbps)
                                     }
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                            }
                         )
-                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                WwmmCard(Modifier.fillMaxWidth()) {
+                    Column {
+                        val touchOptions = listOf("虚拟触控板", "触屏直点")
+                        PreferenceOptions(
+                            label = "默认触控模式",
+                            twoPane = twoPane,
+                            stackOnPhone = true,
+                            options = touchOptions,
+                            selectedIndex = if (prefs.defaultTouchMode == TouchMode.DIRECT_TOUCH) 1 else 0,
+                            onSelect = { index ->
+                                val mode = if (index == 1) TouchMode.DIRECT_TOUCH else TouchMode.TRACKPAD
+                                scope.launch {
+                                    container.updatePreferences { it.copy(defaultTouchMode = mode) }
+                                    container.remoteSessionController.setTouchMode(mode)
+                                }
+                            }
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        PointerSpeedSlider("触控板灵敏度", prefs.trackpadSpeed, PointerSpeed.TRACKPAD) { speed ->
+                            scope.launch { container.updatePreferences { it.copy(trackpadSpeed = speed) } }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        PointerSpeedSlider("虚拟鼠标灵敏度", prefs.virtualMouseSpeed, PointerSpeed.MOUSE) { speed ->
+                            scope.launch { container.updatePreferences { it.copy(virtualMouseSpeed = speed) } }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (twoPane) {
+                            pictureOptions()
+                        } else {
+                            Text(
+                                "分别调整移动和拖拽速度。滚动、捏合和直点不受影响。",
+                                color = colors.textSecondary, fontSize = 11.sp, lineHeight = 16.sp
+                            )
+                        }
+                    }
+                }
+                if (!twoPane) {
+                    Spacer(Modifier.height(12.dp))
+                    WwmmCard(Modifier.fillMaxWidth()) { pictureOptions() }
+                }
+                Spacer(Modifier.height(12.dp))
+                WwmmCard(Modifier.fillMaxWidth()) {
+                    Column {
                         SettingRow(
                             title = "自动开启声音",
                             subtitle = "建立会话后自动接收远端系统音频",
@@ -778,6 +805,7 @@ fun SettingsSectionDetail(
                                 )
                             }
                         )
+                        WwmmDivider()
                         SettingRow(
                             title = "自动同步剪贴板",
                             subtitle = "会话就绪后自动启用文字剪贴板双向同步",
@@ -1083,6 +1111,36 @@ private fun AccountStateBadge(phase: AccountPhase) {
             background = colors.surfaceElevated,
             foreground = colors.textSecondary
         )
+    }
+}
+
+@Composable
+private fun PreferenceOptions(
+    label: String,
+    twoPane: Boolean,
+    options: List<String>,
+    selectedIndex: Int,
+    stackOnPhone: Boolean = false,
+    onSelect: (Int) -> Unit
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val labelWidth = if (twoPane) 108.dp else 72.dp
+        val fontScale = LocalDensity.current.fontScale
+        // 允许窄屏和大字号下分行，确保每一个完整档位都可见。
+        val stacked = maxWidth < labelWidth + (options.size * (if (options.size >= 5) 44 else 59) * fontScale).dp ||
+            (!twoPane && stackOnPhone)
+        if (stacked) {
+            Column {
+                PreferenceLabel(label)
+                Spacer(Modifier.height(6.dp))
+                SegmentedOptions(options, selectedIndex, onSelect, Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(labelWidth)) { PreferenceLabel(label) }
+                SegmentedOptions(options, selectedIndex, onSelect, Modifier.weight(1f))
+            }
+        }
     }
 }
 

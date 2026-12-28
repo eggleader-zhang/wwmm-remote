@@ -385,6 +385,7 @@ fun HomeScreen(
                             updateState = updateState,
                             onOpenAuth = onOpenAuth,
                             onOpenUpdateDialog = onOpenUpdateDialog,
+                            twoPane = true,
                             showAccountSummary = settingsSection == SettingsSection.ACCOUNT_DEVICES,
                             modifier = Modifier
                                 .weight(1f)

@@ -494,7 +494,7 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
         ) {
             doubleTapDrag = true
             lastTapTime = 0L
-            launch { pointerState.buttonDown(1) }
+            pointerState.buttonDown(1)
         }
 
         try {
@@ -508,17 +508,17 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
                     val upTime = System.currentTimeMillis()
                     if (!multiTouch) {
                         if (doubleTapDrag) {
-                            launch { pointerState.buttonUp(1) }
+                            pointerState.buttonUp(1)
                             doubleTapDrag = false
                         } else if (!singleMoved && upTime - startTime < 320) {
-                            launch { pointerState.click(button = 1) }
+                            pointerState.click(button = 1)
                             lastTapTime = upTime
                             lastTapPos = down.position
                         }
                     } else if (maxPointers == 2) {
                         if (multiMode == 0 && !multiMoved && upTime - multiPointerDownTime < 380) {
                             // 双指轻点：右键单击。
-                            launch { pointerState.click(button = 2) }
+                            pointerState.click(button = 2)
                         }
                     }
                     break
@@ -533,7 +533,7 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
                     lastCentroid = centroidOf(active)
                     lastSpan = spanOf(active)
                     if (doubleTapDrag) {
-                        launch { pointerState.buttonUp(1) }
+                        pointerState.buttonUp(1)
                         doubleTapDrag = false
                     }
                 }
@@ -589,7 +589,7 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
                                     val sendX = wheelAccumX.toInt()
                                     val sendY = wheelAccumY.toInt()
                                     if (sendX != 0 || sendY != 0) {
-                                        launch { pointerState.wheel(sendX, sendY) }
+                                        pointerState.wheel(sendX, sendY)
                                         wheelAccumX -= sendX
                                         wheelAccumY -= sendY
                                     }
@@ -602,13 +602,7 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
                                         if (abs(send) >= 3) {
                                             val action = mapPinchZoomWheel(send.toFloat(), peerOs)
                                             if (action.dx != 0 || action.dy != 0) {
-                                                launch {
-                                                    pointerState.wheelWithMods(
-                                                        action.dx,
-                                                        action.dy,
-                                                        action.mods
-                                                    )
-                                                }
+                                                pointerState.wheelWithMods(action.dx, action.dy, action.mods)
                                             }
                                             pinchAccum -= send
                                         }
@@ -632,14 +626,12 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
                                 singleMoved = true
                             }
                             if (singleMoved) {
-                                launch {
-                                    pointerState.moveRelative(
-                                        dxPx = delta.x,
-                                        dyPx = delta.y,
-                                        areaWidthPx = size.width.toFloat(),
-                                        areaHeightPx = size.height.toFloat()
-                                    )
-                                }
+                                pointerState.moveRelative(
+                                    dxPx = delta.x,
+                                    dyPx = delta.y,
+                                    areaWidthPx = size.width.toFloat(),
+                                    areaHeightPx = size.height.toFloat()
+                                )
                             }
                             lastSinglePos = change.position
                             change.consume()
@@ -649,7 +641,7 @@ private suspend fun PointerInputScope.detectMultiTouchTrackpad(
             }
         } finally {
             // 手势被系统取消时兜底释放左键，避免远端粘键。
-            if (doubleTapDrag) launch { pointerState.buttonUp(1) }
+            if (doubleTapDrag) pointerState.buttonUp(1)
         }
     }
 }

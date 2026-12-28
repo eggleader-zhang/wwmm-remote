@@ -363,6 +363,37 @@ class VideoCodecBitrateTest {
     }
 
     @Test
+    fun pointerSpeedsPersistIndependentlyAndMigrateLegacySettings() = withTempDir { dir ->
+        runBlocking {
+            val box = MemoryCryptoBox()
+            val provider = FakeIdentityKeyProvider()
+            suspend fun reload() = DeviceIdentityStore(dir, box, provider).apply { load() }
+            val store = reload()
+            store.updatePreferences { it.copy(trackpadSpeed = 55, virtualMouseSpeed = 145) }
+            assertEquals(55, reload().snapshot().preferences.trackpadSpeed)
+            assertEquals(145, reload().snapshot().preferences.virtualMouseSpeed)
+            rewritePreferences(dir, box) { prefs ->
+                prefs.also {
+                    it.remove("trackpadSpeed")
+                    it["virtualMouseSpeed"] = JsonPrimitive(155)
+                }
+            }
+            val defaults = reload().snapshot().preferences
+            assertEquals(75, defaults.trackpadSpeed)
+            assertEquals(100, defaults.virtualMouseSpeed)
+            rewritePreferences(dir, box) { prefs ->
+                prefs.also {
+                    it["trackpadSpeed"] = JsonPrimitive(62)
+                    it["virtualMouseSpeed"] = JsonPrimitive(25)
+                }
+            }
+            val partial = reload().snapshot().preferences
+            assertEquals(75, partial.trackpadSpeed)
+            assertEquals(25, partial.virtualMouseSpeed)
+        }
+    }
+
+    @Test
     fun identityStorePersistsPreferredCodecAndBitrateAndFallsBackSafely() = withTempDir { dir ->
         runBlocking {
             val provider = FakeIdentityKeyProvider()

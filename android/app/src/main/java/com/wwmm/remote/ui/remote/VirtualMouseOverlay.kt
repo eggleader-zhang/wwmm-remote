@@ -1,6 +1,5 @@
 package com.wwmm.remote.ui.remote
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -20,7 +19,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,8 +27,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -52,7 +48,7 @@ private val MOUSE_TOP_BUTTON_HEIGHT_DP = 72.dp
 /**
  * 半透明磨砂拟物虚拟鼠标（1:1 复刻 OPPO 互联风格）：
  * - 约 86 × 166dp，顶部左右键分栏 + 微妙白线分割 + 中央竖条胶囊滚轮 +
- *   中下部三条抓握横纹机身 + 左上方白边黑箭头指针；
+ *   中下部三条抓握横纹机身，实际光标由视频视口独立绘制；
  * - 拖动机身：移动鼠标组件并同步发送远端相对光标移动；
  * - 左键半区：单击/双击左键、长按按住拖动（松手抬起左键）；
  * - 右键半区：轻点发送远端右键点击；
@@ -66,7 +62,6 @@ fun VirtualMouseOverlay(
 ) {
     if (containerSize.width <= 0 || containerSize.height <= 0) return
     val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
     val mouseWidthPx = with(density) { MOUSE_WIDTH_DP.toPx() }
     val mouseHeightPx = with(density) { MOUSE_HEIGHT_DP.toPx() }
     val margin = with(density) { 8.dp.toPx() }
@@ -81,10 +76,11 @@ fun VirtualMouseOverlay(
 
     var position by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(containerSize) {
-        val defaultY = (maxY - with(density) { 66.dp.toPx() }).coerceIn(margin, maxY)
-        position = position?.let { clamp(it) } ?: clamp(Offset(maxX, defaultY))
+        position = position?.let { clamp(it) }
     }
-    val currentPosition = position ?: return
+    // 默认位置随安全区和画面尺寸变化，只有手动拖动后才记录位置。
+    val defaultY = (maxY - with(density) { 66.dp.toPx() }).coerceIn(margin, maxY)
+    val currentPosition = position ?: Offset(maxX, defaultY)
 
     val areaWidth = containerSize.width.toFloat()
     val areaHeight = containerSize.height.toFloat()
@@ -176,14 +172,6 @@ fun VirtualMouseOverlay(
                         .background(Color(0x52FFFFFF))
                 )
             }
-            // 左上方精致白边黑箭头指针。
-            PointerArrow(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .offset(x = 7.dp, y = 9.dp)
-                    .size(25.dp, 29.dp)
-            )
-
             // ==================== 机身拖动区（中下部） ====================
             Box(
                 modifier = Modifier
@@ -195,14 +183,13 @@ fun VirtualMouseOverlay(
                             change.consume()
                             position = clamp((position ?: currentPosition) + dragAmount)
                             if (areaWidth > 0f && areaHeight > 0f) {
-                                scope.launch {
-                                    pointerState.moveRelative(
-                                        dxPx = dragAmount.x,
-                                        dyPx = dragAmount.y,
-                                        areaWidthPx = areaWidth,
-                                        areaHeightPx = areaHeight
-                                    )
-                                }
+                                pointerState.moveRelative(
+                                    dxPx = dragAmount.x,
+                                    dyPx = dragAmount.y,
+                                    areaWidthPx = areaWidth,
+                                    areaHeightPx = areaHeight,
+                                    virtualMouse = true
+                                )
                             }
                         }
                     }
@@ -241,14 +228,13 @@ fun VirtualMouseOverlay(
                                         if (longPressed) {
                                             val delta = change.position - lastPosition
                                             if (delta != Offset.Zero && areaWidth > 0f && areaHeight > 0f) {
-                                                launch {
-                                                    pointerState.moveRelative(
-                                                        dxPx = delta.x,
-                                                        dyPx = delta.y,
-                                                        areaWidthPx = areaWidth,
-                                                        areaHeightPx = areaHeight
-                                                    )
-                                                }
+                                                pointerState.moveRelative(
+                                                    dxPx = delta.x,
+                                                    dyPx = delta.y,
+                                                    areaWidthPx = areaWidth,
+                                                    areaHeightPx = areaHeight,
+                                                    virtualMouse = true
+                                                )
                                             }
                                             change.consume()
                                         }
@@ -257,10 +243,10 @@ fun VirtualMouseOverlay(
                                 } finally {
                                     longPressJob.cancel()
                                     if (longPressed) {
-                                        launch { pointerState.buttonUp(1) }
+                                        pointerState.buttonUp(1)
                                     } else {
                                         // 轻点左键：立即发送一次左键点击，连续两次即双击左键。
-                                        launch { pointerState.click(button = 1) }
+                                        pointerState.click(button = 1)
                                     }
                                 }
                             }
@@ -276,7 +262,7 @@ fun VirtualMouseOverlay(
                     .height(MOUSE_TOP_BUTTON_HEIGHT_DP)
                     .pointerInput(pointerState) {
                         detectTapGestures {
-                            scope.launch { pointerState.click(button = 2) }
+                            pointerState.click(button = 2)
                         }
                     }
             )
@@ -316,7 +302,7 @@ fun VirtualMouseOverlay(
                                             if (sendX != 0 || sendY != 0) {
                                                 accumX += sendX
                                                 accumY += sendY
-                                                launch { pointerState.wheel(sendX, sendY) }
+                                                pointerState.wheel(sendX, sendY)
                                             }
                                         }
                                     }
@@ -325,37 +311,12 @@ fun VirtualMouseOverlay(
                                 }
                                 if (!moved) {
                                     // 按需求约定：轻点滚轮区发送中键（button = 2）。
-                                    launch { pointerState.click(button = 2) }
+                                    pointerState.click(button = 2)
                                 }
                             }
                         }
                     }
             )
         }
-    }
-}
-
-/** 左上方纯矢量白边黑箭头指针。 */
-@Composable
-private fun PointerArrow(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val arrow = Path().apply {
-            moveTo(w * 0.06f, h * 0.04f)
-            lineTo(w * 0.06f, h * 0.80f)
-            lineTo(w * 0.28f, h * 0.60f)
-            lineTo(w * 0.43f, h * 0.96f)
-            lineTo(w * 0.59f, h * 0.89f)
-            lineTo(w * 0.44f, h * 0.55f)
-            lineTo(w * 0.74f, h * 0.48f)
-            close()
-        }
-        drawPath(path = arrow, color = Color.Black)
-        drawPath(
-            path = arrow,
-            color = Color.White,
-            style = Stroke(width = size.minDimension * 0.075f)
-        )
     }
 }

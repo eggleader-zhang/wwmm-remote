@@ -186,6 +186,10 @@ sealed interface SessionNotice {
  * 与 src/session_media.cpp）。
  */
 object RemoteProtocol {
+    internal fun canSeparateCursor(
+        interactive: Boolean, version: Int, codec: Boolean, visibility: Boolean, shapes: Boolean
+    ): Boolean = interactive && version >= 20 && codec && visibility && shapes
+
     const val OPTIONS_VERSION_23 = 23
     const val MAX_CONTROL_FRAME_BYTES = 255
     const val MAX_DATA_FRAME_BYTES = 16384 + 64

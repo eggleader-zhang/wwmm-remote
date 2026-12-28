@@ -2,10 +2,12 @@ package com.wwmm.remote.core
 
 import android.content.Context
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -456,7 +458,8 @@ class NetworkBridge internal constructor(
     suspend fun dial(
         targetId: String,
         targetKey: ByteArray,
-        control: Boolean
+        control: Boolean,
+        forceRelay: Boolean = false
     ): String? = accountMutex.withLock {
         if (!isValidDeviceId(targetId) || targetKey.size != 32) return null
         val relayOnly = identityStore.snapshot().account?.relayOnly ?: return null
@@ -466,13 +469,20 @@ class NetworkBridge internal constructor(
         val sid = randomSessionId()
         callChannels[sid] = Channel(Channel.UNLIMITED)
         val kind = if (control) "control" else "view"
-        val sent = sendJson(buildJsonObject {
-            put("Op", "dial")
-            put("Kind", kind)
-            put("ID", targetId)
-            put("Relay", relayOnly)
-            put("SID", sid)
-        })
+        val sent = try {
+            sendJson(buildJsonObject {
+                put("Op", "dial")
+                put("Kind", kind)
+                put("ID", targetId)
+                // 公网直连中断时，仅这一次呼叫走中继，不修改用户的长期路径偏好。
+                put("Relay", relayOnly || forceRelay)
+                put("SID", sid)
+            })
+        } catch (cancelled: CancellationException) {
+            // 取消恰好发生在管道写入时，控制器还拿不到 SID，由这里清理已发出的呼叫。
+            withContext(NonCancellable) { stopCall(sid, transportLost = false) }
+            throw cancelled
+        }
         if (!sent) {
             callChannels.remove(sid)?.close()
             return null
@@ -507,6 +517,12 @@ class NetworkBridge internal constructor(
     }
 
     // ============================ 管道读写与事件分发 ============================
+
+    /** 网络抖动由运行中的 Go 进程自行恢复。仅在进程已经退出时重建并恢复账号信令。 */
+    internal suspend fun restoreSignaling() = accountMutex.withLock {
+        val profile = identityStore.snapshot().account ?: return@withLock
+        if (process?.isAlive != true && scope.isActive && ensureProcess()) startAccountSession(profile)
+    }
 
     private suspend fun ensureProcess(): Boolean = processLock.withLock {
         val existing = process
@@ -560,6 +576,8 @@ class NetworkBridge internal constructor(
                 process = null
                 writer = null
                 failAllPending()
+                // 辅助进程退出时没有 ended 消息，立即唤醒所有等待握手或收包的旧会话。
+                for (sid in callChannels.keys) deliverCallEvent(CallEnded(sid, "transport"))
                 if (_accountState.value.phase == AccountPhase.ONLINE) {
                     _accountState.value = AccountConnectionState(AccountPhase.OFFLINE, "账号服务连接已断开。")
                     notifyAccountState()

@@ -1456,7 +1456,15 @@ private slots:
         if (!relay) {
             // 注入一次链路丢失，验证恢复重新协商、仍然等待人确认及无旧输入重放。
             const auto old = a.desktop.route().sessionId;
+            client.online_ = false;
             host.transport_->finish(true);
+            QTRY_VERIFY(a.desktop.recoveryPending());
+            // 信令恢复慢于旧的 500ms 定时器，不应耗掉唯一一次中继呼叫。
+            QTest::qWait(750);
+            QVERIFY(a.desktop.recoveryPending());
+            QCOMPARE(a.desktop.route().sessionId, old);
+            QVERIFY(client.kind_.isEmpty());
+            client.online_ = true;
             QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
             QVERIFY(a.desktop.route().sessionId != old);
             QCOMPARE(a.desktop.route().route, ConnectionRoute::Relay);

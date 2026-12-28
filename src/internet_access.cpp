@@ -14,6 +14,7 @@
 #include <QtConcurrentRun>
 #include <QtEndian>
 #include <algorithm>
+#include <iterator>
 
 namespace wwmm {
 QString accessModeToString(AccessMode mode)
@@ -181,14 +182,8 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
     connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover, bool lost) {
         if (request_.sessionId == sid)
             stopCall(true, lost);
-        if (!recover)
-            return;
-        // 只允许从已建立的直连恢复一次。用户取消或其他会话接管后，旧回调失效。
-        QTimer::singleShot(500, this, [this, sid] {
-            if (desktop_.state() == DesktopSession::Interrupted && desktop_.route().sessionId == sid &&
-                desktop_.recoveryPending() && !dial(desktop_.peerKey(), desktop_.interactive(), true))
-                desktop_.pauseInternetRecovery();
-        });
+        if (recover)
+            waitForRelayRecovery(sid);
     });
     connect(&store_, &DeviceStore::openFinished, this, [this](const QString &err) {
         if (err.isEmpty())
@@ -1534,6 +1529,34 @@ void InternetAccess::connected(const QJsonObject &m)
     else if (!desktop_.attachInternet(t))
         stopCall(true);
 }
+void InternetAccess::waitForRelayRecovery(const QByteArray &sid, int attempt)
+{
+    // 控制链路断开时信令也可能在重连。仅等待就绪，整个窗口只真正发起一次中继呼叫。
+    constexpr int delays[] = {500, 1000, 2000, 4000, 4000, 4000};
+    const bool last = attempt + 1 == int(std::size(delays));
+    QTimer::singleShot(delays[attempt], this, [this, sid, attempt, last] {
+        if (!desktopGuard_ || desktop_.state() != DesktopSession::Interrupted ||
+            desktop_.route().sessionId != sid || !desktop_.recoveryPending())
+            return;
+        const auto key = desktop_.peerKey();
+        const auto &route = desktop_.route();
+        const auto device = accountDevice(key);
+        const bool trusted = route.account ? loggedIn() && device && !device->self && device->id == route.peerId
+                                           : enabled() && store_.peers().contains(key) && peerId(key) == route.peerId;
+        const bool ready = trusted && (route.account ? accountOnline_ && device->online && device->receiving
+                                                     : available(key));
+        if (kind_.isEmpty() && ready) {
+            if (dial(key, desktop_.interactive(), true))
+                return;
+        } else if (kind_.isEmpty() && trusted && !last) {
+            waitForRelayRecovery(sid, attempt + 1);
+            return;
+        }
+        if (desktop_.route().sessionId == sid)
+            desktop_.pauseInternetRecovery();
+    });
+}
+
 bool InternetAccess::dial(const QByteArray &key, bool control, bool relay)
 {
     if (kind_.isEmpty()) {

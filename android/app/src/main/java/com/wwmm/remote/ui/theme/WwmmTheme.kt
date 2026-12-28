@@ -67,7 +67,11 @@ data class WwmmColors(
     val onlineDot: Color,
     val offlineDot: Color,
     val isDark: Boolean
-)
+) {
+    val sliderActive get() = if (isDark) Color(0xFF74ABFF) else primary
+    val sliderTrack get() = if (isDark) Color(0xFF304057) else ghostHover
+    val sliderValueBg get() = if (isDark) Color(0xFF2D4973) else surfaceSelected
+}
 
 /** 浅色主题色板。 */
 val LightWwmmColors = WwmmColors(
