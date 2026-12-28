@@ -200,6 +200,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 ## 版本记录
 
+- [v3.4.2](docs/releases/v3.4.2.md) 新增 Windows 单文件便携版，支持免安装运行、独立保存配对和原地更新。原安装版继续提供。
 - [v3.4.1](docs/releases/v3.4.1.md) Android 支持本地绘制光标，触控板和虚拟鼠标可分别设置灵敏度，改进三端断线重连。
 - [v3.4.0](docs/releases/v3.4.0.md) 统一三端常用操作，新增桌面设置中心和 Android 分组设置，支持折叠屏双栏布局。
 - [v3.3.2](docs/releases/v3.3.2.md) 改善固定端口直连的视频分片重组、丢包补发和首帧恢复。
