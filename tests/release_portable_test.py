@@ -15,7 +15,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_windows_vdd import msvc_environment
-from release_installers import PORTABLE, PORTABLE_PROOF, compile_portable, portable_zip
+from release_installers import PORTABLE, PORTABLE_PROOF, compile_portable, portable_zip, verify_portable_release
 
 
 class PortableReleaseTest(unittest.TestCase):
@@ -61,6 +61,25 @@ class PortableReleaseTest(unittest.TestCase):
             (payload / "wwmm-update.exe").unlink()
             with self.assertRaisesRegex(ValueError, "wwmm-update.exe"):
                 portable_zip(payload, archive)
+
+    def test_portable_verification_pipes(self):
+        # 无控制台的 Windows 更新器需要独立管道。退出成功也必须核对返回的签名清单。
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            work = Path(tmp)
+            receipt = {"Version": "1.2.3", "Build": 123, "PortableSHA256": "a" * 64}
+            raw = json.dumps(receipt).encode()
+            (work / "release.json").write_bytes(raw)
+            run.return_value = subprocess.CompletedProcess([], 0, raw, b"")
+            verify_portable_release(work, work / "output")
+            self.assertIs(run.call_args.kwargs["capture_output"], True)
+            self.assertEqual(run.call_args.args[0][1], "prepare-portable")
+            self.assertEqual(run.call_args.args[0][-1], receipt["PortableSHA256"])
+            run.return_value = subprocess.CompletedProcess([], 0, b"{}", b"")
+            with self.assertRaisesRegex(ValueError, "签名清单"):
+                verify_portable_release(work, work / "output")
+            run.return_value = subprocess.CompletedProcess([], 1, b"", "签名无效".encode())
+            with self.assertRaisesRegex(RuntimeError, "签名无效"):
+                verify_portable_release(work, work / "output")
 
     def test_publication(self):
         # 只模拟 Git 和 GitHub CLI，执行实际发布脚本的文件筛选、计算摘要与校对逻辑。

@@ -284,6 +284,22 @@ def prepare(platform, inputs, work, version):
     (work / "release.json").write_bytes((json.dumps(receipt, sort_keys=True) + "\n").encode())
 
 
+def verify_portable_release(work, output):
+    # 更新器是 Windows 图形子系统程序，必须显式提供管道才能写回验签结果。
+    receipt = json.loads((work / "release.json").read_bytes())
+    verifier = work / "x64" / NAME / "wwmm-update.exe"
+    result = subprocess.run(
+        [verifier, "prepare-portable", output / PORTABLE, output, "0", work / PORTABLE, receipt["PortableSHA256"]],
+        capture_output=True, timeout=120,
+    )
+    if result.returncode:
+        reason = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"便携版发布验证失败（退出码 {result.returncode}）{reason}")
+    if json.loads(result.stdout) != receipt:
+        raise ValueError("便携版更新器返回的签名清单与本次构建不一致")
+    print(f"便携版发布验证通过 {receipt['Version']}（构建 {receipt['Build']}）")
+
+
 def finish(platform, work, output, version, bundle):
     output.mkdir(parents=True, exist_ok=True)
     if platform == "darwin":
@@ -348,9 +364,7 @@ def finish(platform, work, output, version, bundle):
                  "Bundle": base64.b64encode(bundle.read_bytes()).decode("ascii")}
         (output / PORTABLE_PROOF).write_text(json.dumps(proof), encoding="utf-8")
         # 用真实更新器在上传前验证最终证明与整包，仅读取发布文件，不执行更新。
-        digest = json.loads((work / "release.json").read_bytes())["PortableSHA256"]
-        verifier = work / "x64" / NAME / "wwmm-update.exe"
-        run(verifier, "prepare-portable", output / PORTABLE, output, "0", work / PORTABLE, digest)
+        verify_portable_release(work, output)
     (output / (platform + ".txt")).write_text(status + "\n", encoding="utf-8")
 
 
