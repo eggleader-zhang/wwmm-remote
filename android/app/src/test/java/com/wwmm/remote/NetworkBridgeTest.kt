@@ -174,6 +174,58 @@ class NetworkBridgeTest {
     }
 
     @Test
+    fun busyBeforeHandshakeRequiresExplicitTakeoverAndPreemptionStopsRetry() = runBlocking {
+        val store = store()
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        val peer = AccountDevice("000000000043", ByteArray(32) { 6 }, "电脑", 1, true, true, false, "direct", 1, false)
+        val devices = MutableStateFlow(DeviceRepository.merge(accountDevices = listOf(peer)))
+        val controller = RemoteSessionController(store, bridge, devices)
+        try {
+            bridge.start()
+            helper.expectRoute("start", true)
+            helper.emit("""{"Op":"online","ID":"000000000042","Hub":"test"}""")
+            helper.expectRoute("settings", true)
+            controller.connect(devices.value.single(), viewOnly = true)
+            val dial = helper.command("dial")
+            assertFalse(dial.containsKey("Force"))
+            helper.emit("""{"Op":"ended","SID":${dial["SID"]},"Message":"busy","Holder":"客厅电脑"}""")
+            val busy = withTimeout(3000) {
+                controller.uiState.first { it.phase is SessionPhase.BusyConfirm }.phase
+            }
+            assertEquals(SessionPhase.BusyConfirm("电脑", "客厅电脑"), busy)
+            assertEquals(dial["SID"], helper.command("stop")["SID"])
+            controller.confirmForceConnect()
+            val forced = helper.command("dial")
+            assertEquals("true", forced.getValue("Force").jsonPrimitive.content)
+            assertEquals("view", forced.getValue("Kind").jsonPrimitive.content)
+            helper.emit("""{"Op":"ended","SID":${forced["SID"]},"Message":"preempted"}""")
+            val end = withTimeout(3000) {
+                controller.uiState.first { it.phase is SessionPhase.Interrupted }.phase as SessionPhase.Interrupted
+            }
+            assertFalse(end.canRetry)
+            assertTrue(end.reason.contains("强制接管"))
+            assertEquals(forced["SID"], helper.command("stop")["SID"])
+
+            // 后续普通连接不继承接管权限；匿名占用也必须等待确认，取消后回到空闲态。
+            controller.connect(devices.value.single())
+            val next = helper.command("dial")
+            assertFalse(next.containsKey("Force"))
+            helper.emit("""{"Op":"ended","SID":${next["SID"]},"Message":"busy"}""")
+            val anonymous = withTimeout(3000) {
+                controller.uiState.first { it.phase is SessionPhase.BusyConfirm }.phase
+            }
+            assertEquals(SessionPhase.BusyConfirm("电脑", ""), anonymous)
+            controller.cancelBusyConfirm()
+            assertEquals(SessionPhase.Idle, controller.uiState.value.phase)
+            assertEquals(next["SID"], helper.command("stop")["SID"])
+        } finally {
+            controller.close()
+            bridge.close()
+        }
+    }
+
+    @Test
     fun recoveryRelayDoesNotChangePreferencesAndDeadHelperWakesWaiters() = runBlocking {
         val store = store()
         store.updateAccount(account.copy(relayOnly = false))

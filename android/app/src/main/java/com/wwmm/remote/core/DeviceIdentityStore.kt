@@ -418,6 +418,7 @@ class DeviceIdentityStore(
                 put("preferredBitrateMbps", prefs.preferredBitrateMbps)
                 put("trackpadSpeed", prefs.trackpadSpeed)
                 put("virtualMouseSpeed", prefs.virtualMouseSpeed)
+                put("naturalScroll", prefs.naturalScroll)
             })
         }
         return root.toString()
@@ -502,6 +503,7 @@ class DeviceIdentityStore(
             trackpadSpeed = PointerSpeed.validated(
                 (prefsObj?.get("trackpadSpeed") as? JsonPrimitive)?.intOrNull, PointerSpeed.TRACKPAD
             ),
+            naturalScroll = (prefsObj?.get("naturalScroll") as? JsonPrimitive)?.booleanOrNull ?: true,
             virtualMouseSpeed = PointerSpeed.validated(
                 (prefsObj?.get("virtualMouseSpeed") as? JsonPrimitive)?.intOrNull, PointerSpeed.MOUSE
             )

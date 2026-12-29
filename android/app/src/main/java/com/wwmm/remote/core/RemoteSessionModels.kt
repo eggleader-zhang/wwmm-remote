@@ -8,6 +8,7 @@ sealed interface SessionPhase {
     data object Idle : SessionPhase
     data object Connecting : SessionPhase
     data object WaitingApproval : SessionPhase
+    data class BusyConfirm(val deviceName: String, val holderName: String) : SessionPhase
     data class PasswordRequired(
         val mode: String,
         val retryAfterError: Boolean = false
@@ -218,6 +219,8 @@ object RemoteProtocol {
         val extendedDesktop: Boolean = true
     )
 
+    fun buildTakeoverRequest(): ByteArray = "takeover/req".toByteArray(Charsets.US_ASCII)
+
     /** 解析后的桌面端对 `'c'/'v'` 请求的响应。 */
     sealed interface HostReply {
         data class Ready(
@@ -246,6 +249,7 @@ object RemoteProtocol {
         ) : HostReply
 
         data class AuthRequired(val mode: String, val retryAfterError: Boolean) : HostReply
+        data class Busy(val holderName: String) : HostReply
         data class Denied(val reason: String) : HostReply
         data class Ended(val reason: String) : HostReply
         data object Interrupted : HostReply
@@ -324,6 +328,10 @@ object RemoteProtocol {
         expectedFrameRateLimit: Int? = null
     ): HostReply? {
         if (data.isEmpty()) return null
+        if (data.startsWithAscii("busy:")) {
+            val holder = decodeUtf8Strict(data.copyOfRange(5, data.size)).orEmpty().trim()
+            return HostReply.Busy(holder)
+        }
         if (data.startsWithAscii("auth/req:") || data.startsWithAscii("auth/err:")) {
             val retry = data.startsWithAscii("auth/err:")
             val mode = decodeUtf8Strict(data.copyOfRange(9, data.size)) ?: return null

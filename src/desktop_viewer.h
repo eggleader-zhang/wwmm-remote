@@ -40,7 +40,7 @@ class DesktopViewer final : public QDialog {
   public:
     explicit DesktopViewer(QWidget *parent = nullptr, bool interactive = false, bool rich = false,
                            const QList<QAction *> &cursorActions = {}, QAction *macKeysAction = nullptr,
-                           QAction *physicalKeysAction = nullptr);
+                           QAction *physicalKeysAction = nullptr, QAction *naturalScrollAction = nullptr);
     ~DesktopViewer() override;
     quintptr videoView() const;
 

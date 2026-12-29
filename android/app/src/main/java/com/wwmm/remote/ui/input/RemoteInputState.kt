@@ -106,7 +106,8 @@ class RemotePointerState(
             x = px
             y = py
         }
-        controller.sendPointerWheel(px, py, dx, dy, pixels = true)
+        val (outX, outY) = resolveScrollDelta(dx, dy, preferences().naturalScroll)
+        controller.sendPointerWheel(px, py, outX, outY, pixels = true)
     }
 
     /** 带修饰键的滚轮事件（用于触控板双指捏合缩放：Cmd/Ctrl + 垂直滚轮）。 */

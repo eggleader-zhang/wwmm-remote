@@ -783,6 +783,17 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     physicalKeys_->setCheckable(true);
     physicalKeys_->setChecked(QSettings().value(physicalKeysSetting, true).toBool());
     settings->addAction(physicalKeys_);
+    // 全局偏好始终可编辑，只有查看器内的开关受被控平台限制。
+    naturalScroll_ = new QAction(tr("按照自然滚动方向"), this);
+    naturalScroll_->setObjectName("naturalScrollDirection");
+    naturalScroll_->setMenuRole(QAction::NoRole);
+    naturalScroll_->setToolTip(tr("控制 macOS 时按照 macOS 原生自然滚动方向滚动，控制 Windows 时不生效"));
+    naturalScroll_->setCheckable(true);
+    naturalScroll_->setChecked(QSettings().value("viewer/naturalScroll", true).toBool());
+    settings->addAction(naturalScroll_);
+    connect(naturalScroll_, &QAction::toggled, this, [](bool enabled) {
+        QSettings().setValue("viewer/naturalScroll", enabled);
+    });
     connect(physicalKeys_, &QAction::toggled, this, [this, physicalKeysSetting](bool enabled) {
         QSettings().setValue(physicalKeysSetting, enabled);
         if (viewer_)
@@ -2112,7 +2123,7 @@ void DesktopControls::openViewer()
     }
     const bool mapsMacKeys = control && localOS() == DesktopOS::windows && session_.peerOS() == DesktopOS::macOS;
     auto *window = new DesktopViewer(nullptr, control, session_.richMedia(), {localCursor_, remoteCursor_, dynamicCursor_},
-                                     mapsMacKeys ? macKeysAction_ : nullptr, physicalKeys_);
+                                     mapsMacKeys ? macKeysAction_ : nullptr, physicalKeys_, naturalScroll_);
     viewer_ = window;
     // 关闭会话时延迟删除窗口，退出应用时也立即回收尚未处理延迟删除的窗口。
     connect(this, &QObject::destroyed, window, [window] { delete window; });

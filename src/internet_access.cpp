@@ -179,9 +179,9 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
             !dial(desktop_.peerKey(), desktop_.interactive()))
             emit notice(tr("尚未连接公网服务，请先检查网络或服务器设置。"));
     });
-    connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover, bool lost) {
+    connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover, bool lost, bool takeover) {
         if (request_.sessionId == sid)
-            stopCall(true, lost);
+            stopCall(true, lost, takeover);
         if (recover)
             waitForRelayRecovery(sid);
     });
@@ -1332,7 +1332,10 @@ void InternetAccess::handleRevoked()
 }
 void InternetAccess::eventMessage(const QJsonObject &m)
 {
-    const auto op = m["Op"].toString(), remote = m["ID"].toString(), reason = m["Message"].toString();
+    const auto op = m["Op"].toString(), remote = m["ID"].toString();
+    auto reason = m["Message"].toString();
+    if (reason.isEmpty())
+        reason = m["Reason"].toString();
     const auto sid = QByteArray::fromHex(m["SID"].toString().toLatin1());
     if (op == "sign") {
         const auto digest = decoded(m["Digest"]);
@@ -1434,7 +1437,24 @@ void InternetAccess::eventMessage(const QJsonObject &m)
         else if (op == "ended") {
             if (pairing())
                 completePair(false, tr("配对未通过，请核对设备 ID 和临时配对码。"));
-            else
+            else if (reason == "busy" || reason.startsWith("busy:") || reason == "preempted") {
+                // 先摘除旧请求，防止桌面结束信号再次向代理发送停止命令。
+                const auto old = request_;
+                const bool taken = reason == "preempted";
+                const auto message = taken ? tr("当前连接已被其他设备强制接管并断开。") : tr("目标设备已被连接。");
+                request_.sessionId.clear();
+                if (desktop_.route().sessionId == sid)
+                    desktop_.stop(message);
+                stopCall(false, false);
+                if (taken)
+                    emit preempted(message);
+                else {
+                    auto holder = m["Holder"].toString();
+                    if (holder.isEmpty())
+                        holder = reason.mid(5);
+                    emit peerBusy(old.peerKey, old.peerName, holder, old.control);
+                }
+            } else
                 stopCall(false, reason == "transport" || reason == "timeout" || reason == "offline" ||
                                 reason == "unavailable");
         }
@@ -1445,10 +1465,15 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
 {
     const auto remote = m["ID"].toString(), kind = m["Kind"].toString();
     const auto key = decoded(m["Key"]);
-    auto deny = [this, sid] { send({{"Op", "stop"}, {"SID", hex(sid)}}); };
+    const bool force = m["Force"].toBool();
+    const bool busy = !kind_.isEmpty() || desktop_.state() != DesktopSession::Idle;
+    auto deny = [this, sid](const QString &reason = {}) {
+        send({{"Op", "deny"}, {"SID", hex(sid)}, {"Reason", reason}});
+    };
     const auto selfId = loggedIn() ? accountDeviceId() : id();
-    if (!receiving() || !(online_ || accountOnline_) || !kind_.isEmpty() || !validId(remote) || remote == selfId ||
-        remote == id() || key.size() != 32 || desktop_.state() != DesktopSession::Idle)
+    if (!receiving() || !(online_ || accountOnline_) || pairing() || desktop_.isInstalling() ||
+        !validId(remote) || remote == selfId || remote == id() || key.size() != 32 ||
+        (kind == "pair" && busy) || sid == request_.sessionId)
         return deny();
     ConnectionInfo info;
     info.route = ConnectionRoute::Negotiating;
@@ -1477,7 +1502,16 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
         } else {
             return deny();
         }
-        if (!desktop_.beginInternet(info))
+        // 仅向身份已确认的设备披露占用者。旧会话结束信号同步清理对应的公网请求。
+        if (busy) {
+            if (!force)
+                return deny("busy:" + desktop_.peerName());
+            if (!kind_.isEmpty() && (desktop_.state() == DesktopSession::Idle ||
+                                     request_.sessionId != desktop_.route().sessionId))
+                stopCall(true, false, true);
+            desktop_.stopForTakeover(info.peerName);
+        }
+        if (!desktop_.beginInternet(info, force))
             return deny();
     } else {
         return deny();
@@ -1557,7 +1591,7 @@ void InternetAccess::waitForRelayRecovery(const QByteArray &sid, int attempt)
     });
 }
 
-bool InternetAccess::dial(const QByteArray &key, bool control, bool relay)
+bool InternetAccess::dial(const QByteArray &key, bool control, bool relay, bool force)
 {
     if (kind_.isEmpty()) {
         const auto device = accountDevice(key);
@@ -1572,11 +1606,11 @@ bool InternetAccess::dial(const QByteArray &key, bool control, bool relay)
             info.platform = int(device->os);
             info.account = true;
             info.peerName = device->name;
-            if (!desktop_.beginInternet(info))
+            if (!desktop_.beginInternet(info, force))
                 return false;
             request_ = info;
             kind_ = control ? QStringLiteral("control") : QStringLiteral("view");
-            if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", device->id}, {"Relay", relay},
+            if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", device->id}, {"Relay", relay}, {"Force", force},
                        {"SID", hex(info.sessionId)}})) {
                 stopCall(true);
                 return false;
@@ -1595,17 +1629,17 @@ bool InternetAccess::dial(const QByteArray &key, bool control, bool relay)
     info.sessionId = QUuid::createUuid().toRfc4122();
     info.control = control;
     info.peerName = store_.peers().value(key);
-    if (!desktop_.beginInternet(info))
+    if (!desktop_.beginInternet(info, force))
         return false;
     request_ = info;
     kind_ = control ? "control" : "view";
-    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", remote}, {"Relay", relay}, {"SID", hex(info.sessionId)}})) {
+    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", remote}, {"Relay", relay}, {"Force", force}, {"SID", hex(info.sessionId)}})) {
         stopCall(true);
         return false;
     }
     return true;
 }
-void InternetAccess::stopCall(bool notify, bool lost)
+void InternetAccess::stopCall(bool notify, bool lost, bool takeover)
 {
     if (kind_.isEmpty())
         return;
@@ -1613,7 +1647,9 @@ void InternetAccess::stopCall(bool notify, bool lost)
     kind_.clear();
     request_ = {};
     dialCode_.clear();
-    if (notify)
+    if (notify && takeover)
+        send({{"Op", "stop"}, {"SID", hex(sid)}, {"Reason", "preempted"}});
+    else if (notify)
         send({{"Op", "stop"}, {"SID", hex(sid)}, {"TransportLost", lost}});
     if (auto *t = transport_.data()) {
         transport_.clear();

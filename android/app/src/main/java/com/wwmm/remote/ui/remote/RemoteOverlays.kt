@@ -338,6 +338,8 @@ fun RemoteControlCenterContent(
     pointerState: RemotePointerState,
     uiState: RemoteSessionUiState,
     fileStatus: FileTransferStatus,
+    naturalScroll: Boolean,
+    onNaturalScrollChange: (Boolean) -> Unit,
     onResetView: () -> Unit,
     onPushClipboard: () -> Unit,
     modifier: Modifier = Modifier,
@@ -393,6 +395,17 @@ fun RemoteControlCenterContent(
                     )
                 },
                 modifier = Modifier.fillMaxWidth()
+            )
+            SettingRow(
+                title = "按照自然滚动方向",
+                subtitle = "按 iPhone 方式滚动 · 全端生效",
+                trailing = {
+                    Switch(
+                        checked = naturalScroll,
+                        onCheckedChange = onNaturalScrollChange,
+                        colors = overlaySwitchColors()
+                    )
+                }
             )
         }
         ControlSection("画质") {
@@ -1095,6 +1108,8 @@ fun TabletopLowerConsole(
     pointerState: RemotePointerState,
     uiState: RemoteSessionUiState,
     fileStatus: FileTransferStatus,
+    naturalScroll: Boolean,
+    onNaturalScrollChange: (Boolean) -> Unit,
     onResetView: () -> Unit,
     onPushClipboard: () -> Unit,
     modifier: Modifier = Modifier
@@ -1151,6 +1166,8 @@ fun TabletopLowerConsole(
                     pointerState = pointerState,
                     uiState = uiState,
                     fileStatus = fileStatus,
+                    naturalScroll = naturalScroll,
+                    onNaturalScrollChange = onNaturalScrollChange,
                     onResetView = onResetView,
                     onPushClipboard = onPushClipboard,
                     showDisconnect = false,
@@ -1560,25 +1577,26 @@ fun RemoteInterruptedView(
                 lineHeight = 19.sp
             )
             Spacer(Modifier.height(20.dp))
-            Button(
-                onClick = onRetry,
-                enabled = canRetry,
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.buttonPrimary,
-                    contentColor = colors.onPrimary
-                )
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("重试连接", fontWeight = FontWeight.SemiBold)
+            if (canRetry) {
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.buttonPrimary,
+                        contentColor = colors.onPrimary
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("重试连接", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
             }
-            Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 onClick = onBack,
                 modifier = Modifier.fillMaxWidth().height(44.dp),

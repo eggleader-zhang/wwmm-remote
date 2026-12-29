@@ -246,7 +246,8 @@ data class UserPreferences(
     /** 默认视频码率上限（Mbps，0=自动，合法值 0/4/8/15/30）。 */
     val preferredBitrateMbps: Int = 0,
     val trackpadSpeed: Int = PointerSpeed.TRACKPAD,
-    val virtualMouseSpeed: Int = PointerSpeed.MOUSE
+    val virtualMouseSpeed: Int = PointerSpeed.MOUSE,
+    val naturalScroll: Boolean = true
 )
 
 /** 身份与状态仓库对外暴露的不可变快照。 */

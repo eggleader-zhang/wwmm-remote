@@ -6,6 +6,7 @@
 #endif
 #include <QDragEnterEvent>
 #include <QGuiApplication>
+#include <QInputDevice>
 #include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
@@ -13,6 +14,16 @@
 #include <QWheelEvent>
 
 namespace wwmm {
+QPoint adjustWheelDelta(QPoint delta, bool eventInverted, bool fromTouchPad, DesktopOS localOs,
+                        DesktopOS peerOs, bool naturalScroll)
+{
+    // Windows 精密触控板通常已由系统处理自然滚动。
+    if (peerOs != DesktopOS::macOS || (localOs != DesktopOS::macOS && localOs != DesktopOS::windows))
+        return delta;
+    const bool currentNatural = eventInverted || (localOs == DesktopOS::windows && fromTouchPad);
+    return naturalScroll == currentNatural ? delta : -delta;
+}
+
 namespace {
 quint8 fallbackKey(int key)
 {
@@ -422,7 +433,9 @@ bool InputWindow::wheel(QWheelEvent *w)
     InputEvent e;
     e.kind = InputKind::Wheel;
     e.pixels = !w->pixelDelta().isNull();
-    const auto delta = e.pixels ? w->pixelDelta() : w->angleDelta();
+    const bool fromTouchPad = w->device() && w->device()->type() == QInputDevice::DeviceType::TouchPad;
+    const auto delta = adjustWheelDelta(e.pixels ? w->pixelDelta() : w->angleDelta(), w->inverted(),
+                                        fromTouchPad, localOS(), peerOS_, naturalScroll_);
     if (delta.isNull())
         return true;
     e.dx = qint16(qBound(-32767, delta.x(), 32767));

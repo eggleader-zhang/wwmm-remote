@@ -70,6 +70,7 @@ import com.wwmm.remote.core.RemoteSessionUiState
 import com.wwmm.remote.core.SessionNotice
 import com.wwmm.remote.core.SessionPhase
 import com.wwmm.remote.ui.dialogs.AccessPasswordDialog
+import com.wwmm.remote.ui.dialogs.BusyTakeoverDialog
 import com.wwmm.remote.ui.foldable.DevicePosture
 import com.wwmm.remote.ui.foldable.LocalIsHalfOpenedAny
 import com.wwmm.remote.ui.foldable.computeWideFoldableCompact
@@ -119,6 +120,7 @@ fun RemoteDesktopScreen(
     val scope = rememberCoroutineScope()
     val controller = container.remoteSessionController
     val uiState by controller.uiState.collectAsStateWithLifecycle()
+    val identity by container.identityStore.state.collectAsStateWithLifecycle()
     val fileStatus by controller.fileStatus.collectAsStateWithLifecycle()
     // Activity 因系统配置重建时仅保留落点，绝不恢复按下状态。
     fun pointerAt(point: NormalizedPoint) =
@@ -167,6 +169,11 @@ fun RemoteDesktopScreen(
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message)
         }
+    }
+
+    fun cancelBusyAndExit() {
+        controller.cancelBusyConfirm()
+        onExit()
     }
 
     fun disconnectAndExit() {
@@ -269,6 +276,7 @@ fun RemoteDesktopScreen(
             uiState.phase == SessionPhase.Viewing && bottomPanelOpen -> collapseBottomPanel(manual = true)
             else -> {
                 when (uiState.phase) {
+                    is SessionPhase.BusyConfirm -> cancelBusyAndExit()
                     is SessionPhase.Viewing,
                     is SessionPhase.Connecting,
                     is SessionPhase.WaitingApproval,
@@ -346,6 +354,15 @@ fun RemoteDesktopScreen(
                     onCancel = { disconnectAndExit() }
                 )
             }
+            is SessionPhase.BusyConfirm -> {
+                Box(Modifier.fillMaxSize().background(colors.windowBg))
+                BusyTakeoverDialog(
+                    deviceName = phase.deviceName,
+                    holderName = phase.holderName,
+                    onConfirm = controller::confirmForceConnect,
+                    onCancel = ::cancelBusyAndExit
+                )
+            }
             is SessionPhase.PasswordRequired -> {
                 Box(
                     modifier = Modifier
@@ -375,6 +392,10 @@ fun RemoteDesktopScreen(
                     controller = controller,
                     uiState = uiState,
                     fileStatus = fileStatus,
+                    naturalScroll = identity.preferences.naturalScroll,
+                    onNaturalScrollChange = { enabled ->
+                        scope.launch { container.updatePreferences { it.copy(naturalScroll = enabled) } }
+                    },
                     posture = posture,
                     pointerState = pointerState,
                     zoomState = zoomState,
@@ -439,6 +460,8 @@ private fun DesktopViewingContent(
     controller: RemoteSessionController,
     uiState: RemoteSessionUiState,
     fileStatus: FileTransferStatus,
+    naturalScroll: Boolean,
+    onNaturalScrollChange: (Boolean) -> Unit,
     posture: DevicePosture,
     pointerState: RemotePointerState,
     zoomState: RemoteZoomState,
@@ -687,6 +710,8 @@ private fun DesktopViewingContent(
                     pointerState = pointerState,
                     uiState = uiState,
                     fileStatus = fileStatus,
+                    naturalScroll = naturalScroll,
+                    onNaturalScrollChange = onNaturalScrollChange,
                     onResetView = {
                         zoomState.reset()
                         onShowMessage("已复位画面缩放。")

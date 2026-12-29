@@ -1,11 +1,14 @@
 #pragma once
 #include "desktop_input.h"
+#include "probe_message.h"
 #include <QHash>
 #include <QStringList>
 #include <QTimer>
 #include <QWindow>
 
 namespace wwmm {
+QPoint adjustWheelDelta(QPoint delta, bool eventInverted, bool fromTouchPad, DesktopOS localOs,
+                        DesktopOS peerOs, bool naturalScroll);
 class WindowsKeyboardGrab;
 class InputWindow final : public QWindow {
     Q_OBJECT
@@ -34,6 +37,9 @@ class InputWindow final : public QWindow {
     void setMacKeyboard(bool enabled);
     void setPhysicalKeyPassthrough(bool enabled);
     bool physicalKeyPassthrough() const { return physicalKeyPassthrough_; }
+    void setNaturalScroll(bool enabled) { naturalScroll_ = enabled; }
+    bool naturalScroll() const { return naturalScroll_; }
+    void setPeerOS(DesktopOS os) { peerOS_ = os; }
     void releaseInput() { resetInput(); }
     bool keyboardGrabbed() const;
 
@@ -61,6 +67,8 @@ class InputWindow final : public QWindow {
     void handleKey(QKeyEvent *event);
     void sendMove(ScreenPoint point);
     bool mouse(QMouseEvent *event);
+    bool naturalScroll_ = true;
+    DesktopOS peerOS_ = localOS();
     bool wheel(QWheelEvent *event);
 
     bool acceptsText() const

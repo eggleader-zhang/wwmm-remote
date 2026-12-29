@@ -1094,8 +1094,14 @@ class ControlCenterPopup final : public QWidget {
     struct Actions {
         QMenu *quality, *frameRate, *videoFormat;
         QAction *fit, *original, *fullscreen, *fullscreenBall, *sound, *localCursor, *remoteCursor, *dynamicCursor,
-            *macKeys, *physicalKeys, *stats, *end;
+            *macKeys, *physicalKeys, *naturalScroll, *stats, *end;
     };
+
+    void setPeerOS(DesktopOS os)
+    {
+        peerOS_ = os;
+        syncActions();
+    }
 
     ControlCenterPopup(DesktopViewer *viewer, QPushButton *anchor, const Actions &actions)
         : QWidget(viewer, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint),
@@ -1242,6 +1248,9 @@ class ControlCenterPopup final : public QWidget {
         addSwitch("remoteCursorSwitch", actions.remoteCursor, tr("显示远程鼠标"));
         addSwitch("macKeysSwitch", actions.macKeys, tr("自动映射 Mac 按键"));
         addSwitch("physicalKeysSwitch", actions.physicalKeys, tr("始终透传物理按键"));
+        addSwitch("naturalScrollSwitch", actions.naturalScroll, tr("按照自然滚动方向"));
+        if (actions.naturalScroll)
+            connect(actions.naturalScroll, &QAction::changed, this, &ControlCenterPopup::syncActions);
         addSwitch("fullscreenBallSwitch", actions.fullscreenBall, tr("全屏悬浮球"));
         addSwitch("statsOverlaySwitch", actions.stats);
 
@@ -1544,6 +1553,7 @@ class ControlCenterPopup final : public QWidget {
         return button;
     }
 
+    DesktopOS peerOS_ = localOS();
     void bind(const ActionControl &control)
     {
         const auto index = controls_.size();
@@ -1590,6 +1600,13 @@ class ControlCenterPopup final : public QWidget {
             button->setChecked(action->isChecked());
             button->setText(control.label.isEmpty() ? action->text() : control.label);
             button->setToolTip(action->toolTip());
+            // 每次动作刷新都重新判断，避免全局偏好变化重新启用 Windows 会话开关。
+            if (button->objectName() == "naturalScrollSwitch") {
+                const bool mac = peerOS_ == DesktopOS::macOS;
+                button->setEnabled(mac && action->isEnabled());
+                button->setToolTip(mac ? tr("控制 macOS 时按照 macOS 原生自然滚动方向滚动")
+                                       : tr("仅控制 macOS 时生效；当前被控端为 Windows，保持原有滚动方向"));
+            }
         }
         qualitySection_->setVisible(quality_->menuAction()->isVisible());
         qualitySection_->setEnabled(quality_->menuAction()->isEnabled());
@@ -1921,7 +1938,7 @@ struct DesktopViewer::RemoteCursorCache {
 };
 
 DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const QList<QAction *> &cursorActions,
-                             QAction *macKeysAction, QAction *physicalKeysAction)
+                             QAction *macKeysAction, QAction *physicalKeysAction, QAction *naturalScrollAction)
     : QDialog(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                           Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
       surface_(new InputWindow(interactive)),
@@ -2306,12 +2323,17 @@ DesktopViewer::DesktopViewer(QWidget *parent, bool interactive, bool rich, const
     auto *end = menu->addAction(interactive ? tr("结束控制") : tr("结束查看"));
     connect(end, &QAction::triggered, this, &QDialog::accept);
 
+    if (naturalScrollAction) {
+        surface_->setNaturalScroll(naturalScrollAction->isChecked());
+        connect(naturalScrollAction, &QAction::toggled, surface_, &InputWindow::setNaturalScroll);
+    }
     popup_ = new ControlCenterPopup(this, controlCenter_, {
         .quality = quality_, .frameRate = frameRate_, .videoFormat = videoFormat_,
         .fit = fit_, .original = original_, .fullscreen = fullScreen_, .fullscreenBall = fullscreenBallAction_,
         .sound = sound_, .localCursor = cursorActions.value(0), .remoteCursor = cursorActions.value(1),
         .dynamicCursor = interactive ? cursorActions.value(2) : nullptr,
         .macKeys = interactive ? macKeysAction : nullptr, .physicalKeys = interactive ? physicalKeysAction : nullptr,
+        .naturalScroll = interactive ? naturalScrollAction : nullptr,
         .stats = stats_, .end = end});
     connect(controlCenter_, &QPushButton::clicked, this, [this] {
         if (quickActionsPopup_)
@@ -3049,6 +3071,8 @@ void DesktopViewer::setPeerIdentity(const QByteArray &key)
 void DesktopViewer::setPeerOS(DesktopOS os)
 {
     peerOS_ = os;
+    surface_->setPeerOS(os);
+    popup_->setPeerOS(os);
     if (quickActionsPopup_)
         quickActionsPopup_->setPeerOS(os);
 }

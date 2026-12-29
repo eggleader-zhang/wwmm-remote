@@ -361,6 +361,107 @@ class InternetTest : public QObject {
         }
     };
 private slots:
+    void wanInviteDuringLanConnection()
+    {
+        // 捕获真实管道帧，无需启动外部服务或监听本机端口。
+        struct CommandSink final : QProcess {
+            QList<QJsonObject> commands;
+            CommandSink()
+            {
+                setOpenMode(QIODevice::WriteOnly);
+                setProcessState(Running);
+            }
+            ~CommandSink() override { setProcessState(NotRunning); }
+            qint64 writeData(const char *data, qint64 len) override
+            {
+                commands.append(QJsonDocument::fromJson(QByteArray(data + 5, len - 5)).object());
+                return len;
+            }
+        } sink;
+        struct IncomingSocket final : QTcpSocket {
+            IncomingSocket()
+            {
+                setPeerAddress(QHostAddress::LocalHost);
+                setOpenMode(QIODevice::ReadWrite);
+            }
+        };
+        Device d, peer;
+        auto &access = d.internet;
+        const auto key = peer.store.publicKey();
+        const QString id = "123456789012";
+        QString error;
+        QVERIFY(d.store.saveInternetProfile({{"hub", "test"}, {"enabled", true}, {"receive", true},
+                                            {"id", "987654321012"}}, error));
+        QVERIFY(d.store.rememberInternet(key, "新设备", id, true, error));
+        QVERIFY(d.store.rememberInternet(key, "新设备", id, false, error));
+        d.links = loopbackLinks();
+        d.probe.setReceiving(true);
+        emit d.probe.desktopRequested(new IncomingSocket, d.links.first());
+        QCOMPARE(d.desktop.state(), DesktopSession::Connecting);
+        QVERIFY(!d.desktop.internet());
+        access.process_ = &sink;
+        access.online_ = true;
+        const auto reset = qScopeGuard([&] {
+            access.process_ = nullptr;
+            access.online_ = false;
+        });
+        QJsonObject invite{{"Op", "invite"}, {"Kind", "control"}, {"ID", id}, {"Platform", 1},
+                           {"Key", QString::fromLatin1(key.toBase64())}, {"SID", QString(32, 'a')}};
+        access.eventMessage(invite);
+        QCOMPARE(sink.commands.size(), 1);
+        QCOMPARE(sink.commands.last()["Op"].toString(), "deny");
+        QVERIFY(sink.commands.last()["Reason"].toString().startsWith("busy"));
+        QVERIFY(!d.desktop.internet());
+        invite["Force"] = true;
+        invite["SID"] = QString(32, 'b');
+        access.eventMessage(invite);
+        QCOMPARE(sink.commands.size(), 2);
+        QCOMPARE(sink.commands.last()["Op"].toString(), "allow");
+        QVERIFY(d.desktop.internet());
+        QCOMPARE(d.desktop.route().sessionId.toHex(), QByteArray(32, 'b'));
+        // 再次强连时，必须且只能先停止旧公网 SID 一次。
+        invite["SID"] = QString(32, 'c');
+        access.eventMessage(invite);
+        QCOMPARE(sink.commands.size(), 4);
+        QCOMPARE(sink.commands.at(2)["Op"].toString(), "stop");
+        QCOMPARE(sink.commands.at(2)["Reason"].toString(), "preempted");
+        QCOMPARE(sink.commands.at(2)["SID"].toString(), QString(32, 'b'));
+        QCOMPARE(sink.commands.last()["Op"].toString(), "allow");
+        QCOMPARE(d.desktop.route().sessionId.toHex(), QByteArray(32, 'c'));
+        d.desktop.stop();
+    }
+
+    void takeoverEndReasons()
+    {
+        Device d, peer;
+        auto &access = d.internet;
+        QSignalSpy busy(&access, &InternetAccess::peerBusy);
+        QSignalSpy taken(&access, &InternetAccess::preempted);
+        for (const auto &reason : {QStringLiteral("busy"), QStringLiteral("preempted")}) {
+            // 注入代理已完成身份校验后的协商状态及对应 SID 的终止事件。
+            ConnectionInfo info;
+            info.route = ConnectionRoute::Negotiating;
+            info.sessionId = QUuid::createUuid().toRfc4122();
+            info.peerKey = peer.store.publicKey();
+            info.peerName = QStringLiteral("目标");
+            info.account = info.control = true;
+            QVERIFY(d.desktop.beginInternet(info));
+            access.request_ = info;
+            access.kind_ = "control";
+            access.eventMessage({{"Op", "ended"}, {"SID", QString::fromLatin1(info.sessionId.toHex())},
+                                 {"Message", reason}, {"Holder", "占用者"}});
+            QCOMPARE(d.desktop.state(), DesktopSession::Idle);
+            QVERIFY(!d.desktop.recoveryPending() && access.kind_.isEmpty());
+        }
+        QCOMPARE(busy.size(), 1);
+        QCOMPARE(busy.first()[0].toByteArray(), peer.store.publicKey());
+        QCOMPARE(busy.first()[1].toString(), QStringLiteral("目标"));
+        QCOMPARE(busy.first()[2].toString(), QStringLiteral("占用者"));
+        QVERIFY(busy.first()[3].toBool());
+        QCOMPARE(taken.size(), 1);
+        QVERIFY(taken.first().first().toString().contains("强制接管"));
+    }
+
     void disabled()
     {
         Device a;
@@ -1349,6 +1450,39 @@ private slots:
         QVERIFY(b.store.allowsDirectAccess(first));
         QTRY_VERIFY(client.available(second));
         QTRY_VERIFY(host.kind_.isEmpty());
+        if (relay) {
+            // 使用真实代理和第三台局域网设备验证拒绝原因、强连标记与放行顺序。
+            Device local;
+            local.links = b.links = loopbackLinks();
+            b.probe.setReceiving(true);
+            b.probe.refresh();
+            QVERIFY(!b.probe.endpoints().isEmpty());
+            const auto endpoint = b.probe.endpoints().first();
+            QVERIFY(local.store.remember(second, "目标", error));
+            QVERIFY(b.store.remember(local.store.publicKey(), "局域网设备", error));
+            NearbyDevice target{second, "目标", localOS(), {endpoint.link.address, endpoint.port}, endpoint.link};
+            target.stopReason = true;
+            local.desktop.view(target);
+            QTRY_COMPARE(b.desktop.state(), DesktopSession::Requested);
+            b.desktop.accept();
+            QTRY_COMPARE(local.desktop.state(), DesktopSession::Viewing);
+            QSignalSpy busy(&client, &InternetAccess::peerBusy);
+            QSignalSpy taken(&local.desktop, &DesktopSession::preempted);
+            QVERIFY(client.dial(second, true));
+            QTRY_COMPARE_WITH_TIMEOUT(busy.size(), 1, 10000);
+            QCOMPARE(busy.first()[2].toString(), QStringLiteral("局域网设备"));
+            QCOMPARE(local.desktop.state(), DesktopSession::Viewing);
+            QVERIFY(client.dial(second, true, false, true));
+            QTRY_COMPARE_WITH_TIMEOUT(taken.size(), 1, 10000);
+            QCOMPARE(local.desktop.state(), DesktopSession::Idle);
+            QTRY_COMPARE_WITH_TIMEOUT(b.desktop.state(), DesktopSession::Requested, 10000);
+            QVERIFY(b.desktop.internet());
+            b.desktop.stop();
+            QTRY_COMPARE(a.desktop.state(), DesktopSession::Idle);
+            QTRY_VERIFY(host.kind_.isEmpty() && client.kind_.isEmpty());
+            b.probe.setReceiving(false);
+            b.links.clear();
+        }
         QWidget window;
         QMenu menu;
         QVBoxLayout layout(&window);

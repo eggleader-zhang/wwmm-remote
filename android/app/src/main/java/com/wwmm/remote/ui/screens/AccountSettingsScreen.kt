@@ -773,14 +773,29 @@ fun SettingsSectionDetail(
                             scope.launch { container.updatePreferences { it.copy(virtualMouseSpeed = speed) } }
                         }
                         Spacer(Modifier.height(6.dp))
-                        if (twoPane) {
-                            pictureOptions()
-                        } else {
+                        if (!twoPane) {
                             Text(
                                 "分别调整移动和拖拽速度。滚动、捏合和直点不受影响。",
                                 color = colors.textSecondary, fontSize = 11.sp, lineHeight = 16.sp
                             )
                         }
+                        WwmmDivider()
+                        SettingRow(
+                            title = "按照自然滚动方向",
+                            subtitle = "按 iPhone 与 macOS 触控板方式自然滚动（对 macOS / Windows 均生效）",
+                            trailing = {
+                                Switch(
+                                    checked = prefs.naturalScroll,
+                                    onCheckedChange = { enabled ->
+                                        scope.launch {
+                                            container.updatePreferences { it.copy(naturalScroll = enabled) }
+                                        }
+                                    },
+                                    colors = appSwitchColors()
+                                )
+                            }
+                        )
+                        if (twoPane) pictureOptions()
                     }
                 }
                 if (!twoPane) {

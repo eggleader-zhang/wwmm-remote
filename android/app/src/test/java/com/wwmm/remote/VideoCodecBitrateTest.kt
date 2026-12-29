@@ -363,6 +363,24 @@ class VideoCodecBitrateTest {
     }
 
     @Test
+    fun naturalScrollDefaultsToEnabledAndSurvivesReload() = withTempDir { dir ->
+        runBlocking {
+            val box = MemoryCryptoBox()
+            val provider = FakeIdentityKeyProvider()
+            suspend fun reload() = DeviceIdentityStore(dir, box, provider).apply { load() }
+            val store = reload()
+            assertTrue(store.snapshot().preferences.naturalScroll)
+            store.updatePreferences { it.copy(naturalScroll = false, trackpadSpeed = 55) }
+            assertFalse(reload().snapshot().preferences.naturalScroll)
+            rewritePreferences(dir, box) { prefs -> prefs.also { it.remove("naturalScroll") } }
+            val legacy = reload().snapshot().preferences
+            assertTrue(legacy.naturalScroll)
+            // 其他设置仍在，排除整份身份数据被重置造成的假阳性。
+            assertEquals(55, legacy.trackpadSpeed)
+        }
+    }
+
+    @Test
     fun pointerSpeedsPersistIndependentlyAndMigrateLegacySettings() = withTempDir { dir ->
         runBlocking {
             val box = MemoryCryptoBox()

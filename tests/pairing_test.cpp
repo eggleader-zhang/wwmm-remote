@@ -2219,7 +2219,13 @@ class PairTest : public QObject
         QVERIFY(settingsMenu->findChild<QAction *>("autoMapMacKeys"));
 #endif
         expectedSettings.append({{}, "是否显示本机鼠标", "是否显示远程鼠标", "动态同步远端光标",
-                                 "始终透传物理按键", {}, "权限检查…", "连接检测…"});
+                                 "始终透传物理按键", "按照自然滚动方向", {}, "权限检查…", "连接检测…"});
+        // 菜单也可以引用由桌面控制组件持有的共享动作。
+        auto *naturalScroll = settingsMenu->findChild<QAction *>("naturalScrollDirection");
+        if (!naturalScroll)
+            naturalScroll = panel.findChild<QAction *>("naturalScrollDirection");
+        QVERIFY(naturalScroll && naturalScroll->isCheckable());
+        QVERIFY(settingsMenu->actions().contains(naturalScroll));
         QStringList actualSettings;
         for (const auto *action : settingsMenu->actions())
             actualSettings << action->text();

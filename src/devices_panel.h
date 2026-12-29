@@ -62,7 +62,9 @@ class DevicesPanel final : public QWidget
     std::optional<Endpoint> reachableEndpoint(const QByteArray &key) const;
     bool canStartConnection() const;
     void connectSelectedDevice(bool explicitRequest = false);
-    void requestDesktop(bool control);
+    void requestDesktop(bool control, bool force = false, const QByteArray &explicitKey = {});
+    void promptForceTakeover(const QByteArray &key, const QString &peerName, const QString &holder, bool control);
+    void showPreempted(const QString &message);
     void rememberTarget(const QByteArray &key, bool control);
     void tryAutoConnect(bool timerDue = false);
     void showStatus(const QString &message);

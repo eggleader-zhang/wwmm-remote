@@ -201,13 +201,15 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
 {
     capabilityProbe_.setFuture(QtConcurrent::run(std::move(probeCodecs)));
     connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
-        if (installing_ || state_ != Idle || (store_.peers().isEmpty() && !accountPeerResolver_) ||
+        if (installing_ || (store_.peers().isEmpty() && !accountPeerResolver_) ||
             !probe_.receiving() || !probe_.links().contains(link) ||
             !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
             socket->abort();
             socket->deleteLater();
             return;
         }
+        if (state_ != Idle)
+            return acceptPending(socket, link);
         attach(socket, link, {});
         startControl();
     });
@@ -305,6 +307,16 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
 
 DesktopSession::~DesktopSession()
 {
+    // 先摘除临时通道并断开回调，避免基类析构子对象时访问已销毁的会话成员。
+    const auto channels = std::exchange(pendingInbound_, {});
+    for (auto *channel : channels) {
+        channel->disconnect();
+        for (auto *timer : channel->findChildren<QTimer *>(Qt::FindDirectChildrenOnly)) {
+            timer->stop();
+            timer->disconnect();
+        }
+        delete channel;
+    }
     if (network_)
         network_->deactivateFrames();
     data_.disconnect();
@@ -390,6 +402,9 @@ void DesktopSession::setState(State s)
     state_ = s;
     stateClock_.start();
     if (s == Viewing) {
+        // 接管标记与验密状态只在建立连接时有效。
+        forceTakeover_ = false;
+        pendingAuthMode_.clear();
         setRemoteCursorVisible(preferCursor_);
         if (state_ != Viewing)
             return;
@@ -401,19 +416,19 @@ void DesktopSession::setState(State s)
         emit frameRateChanged();
 }
 
-void DesktopSession::view(const NearbyDevice &peer, bool withInput, bool fallback)
+void DesktopSession::view(const NearbyDevice &peer, bool withInput, bool fallback, bool force)
 {
-    requestView(peer, withInput, false, fallback);
+    requestView(peer, withInput, false, fallback, force);
 }
 
-void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput, bool fallback)
+void DesktopSession::viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput, bool fallback, bool force)
 {
     const auto link = selectOutboundLink(endpoint.address, probe_.links(), probe_.scope());
     if (!endpoint.port || !link) {
         emit notice(tr("在当前网络范围内无法确定桌面地址或接口。"));
         return;
     }
-    requestView({peerKey, store_.peers().value(peerKey), platform_, endpoint, *link}, withInput, true, fallback);
+    requestView({peerKey, store_.peers().value(peerKey), platform_, endpoint, *link}, withInput, true, fallback, force);
 }
 
 std::optional<Endpoint> DesktopSession::reconnectEndpoint() const
@@ -444,7 +459,7 @@ void DesktopSession::setPeerProtocol(DesktopOS os, int version, bool withInput)
     macKeyboardProtocol_ = version >= 15 && withInput && platform_ == DesktopOS::windows && os == DesktopOS::macOS;
 }
 
-void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback)
+void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback, bool force)
 {
     if (installing_ || control_ || internet() || (state_ == Interrupted && (peer.key != selected_ || withInput != interactive_)))
         return;
@@ -469,6 +484,7 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
     peerName_ = peer.name.isEmpty() ? trustedPeerName(peer.key) : peer.name;
     setPeerProtocol(peer.os, desktopVersion(peer), withInput);
     retrying_ = state_ == Interrupted;
+    forceTakeover_ = force;
     attach(socket, peer.link, peer.key, withInput);
     auto *channel = control_;
     if (!channel || socket->parent() != channel)
@@ -511,6 +527,152 @@ void DesktopSession::requestView(const NearbyDevice &peer, bool withInput, bool 
     });
 }
 
+void DesktopSession::stopForTakeover(const QString &newPeerName)
+{
+    if (state_ == Idle || installing_)
+        return;
+    // 给完整的结束原因预留空间，避免长设备名截断接管标识。
+    auto name = newPeerName.toUtf8().left(160);
+    while (!name.isValidUtf8())
+        name.chop(1);
+    takingOver_ = true;
+    recoverCancelled_ = false;
+    stop(newPeerName.trimmed().isEmpty() ? tr("当前连接已被其他设备强制接管并断开。")
+                                        : tr("当前连接已被「%1」强制接管并断开。").arg(QString::fromUtf8(name)));
+}
+
+void DesktopSession::acceptPending(QTcpSocket *socket, const LanAddress &link)
+{
+    if (pendingInbound_.size() >= 4) {
+        socket->abort();
+        socket->deleteLater();
+        return;
+    }
+    // 临时通道独立持有计时器和验证状态，晋升时先解除全部临时回调。
+    struct PendingInbound : QTimer {
+        bool forceTakeover = false;
+        int authFailures = 0;
+        QString authMode;
+        QByteArray savedRequest;
+    };
+    auto *channel = new TrustedChannel(socket, store_, {}, this, TrustedChannel::Mode::Control, {}, true);
+    auto *pending = new PendingInbound;
+    pending->setParent(channel);
+    pending->setSingleShot(true);
+    pendingInbound_.insert(channel);
+    auto release = [this, channel, pending] {
+        pendingInbound_.remove(channel);
+        channel->disconnect(pending);
+        pending->stop();
+        pending->deleteLater();
+    };
+    auto reject = [release, channel] {
+        release();
+        channel->deleteLater();
+    };
+    auto allowed = [this, channel, socket, link] {
+        return !installing_ && probe_.receiving() && probe_.hasLink(link) && isTrustedPeer(channel->peerKey()) &&
+               isAllowedPeer(socket->peerAddress(), link, probe_.scope());
+    };
+    connect(pending, &QTimer::timeout, pending, reject);
+    connect(channel, &TrustedChannel::closed, pending, reject);
+    connect(channel, &TrustedChannel::authenticated, pending, [allowed, reject] {
+        if (!allowed())
+            reject();
+    });
+    connect(channel, &TrustedChannel::message, pending,
+            [this, pending, channel, socket, link, allowed, release, reject](const QByteArray &data) {
+        if (!allowed())
+            return reject();
+        if (data == "K")
+            return;
+        const auto key = channel->peerKey();
+        // 只有保存过请求且本次密码校验成功，晋升后才跳过重复验证。
+        const bool verifiedRequest = !pending->savedRequest.isEmpty();
+        if (verifiedRequest) {
+            if (!data.startsWith("auth/resp:"))
+                return reject();
+            const auto raw = data.mid(10);
+            if (!accountPeerResolver_ || !accountPeerResolver_(key) || !accountMode_ ||
+                accountMode_() != pending->authMode || !accountVerify_)
+                return reject();
+            if (raw.size() > 200 || raw.contains('\r') || raw.contains('\n') ||
+                !accountVerify_(pending->authMode, QString::fromUtf8(raw))) {
+                if (++pending->authFailures >= 5) {
+                    release();
+                    return channel->finish(QByteArray("X") + tr("访问密码错误次数过多，连接已断开。").toUtf8());
+                }
+                // 与常规连接及 Android 共用带验证模式的重试帧。
+                if (!channel->send("auth/err:" + pending->authMode.toUtf8()))
+                    reject();
+                return;
+            }
+        } else {
+            if (data == "takeover/req") {
+                pending->forceTakeover = true;
+                return;
+            }
+            // 在停止旧连接之前检查端口、平台和各代媒体协商字段。
+            if (data.size() < 3 || !QByteArray("VvCc").contains(data.front()) ||
+                !qFromBigEndian<quint16>(data.constData() + 1))
+                return reject();
+            const bool control = data.front() == 'C' || data.front() == 'c';
+            const int base = control ? 4 : 3;
+            if (control && (data.size() < base || quint8(data[3]) < 1 || quint8(data[3]) > 3))
+                return reject();
+            if (data.size() > base) {
+                const auto options = data.mid(base);
+                const int version = quint8(options.front());
+                if ((data.front() != 'v' && data.front() != 'c') || version < 13 || version > 23 ||
+                    options.size() != (version < 16 ? 1 : version < 19 ? 2 : version < 22 ? 4 : 6) ||
+                    (version >= 16 && quint8(options[1]) > 1) ||
+                    (version >= 19 && (quint8(options[2]) > Hevc444 || quint8(options[3]) > quint8(options[2]))) ||
+                    (version >= 22 && (VideoQuality(qint8(options[4])) < VideoQuality::HD ||
+                                       VideoQuality(qint8(options[4])) > VideoQuality::UHD ||
+                                       !validFrameRate(quint8(options[5])))))
+                    return reject();
+            }
+            if (state_ != Idle && !pending->forceTakeover) {
+                auto holder = peerName().toUtf8().left(250);
+                while (!holder.isValidUtf8())
+                    holder.chop(1);
+                release();
+                return channel->finish("busy:" + holder);
+            }
+            // 旧公网会话的账号标记不能用于判断新局域网设备的身份。
+            if (state_ != Idle && accountPeerResolver_ && accountPeerResolver_(key) && accountMode_) {
+                const auto mode = accountMode_();
+                if (mode == "fixed_password" || mode == "one_time_password") {
+                    pending->authMode = mode;
+                    pending->savedRequest = data;
+                    pending->start(60000);
+                    if (!channel->send("auth/req:" + mode.toUtf8()))
+                        reject();
+                    return;
+                }
+            }
+        }
+        const auto request = verifiedRequest ? pending->savedRequest : data;
+        release();
+        stopForTakeover(trustedPeerName(key));
+        if (state_ != Idle || !allowed())
+            return channel->deleteLater();
+        route_ = {};
+        attachStream(socket, &link, {}, false, channel);
+        if (control_ == channel)
+            handleFrame(request, verifiedRequest);
+    });
+    // 密码框可能停留较久，等待期间维持主控端心跳。
+    auto *heartbeat = new QTimer(pending);
+    connect(heartbeat, &QTimer::timeout, pending, [channel, pending] {
+        if (pending->isActive() && !pending->savedRequest.isEmpty())
+            channel->send("K");
+    });
+    heartbeat->start(900);
+    pending->start(8000);
+    channel->start();
+}
+
 void DesktopSession::startControl()
 {
     if ((!host_ && !codecProtocol_) || capabilityProbe_.isFinished()) {
@@ -532,7 +694,7 @@ void DesktopSession::attach(QTcpSocket *socket, const LanAddress &local, QByteAr
     attachStream(socket, &local, std::move(expected), withInput);
 }
 
-bool DesktopSession::beginInternet(const ConnectionInfo &info)
+bool DesktopSession::beginInternet(const ConnectionInfo &info, bool force)
 {
     if (installing_ || control_ || info.route != ConnectionRoute::Negotiating ||
         info.sessionId.size() != 16 || !(info.account || isTrustedPeer(info.peerKey)) ||
@@ -541,6 +703,7 @@ bool DesktopSession::beginInternet(const ConnectionInfo &info)
         return false;
     retrying_ = state_ == Interrupted;
     recoverPending_ = recoverCancelled_ = false;
+    forceTakeover_ = force;
     selected_ = info.peerKey;
     peerName_ = info.peerName.isEmpty() ? trustedPeerName(selected_) : info.peerName;
     interactive_ = info.control;
@@ -578,7 +741,8 @@ bool DesktopSession::attachInternet(SessionTransport *transport)
     return control_ != nullptr;
 }
 
-void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QByteArray expected, bool withInput)
+void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QByteArray expected, bool withInput,
+                                  TrustedChannel *authenticated)
 {
     ++epoch_;
     resetCursorShapes();
@@ -613,10 +777,10 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
     lastSent_.reset();
     lastReceived_.reset();
     wanted_.reset();
-    control_ = new TrustedChannel(socket, store_, std::move(expected), this, TrustedChannel::Mode::Control,
+    control_ = authenticated ? authenticated : new TrustedChannel(socket, store_, std::move(expected), this, TrustedChannel::Mode::Control,
                                   route_.binding, host_);
     connect(control_, &TrustedChannel::closed, this, &DesktopSession::finishSession);
-    connect(control_, &TrustedChannel::authenticated, this, [this, socket] {
+    auto onAuthenticated = [this, socket] {
         selected_ = control_->peerKey();
         if (!isTrustedPeer(selected_))
             return stop(tr("设备信任已撤销。"));
@@ -647,16 +811,19 @@ void DesktopSession::attachStream(QIODevice *socket, const LanAddress *local, QB
                 frameRateLimit_ = frameRate_ = initialFrameRate_.value_or(videoFps);
             }
             appendMediaOptions(request);
-            if (!control_->send(request))
+            if ((!internet() && forceTakeover_ && !control_->send("takeover/req")) || !control_->send(request))
                 return stop(internet() ? tr("无法准备公网视频接收。") : tr("无法准备局域网视频接收。"));
             setState(Waiting);
         }
-    });
+    };
+    connect(control_, &TrustedChannel::authenticated, this, onAuthenticated);
     connect(control_, &TrustedChannel::message, this, &DesktopSession::handle);
     lastSeen_.start();
     keepalive_.start();
     timer_.start();
     setState(Connecting);
+    if (authenticated && control_ == authenticated)
+        onAuthenticated();
     if (hadBitrateLimit)
         emit bitrateLimitChanged();
 }
@@ -813,9 +980,26 @@ bool DesktopSession::startNetwork()
 
 void DesktopSession::handle(const QByteArray &data)
 {
+    handleFrame(data, false);
+}
+
+void DesktopSession::handleFrame(const QByteArray &data, bool verified)
+{
     lastSeen_.restart();
     if (data.isEmpty() || data == "K")
         return;
+    // 确认弹窗期间旧会话可能已结束，空闲端按正常请求处理。
+    if (data == "takeover/req")
+        return;
+    if (!host_ && state_ == Waiting && data.startsWith("busy:")) {
+        const auto key = selected_;
+        const auto name = peerName();
+        const bool control = interactive_;
+        localFallback_ = recoverCancelled_ = false;
+        stop(tr("目标设备已被连接。"));
+        emit peerBusy(key, name, QString::fromUtf8(data.mid(5)), control, false);
+        return;
+    }
     if (data.startsWith("auth/req:") || data.startsWith("auth/err:")) {
         if (host_ || state_ != Waiting)
             return;
@@ -823,6 +1007,9 @@ void DesktopSession::handle(const QByteArray &data)
         const auto mode = QString::fromUtf8(data.mid(9));
         if (mode != QStringLiteral("fixed_password") && mode != QStringLiteral("one_time_password"))
             return;
+        if (pendingAuthMode_.isEmpty())
+            stateClock_.restart();
+        pendingAuthMode_ = mode;
         emit accessPasswordRequired(selected_, peerName(), mode, retry);
         return;
     }
@@ -919,6 +1106,13 @@ void DesktopSession::handle(const QByteArray &data)
     }
     if (data == "X")
         return stop(tr("对方已结束本次桌面会话。"));
+    if (op == 'X' && data.startsWith("X当前连接已被") && data.endsWith("强制接管并断开。")) {
+        const auto reason = QString::fromUtf8(data.mid(1));
+        recoverCancelled_ = false;
+        stop(reason);
+        emit preempted(reason);
+        return;
+    }
     if (stopReasonProtocol_ && op == 'X' && data.size() > 1)
         return stop(QString::fromUtf8(QByteArrayView(data).sliced(1)));
     if (data == "D" && adaptive_ && (state_ == Viewing || state_ == Sharing || state_ == Waiting))
@@ -1011,7 +1205,10 @@ void DesktopSession::handle(const QByteArray &data)
         interactive_ = controlOffer;
         if (interactive_)
             peerOS_ = DesktopOS(quint8(data[osOffset]));
-        if (isAccountPeer(selected_)) {
+        if (verified) {
+            usingDirectAccess_ = true;
+            startSharing(false);
+        } else if (isAccountPeer(selected_)) {
             const auto mode = accountMode_ ? accountMode_() : QStringLiteral("direct");
             if (mode.isEmpty() || mode == QStringLiteral("direct")) {
                 usingDirectAccess_ = true;
@@ -1402,7 +1599,8 @@ void DesktopSession::check()
         return interrupt(tr("本机局域网接口已改变。"));
     if (state_ == Connecting && stateClock_.elapsed() > (awaitingAccessAuth_ ? 60000 : 7000))
         return interrupt(tr("桌面连接超时。"));
-    if ((state_ == Waiting || state_ == Requested) && stateClock_.elapsed() > 45000)
+    if ((state_ == Waiting || state_ == Requested) &&
+        stateClock_.elapsed() > (pendingAuthMode_.isEmpty() ? 45000 : 60000))
         return stop(tr("本次桌面请求已超时。"));
     if (state_ == Connecting) {
         if (awaitingAccessAuth_ && keepalive_.elapsed() >= 900) {
@@ -1482,6 +1680,9 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     const bool targetUnreachable = transportLost && !host_ && !internet() && state_ == Connecting;
     const auto fallbackKey = targetUnreachable && localFallback_ ? selected_ : QByteArray{};
     const bool fallbackControl = interactive_;
+    const bool force = std::exchange(forceTakeover_, false);
+    pendingAuthMode_.clear();
+    const bool takeover = std::exchange(takingOver_, false);
     localFallback_ = false;
     const auto closingRoute = route_;
     const bool recover = resume && state_ == Viewing && route_.isDirect();
@@ -1489,7 +1690,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     QByteArray last = transportLost && adaptive_ ? "D" : (state_ == Requested && reason.isEmpty() ? "N" : "X");
     auto *channel = std::exchange(control_, nullptr);
     if (channel) {
-        if (!transportLost && stopReasonProtocol_ && last == "X" && !reason.isEmpty()) {
+        if (!transportLost && (stopReasonProtocol_ || takeover) && last == "X" && !reason.isEmpty()) {
             // 控制帧最多 255 字节，操作码占一字节，末尾只保留完整字符。
             auto detail = reason.toUtf8().left(254);
             while (!detail.isValidUtf8())
@@ -1564,7 +1765,7 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
     retrying_ = resume;
     setState(resume ? Interrupted : Idle);
     if (closingRoute.internet())
-        emit internetEnded(closingRoute.sessionId, recover, transportLost);
+        emit internetEnded(closingRoute.sessionId, recover, transportLost, takeover);
     if (hadFrameRateControl)
         emit frameRateChanged();
     if (hadBitrateLimit)
@@ -1573,6 +1774,6 @@ void DesktopSession::finishSession(const QString &reason, bool transportLost)
         emit ended(targetUnreachable);
     emit notice(noticeText);
     if (!fallbackKey.isEmpty() && state_ == Idle)
-        emit localUnreachable(fallbackKey, fallbackControl);
+        emit localUnreachable(fallbackKey, fallbackControl, force);
 }
 } // namespace wwmm

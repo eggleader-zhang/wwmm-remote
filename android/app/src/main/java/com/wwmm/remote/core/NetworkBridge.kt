@@ -95,7 +95,7 @@ data class CallConnected(val call: ConnectedCall) : NetworkEvent {
     override val sid: String get() = call.sid
 }
 
-data class CallEnded(override val sid: String, val message: String) : NetworkEvent
+data class CallEnded(override val sid: String, val message: String, val holder: String = "") : NetworkEvent
 
 data class CallDataLost(override val sid: String) : NetworkEvent
 
@@ -459,7 +459,8 @@ class NetworkBridge internal constructor(
         targetId: String,
         targetKey: ByteArray,
         control: Boolean,
-        forceRelay: Boolean = false
+        forceRelay: Boolean = false,
+        forceTakeover: Boolean = false
     ): String? = accountMutex.withLock {
         if (!isValidDeviceId(targetId) || targetKey.size != 32) return null
         val relayOnly = identityStore.snapshot().account?.relayOnly ?: return null
@@ -476,6 +477,7 @@ class NetworkBridge internal constructor(
                 put("ID", targetId)
                 // 公网直连中断时，仅这一次呼叫走中继，不修改用户的长期路径偏好。
                 put("Relay", relayOnly || forceRelay)
+                if (forceTakeover) put("Force", true)
                 put("SID", sid)
             })
         } catch (cancelled: CancellationException) {
@@ -609,7 +611,8 @@ class NetworkBridge internal constructor(
             "ended" -> {
                 val sid = message.str("SID").orEmpty()
                 if (sid.isNotEmpty()) {
-                    deliverCallEvent(CallEnded(sid, message.str("Message").orEmpty()))
+                    val holder = message.str("Holder").orEmpty()
+                    deliverCallEvent(CallEnded(sid, message.str("Message").orEmpty(), holder))
                 }
             }
             "dataLost" -> {

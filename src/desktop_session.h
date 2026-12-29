@@ -67,11 +67,13 @@ class DesktopSession final : public QObject {
                                 std::function<bool(const QString &mode, const QString &secret)> verifyFn);
     void submitAccessPassword(const QString &secret);
     ConnectionStats connectionStats() const;
-    void view(const NearbyDevice &peer, bool withInput = false, bool fallback = false);
-    void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false, bool fallback = false);
+    void view(const NearbyDevice &peer, bool withInput = false, bool fallback = false, bool force = false);
+    void viewEndpoint(const QByteArray &peerKey, const Endpoint &endpoint, bool withInput = false, bool fallback = false, bool force = false);
     std::optional<Endpoint> reconnectEndpoint() const;
 
-    bool beginInternet(const ConnectionInfo &info);
+    bool beginInternet(const ConnectionInfo &info, bool force = false);
+    bool isInstalling() const { return installing_; }
+    void stopForTakeover(const QString &newPeerName);
     bool attachInternet(SessionTransport *transport);
     bool recovering() const { return retrying_; }
     bool recoveryPending() const { return recoverPending_; }
@@ -167,9 +169,12 @@ class DesktopSession final : public QObject {
   signals:
     void changed();
     void reconnectAvailabilityChanged();
-    void localUnreachable(const QByteArray &peer, bool control);
+    void localUnreachable(const QByteArray &peer, bool control, bool force = false);
+    void peerBusy(const QByteArray &peerKey, const QString &peerName, const QString &currentHolder,
+                  bool interactive, bool internet);
+    void preempted(const QString &reason);
     void retryInternet();
-    void internetEnded(const QByteArray &sessionId, bool recover, bool lost);
+    void internetEnded(const QByteArray &sessionId, bool recover, bool lost, bool preempted = false);
     void ended(bool targetUnreachable);
     void displaysChanged();
     void displaySwitched(bool formatOnly);
@@ -203,11 +208,16 @@ class DesktopSession final : public QObject {
     Format preferredVideoFormat() const;
     Format localFormatLimit(bool encoding) const;
     void startControl();
-    void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback);
+    void requestView(const NearbyDevice &peer, bool withInput, bool queryEndpoint, bool fallback, bool force = false);
     void setPeerProtocol(DesktopOS os, int version, bool withInput);
     void applyVideoFormat(Format active, Format preferred);
     void attach(QTcpSocket *socket, const LanAddress &link, QByteArray expected, bool withInput = false);
-    void attachStream(QIODevice *socket, const LanAddress *link, QByteArray expected, bool withInput);
+    void attachStream(QIODevice *socket, const LanAddress *link, QByteArray expected, bool withInput,
+                      TrustedChannel *authenticated = nullptr);
+    void acceptPending(QTcpSocket *socket, const LanAddress &link);
+    QSet<TrustedChannel *> pendingInbound_;
+    bool forceTakeover_ = false, takingOver_ = false;
+    QString pendingAuthMode_;
     bool prepareNetwork();
     bool startNetwork();
     bool displayMessage(const QByteArray &data);
@@ -225,6 +235,7 @@ class DesktopSession final : public QObject {
     void startDisplay(quint64 id, bool formatOnly = false);
     void drainPaste();
     void handle(const QByteArray &data);
+    void handleFrame(const QByteArray &data, bool verified);
     void startSharing(bool rememberDevice);
     void setState(State state);
     void check();

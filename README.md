@@ -200,6 +200,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 ## 版本记录
 
+- [v3.4.3](docs/releases/v3.4.3.md) 新增桌面与 Android「按照自然滚动方向」开关，并支持在目标设备已被连接时提示确认强制接管。
 - [v3.4.2](docs/releases/v3.4.2.md) 新增 Windows 单文件便携版，支持免安装运行、独立保存配对和原地更新。原安装版继续提供。
 - [v3.4.1](docs/releases/v3.4.1.md) Android 支持本地绘制光标，触控板和虚拟鼠标可分别设置灵敏度，改进三端断线重连。
 - [v3.4.0](docs/releases/v3.4.0.md) 统一三端常用操作，新增桌面设置中心和 Android 分组设置，支持折叠屏双栏布局。

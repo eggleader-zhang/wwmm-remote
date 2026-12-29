@@ -412,7 +412,7 @@ private fun TrackpadGestureGuideDialog(onDismiss: () -> Unit) {
                 GuideRow("单指移动 / 轻点", "移动光标 / 左键单击")
                 GuideRow("单指双击按住拖动", "左键按下拖拽并松手释放")
                 GuideRow("双指轻点", "右键单击")
-                GuideRow("双指上下 / 左右滑动", "平滑滚轮")
+                GuideRow("双指上下 / 左右滑动", "平滑滚轮（默认按 macOS 触控板自然滚动方向，可在设置中切换）")
                 GuideRow("双指捏合 / 张开", "macOS: ⌘ + 滚轮 · Windows: Ctrl + 滚轮")
                 GuideRow("三指上滑", "macOS: Ctrl + ↑ · Windows: Win + Tab")
                 GuideRow("三指下滑", "macOS: Ctrl + ↓ · Windows: Win + D")

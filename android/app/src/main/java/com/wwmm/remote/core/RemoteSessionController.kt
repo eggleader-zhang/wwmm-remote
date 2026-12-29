@@ -43,6 +43,10 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 
+/** 桌面端可能省略接管方名称，两种停止帧都不能触发自动重连。 */
+internal fun isTakeoverStopReason(reason: String): Boolean =
+    reason.startsWith("当前连接已被") && reason.endsWith("强制接管并断开。")
+
 /**
  * 端到端远控会话控制器。
  *
@@ -95,7 +99,9 @@ class RemoteSessionController(
         val reason: String,
         val canRetry: Boolean,
         val transportLost: Boolean,
-        val userInitiated: Boolean
+        val userInitiated: Boolean,
+        val isBusy: Boolean = false,
+        val busyHolder: String = ""
     )
 
     private class SessionAbort(val end: SessionEnd) : Exception(end.reason)
@@ -478,7 +484,7 @@ class RemoteSessionController(
     }
 
     /** 发起远控会话（viewOnly 为 true 时仅观看不发输入）。 */
-    fun connect(device: MergedDevice, viewOnly: Boolean = false) {
+    fun connect(device: MergedDevice, viewOnly: Boolean = false, forceTakeover: Boolean = false) {
         if (device.publicKey.size != 32 || device.publicKeyHex.length != 64) {
             updateState { it.copy(phase = SessionPhase.Interrupted("设备身份无效。", false)) }
             return
@@ -492,15 +498,30 @@ class RemoteSessionController(
         sessionJob?.cancel()
         sessionJob = internalScope.launch {
             sessionMutex.withLock {
-                if (epoch == sessionEpoch) runWithRecovery(device, viewOnly, epoch)
+                if (epoch == sessionEpoch) runWithRecovery(device, viewOnly, epoch, forceTakeover)
             }
         }
+    }
+
+    /** 仅允许从占用确认页发起一次接管，立即切换状态以防重复点击。 */
+    fun confirmForceConnect() {
+        val device = lastDevice ?: return
+        if (uiState.value.phase !is SessionPhase.BusyConfirm) return
+        updateState { it.copy(phase = SessionPhase.Connecting) }
+        connect(device, lastViewOnly, forceTakeover = true)
+    }
+
+    fun cancelBusyConfirm() {
+        if (uiState.value.phase !is SessionPhase.BusyConfirm) return
+        disconnect()
+        // 占用提示出现时，会话任务已完成清理，不再有协程负责恢复空闲态。
+        applyFinalState(SessionEnd("", false, false, true))
     }
 
     /** 重试最近一次会话。 */
     fun retry() {
         val device = lastDevice ?: return
-        if (uiState.value.phase !is SessionPhase.Interrupted) return
+        if ((uiState.value.phase as? SessionPhase.Interrupted)?.canRetry != true) return
         val latest = if (devices == null) device else device.recoveryTarget(
             devices.value, identityStore.snapshot(), networkBridge.accountState.value.phase == AccountPhase.ONLINE,
             lastAccountUser, lastViewOnly
@@ -867,7 +888,9 @@ class RemoteSessionController(
 
     // ============================ 会话执行与连接选路 ============================
 
-    private suspend fun runWithRecovery(device: MergedDevice, viewOnly: Boolean, epoch: Long) {
+    private suspend fun runWithRecovery(
+        device: MergedDevice, viewOnly: Boolean, epoch: Long, forceTakeover: Boolean = false
+    ) {
         val recovery = SessionRecovery()
         val originalUser = lastAccountUser
         var target = device
@@ -876,7 +899,9 @@ class RemoteSessionController(
         var end = stopped
         try {
             while (epoch == sessionEpoch && !stopRequested) {
-                end = runOne(target, viewOnly, recovering, recovery.forceRelay)
+                // 自动恢复只能普通拨号，不能重复使用用户上次的接管授权。
+                end = runOne(target, viewOnly, recovering, recovery.forceRelay, forceTakeover && !recovering)
+                if (end.isBusy || !end.canRetry) break
                 if (epoch != sessionEpoch || stopRequested || devices == null) break
                 val wait = recovery.nextDelay(
                     uiState.value.phase, routeKind, end.canRetry && end.transportLost && !end.userInitiated,
@@ -899,13 +924,14 @@ class RemoteSessionController(
     }
 
     private suspend fun runOne(
-        device: MergedDevice, viewOnly: Boolean, recovering: Boolean, forceRelay: Boolean
+        device: MergedDevice, viewOnly: Boolean, recovering: Boolean, forceRelay: Boolean,
+        forceTakeover: Boolean = false
     ): SessionEnd {
         val abort = CompletableDeferred<SessionEnd>()
         activeAbort = abort
         var end = SessionEnd("连接异常中断。", true, true, false)
         try {
-            end = runSession(device, viewOnly, abort, recovering, forceRelay)
+            end = runSession(device, viewOnly, abort, recovering, forceRelay, forceTakeover)
         } catch (failure: SessionAbort) {
             end = failure.end
         } catch (cancelled: CancellationException) {
@@ -914,8 +940,9 @@ class RemoteSessionController(
         } catch (_: Exception) {
             // 保留上面的通用中断提示，不向界面暴露地址和底层错误信息。
         } finally {
-            abort.complete(end)
             withContext(NonCancellable) {
+                // 握手或发送失败可能与结束事件并发，优先保留已收到的占用或接管结果。
+                if (!abort.complete(end)) end = abort.await()
                 if (end.userInitiated && controlAuthenticated) {
                     runCatching { controlIo?.sendFrame(RemoteProtocol.buildStopMessage()) }
                 }
@@ -950,7 +977,11 @@ class RemoteSessionController(
         } else {
             updateState { current ->
                 current.copy(
-                    phase = SessionPhase.Interrupted(end.reason, end.canRetry),
+                    phase = if (end.isBusy) {
+                        SessionPhase.BusyConfirm(lastDevice?.name.orEmpty(), end.busyHolder)
+                    } else {
+                        SessionPhase.Interrupted(end.reason, end.canRetry)
+                    },
                     stats = current.stats.copy(
                         fps = 0,
                         videoBitrateMbps = 0.0,
@@ -973,7 +1004,8 @@ class RemoteSessionController(
         viewOnly: Boolean,
         abort: CompletableDeferred<SessionEnd>,
         recovering: Boolean,
-        forceRelay: Boolean
+        forceRelay: Boolean,
+        forceTakeover: Boolean = false
     ): SessionEnd {
         resetSessionFields()
         val children = SupervisorJob(internalScope.coroutineContext[Job])
@@ -1029,7 +1061,7 @@ class RemoteSessionController(
         var lanFailureReason: String? = null
         if (lan != null) {
             val established = try {
-                establishLan(lan, device, abort)
+                establishLan(lan, device, abort, forceTakeover)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (abortException: SessionAbort) {
@@ -1037,7 +1069,7 @@ class RemoteSessionController(
             } catch (t: Throwable) {
                 false
             }
-            if (established) {
+            if (established || abort.isCompleted) {
                 return awaitSessionEnd(abort)
             }
             lanFailureReason = lastLanFailure
@@ -1052,7 +1084,7 @@ class RemoteSessionController(
             updateState { it.copy(phase = SessionPhase.Connecting) }
         }
         if (account != null) {
-            establishWan(device, account, viewOnly, abort, forceRelay)
+            establishWan(device, account, viewOnly, abort, forceRelay, forceTakeover)
             return awaitSessionEnd(abort)
         }
         throw SessionAbort(SessionEnd(lanFailureReason ?: "无法连接设备。", true, true, false))
@@ -1150,7 +1182,8 @@ class RemoteSessionController(
     private suspend fun establishLan(
         lan: LanDevice,
         device: MergedDevice,
-        abort: CompletableDeferred<SessionEnd>
+        abort: CompletableDeferred<SessionEnd>,
+        forceTakeover: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         val deadline = System.nanoTime() + LAN_TIMEOUT_MS * 1_000_000L
         val socket = Socket()
@@ -1236,7 +1269,7 @@ class RemoteSessionController(
             updateRouteState(routeKind)
 
             // 先确认请求写入。失败后可以改走公网，不能让旧局域网读协程再结束新连接。
-            if (!sendViewerRequest(udp.localPort, lan)) return@withContext false
+            if (!sendViewerRequest(udp.localPort, lan, forceTakeover)) return@withContext false
             val scope = sessionScope
             if (scope != null) {
                 lanReaderActive = true
@@ -1327,10 +1360,11 @@ class RemoteSessionController(
         account: AccountDevice,
         viewOnly: Boolean,
         abort: CompletableDeferred<SessionEnd>,
-        forceRelay: Boolean
+        forceRelay: Boolean,
+        forceTakeover: Boolean = false
     ) {
         val control = !viewOnly
-        val sid = networkBridge.dial(account.id, device.publicKey, control, forceRelay)
+        val sid = networkBridge.dial(account.id, device.publicKey, control, forceRelay, forceTakeover)
             ?: throw SessionAbort(SessionEnd("无法发起公网连接。", true, true, false))
         wanSid = sid
         internet = true
@@ -1355,6 +1389,17 @@ class RemoteSessionController(
                         connected.complete(event.call)
                     }
                     is CallEnded -> {
+                        // 拨号、加密握手与观看阶段共用此事件流，明确的结束原因不参与链路恢复。
+                        when (event.message) {
+                            "busy" -> {
+                                requestEnd(busyEnd(event.holder))
+                                return@collect
+                            }
+                            "preempted" -> {
+                                requestEnd(preemptedEnd())
+                                return@collect
+                            }
+                        }
                         val lost = event.message == "transport" || event.message == "timeout" ||
                             event.message == "offline" || event.message == "unavailable"
                         val reason = when (event.message) {
@@ -1500,7 +1545,9 @@ class RemoteSessionController(
 
     // ============================ 请求与响应 ============================
 
-    private suspend fun sendViewerRequest(localUdpPort: Int, lan: LanDevice?): Boolean {
+    private suspend fun sendViewerRequest(
+        localUdpPort: Int, lan: LanDevice?, forceTakeover: Boolean = false
+    ): Boolean {
         val prefs = identityStore.snapshot().preferences
         val version = if (internet) RemoteProtocol.OPTIONS_VERSION_23 else requestedVersion
         val qualityLimit = expectedQualityLimit
@@ -1580,6 +1627,11 @@ class RemoteSessionController(
         lastKeepaliveNanos = lastSeenNanos
         phaseDeadlineNanos = lastSeenNanos + WAITING_TIMEOUT_MS * 1_000_000L
         val request = RemoteProtocol.buildViewerRequest(options)
+        // 公网已在拨号时声明接管，仅局域网需要额外的前置帧。
+        if (!internet && forceTakeover && controlIo?.sendFrame(RemoteProtocol.buildTakeoverRequest()) != true) {
+            lastLanFailure = "无法发送接管请求。"
+            return false
+        }
         val sent = controlIo?.sendFrame(request) ?: false
         if (!sent) {
             lastLanFailure = "无法发送桌面请求。"
@@ -1695,10 +1747,30 @@ class RemoteSessionController(
         }
     }
 
+    private fun preemptedEnd() = SessionEnd(
+        "当前连接已被其他设备强制接管并断开。为避免冲突，本次断开不会自动重连。",
+        canRetry = false, transportLost = false, userInitiated = false
+    )
+
+    private fun busyEnd(holder: String) = SessionEnd(
+        "设备已被连接。", canRetry = false, transportLost = false, userInitiated = false,
+        isBusy = true, busyHolder = holder
+    )
+
     private suspend fun handleControlFrame(frame: ByteArray) {
         lastSeenNanos = System.nanoTime()
         if (frame.isEmpty()) return
         val phase = uiState.value.phase
+        // 桌面端通过停止帧携带接管方名称，统一使用脱敏提示，避免暴露地址。
+        if (frame[0] == 'X'.code.toByte() && frame.size > 1) {
+            val reason = decodeUtf8Strict(frame.copyOfRange(1, frame.size)).orEmpty()
+            if (isTakeoverStopReason(reason)) {
+                requestEnd(preemptedEnd())
+            } else {
+                requestEnd(SessionEnd(reason.ifEmpty { "对方已结束本次桌面会话。" }, false, false, false))
+            }
+            return
+        }
         // 等待阶段优先解析访问验证、拒绝与桌面响应。
         if (phase is SessionPhase.WaitingApproval || phase is SessionPhase.PasswordRequired) {
             val reply = RemoteProtocol.parseHostReply(
@@ -1710,6 +1782,7 @@ class RemoteSessionController(
                 expectedFrameRateLimit = expectedFrameRateLimit
             )
             when (reply) {
+                is RemoteProtocol.HostReply.Busy -> requestEnd(busyEnd(reply.holderName))
                 is RemoteProtocol.HostReply.AuthRequired -> handleAuthRequired(reply)
                 is RemoteProtocol.HostReply.Ready -> startViewing(reply, frame)
                 is RemoteProtocol.HostReply.Denied -> requestEnd(SessionEnd(reply.reason, false, false, false))
@@ -1733,9 +1806,8 @@ class RemoteSessionController(
             if (frame.contentEquals("wan/lock".toByteArray(StandardCharsets.US_ASCII))) return
             if (frame.size == 1 && frame[0] == 'N'.code.toByte()) {
                 requestEnd(SessionEnd("对方拒绝了本次桌面请求。", false, false, false))
-            } else if (frame[0] == 'X'.code.toByte()) {
-                val reason = decodeUtf8Strict(frame.copyOfRange(1, frame.size)).orEmpty()
-                requestEnd(SessionEnd(reason.ifEmpty { "对方已结束本次桌面会话。" }, false, false, false))
+            } else if (frame.size == 1 && frame[0] == 'X'.code.toByte()) {
+                requestEnd(SessionEnd("对方已结束本次桌面会话。", false, false, false))
             } else if (frame.size == 1 && frame[0] == 'D'.code.toByte()) {
                 requestEnd(SessionEnd("对方的连接已中断。", true, true, false))
             }
@@ -1762,11 +1834,6 @@ class RemoteSessionController(
         when (frame[0].toInt().toChar()) {
             'm', 'n', 'M' -> return updateLocalCursor(frame)
             'p' -> if (frame.size == 1) return updateLocalCursor(frame)
-        }
-        if (frame[0] == 'X'.code.toByte()) {
-            val reason = decodeUtf8Strict(frame.copyOfRange(1, frame.size)).orEmpty()
-            requestEnd(SessionEnd(reason.ifEmpty { "对方已结束本次桌面会话。" }, false, false, false))
-            return
         }
         if (frame.contentEquals("wan/lock".toByteArray(StandardCharsets.US_ASCII))) {
             closeDataChannel("对方已锁屏，剪贴板与文件传输已暂停。", emitNotice = true)

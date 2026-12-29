@@ -957,6 +957,12 @@ void SettingsDialog::rebuildKeyboardPreferences()
         sw->setEnabled(action->isEnabled());
         sw->setVisible(action->isVisible());
         layout->addWidget(sw);
+        // 复用全局动作的说明，保持两处文案一致。
+        if (action->objectName() == "naturalScrollDirection") {
+            auto *note = Dialog::makeLabel(keyboardPrefsHost_, action->toolTip(), Text::Secondary);
+            note->setWordWrap(true);
+            layout->addWidget(note);
+        }
         connect(sw, &QCheckBox::toggled, sw, [action, sw](bool checked) {
             if (action->isChecked() == checked)
                 return;

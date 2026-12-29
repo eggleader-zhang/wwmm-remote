@@ -24,6 +24,8 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QMenu>
+#include <QCheckBox>
+#include <QWheelEvent>
 #include <QNetworkDatagram>
 #include <QPalette>
 #include <QPointer>
@@ -542,7 +544,7 @@ struct DesktopTransportTest final : VideoLink {
     }
 
     static bool startViewer(Node &viewer, Node &host, const NearbyDevice &peer, int version, bool withInput,
-                            bool exchangeVideo = false)
+                            bool exchangeVideo = false, bool force = false, bool fallback = false)
     {
 #ifdef Q_OS_UNIX
         if (host.probe.endpoints().isEmpty()) {
@@ -567,6 +569,8 @@ struct DesktopTransportTest final : VideoLink {
             };
             factory(viewer.session, media);
             factory(host.session, media);
+            // 套接字对绕过拨号函数，显式模拟拨号参数。
+            viewer.session.forceTakeover_ = force;
             startLocalViewer(viewer.session, client, peer.link, peer.key, version, withInput, peer.os);
             if (!QTest::qWaitFor([&] { return server->bytesAvailable() >= 4; }) || server->read(4) != "WMV3")
                 return false;
@@ -578,7 +582,7 @@ struct DesktopTransportTest final : VideoLink {
         Q_UNUSED(host);
         Q_UNUSED(exchangeVideo);
 #endif
-        viewer.session.view(peer, withInput);
+        viewer.session.view(peer, withInput, fallback, force);
         return true;
     }
 
@@ -716,6 +720,183 @@ class DesktopTest final : public QObject
 {
     Q_OBJECT
   private slots:
+    void naturalScrollMatrix()
+    {
+        const QPoint delta(120, -37);
+        for (auto local : {DesktopOS::macOS, DesktopOS::windows, DesktopOS::android})
+            for (auto peer : {DesktopOS::macOS, DesktopOS::windows, DesktopOS::android})
+                for (bool inverted : {false, true})
+                    for (bool touch : {false, true})
+                        for (bool enabled : {false, true}) {
+                            const bool flip = peer == DesktopOS::macOS &&
+                                ((local == DesktopOS::macOS && inverted != enabled) ||
+                                 (local == DesktopOS::windows && (touch || inverted) != enabled));
+                            QCOMPARE(adjustWheelDelta(delta, inverted, touch, local, peer, enabled), flip ? -delta : delta);
+                        }
+    }
+
+    void naturalScrollControls()
+    {
+        // 隔离持久化设置，验证全局开关不受 Windows 会话影响。
+        QSettings settings;
+        const QString key = "viewer/naturalScroll";
+        const auto old = settings.value(key);
+        const auto restore = qScopeGuard([&] {
+            if (old.isValid())
+                settings.setValue(key, old);
+            else
+                settings.remove(key);
+        });
+        settings.remove(key);
+        Node node;
+        Discovery discovery(node.probe, {}, QStringLiteral("本机"));
+        QWidget window;
+        QMenu menu;
+        DesktopControls controls(node.session, discovery, &menu, &window);
+        auto *action = controls.findChild<QAction *>("naturalScrollDirection");
+        QVERIFY(action && action->isChecked());
+        DesktopViewer viewer(nullptr, true, false, {}, nullptr, nullptr, action);
+        auto *sw = viewer.findChild<QCheckBox *>("naturalScrollSwitch");
+        QVERIFY(sw);
+        viewer.setPeerOS(DesktopOS::windows);
+        QVERIFY(!sw->isEnabled() && action->isEnabled());
+        action->trigger();
+        QVERIFY(!settings.value(key, true).toBool());
+        QVERIFY(!sw->isEnabled() && !viewer.inputSurface()->naturalScroll());
+        viewer.setPeerOS(DesktopOS::macOS);
+        QVERIFY(sw->isEnabled());
+        sw->click();
+        QVERIFY(action->isChecked() && viewer.inputSurface()->naturalScroll());
+        DesktopViewer readonly(nullptr, false, false, {}, nullptr, nullptr, action);
+        QVERIFY(readonly.findChild<QCheckBox *>("naturalScrollSwitch")->isHidden());
+
+        InputWindow surface(true);
+        surface.resize(200, 200);
+        surface.setPictureSize({200, 200});
+        surface.presented();
+        QFocusEvent focus(QEvent::FocusIn);
+        QApplication::sendEvent(&surface, &focus);
+        QList<InputEvent> events;
+        connect(&surface, &InputWindow::input, &surface, [&](const InputEvent &event) { events.append(event); });
+        for (auto peer : {DesktopOS::macOS, DesktopOS::windows}) {
+            surface.setPeerOS(peer);
+            QWheelEvent wheel({50, 50}, {50, 50}, {40000, -120}, {}, Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            QApplication::sendEvent(&surface, &wheel);
+            QVERIFY(!events.isEmpty());
+            QCOMPARE(events.last().dx, peer == DesktopOS::macOS ? -32767 : 32767);
+            QCOMPARE(events.last().dy, peer == DesktopOS::macOS ? 120 : -120);
+            events.clear();
+        }
+    }
+
+    void lanTakeover_data()
+    {
+        QTest::addColumn<bool>("viewing");
+        QTest::addColumn<bool>("password");
+        QTest::newRow("sharing") << false << false;
+        QTest::newRow("viewing") << true << false;
+        QTest::newRow("password") << false << true;
+    }
+
+    void lanTakeover()
+    {
+        QFETCH(bool, viewing);
+        QFETCH(bool, password);
+        Node a, b, c;
+        a.trust(b);
+        b.trust(a);
+        c.trust(b);
+        if (password) {
+            b.session.setAccountPeerResolver([&](const QByteArray &key) -> std::optional<QString> {
+                if (key == c.store.publicKey())
+                    return QStringLiteral("新设备");
+                return {};
+            });
+            b.session.setAccountAccessPolicy([] { return QStringLiteral("fixed_password"); },
+                [](const QString &, const QString &secret) { return secret == "123456"; });
+        } else {
+            b.trust(c);
+        }
+        auto &host = viewing ? a : b;
+        auto &viewer = viewing ? b : a;
+        auto target = host.target(true);
+        target.stopReason = true;
+        QVERIFY(DesktopTransportTest::startViewer(viewer, host, target, 23, false));
+        QTRY_COMPARE(host.session.state(), DesktopSession::Requested);
+        host.session.accept();
+        QTRY_COMPARE(viewer.session.state(), DesktopSession::Viewing);
+        auto peer = b.target(true);
+        peer.stopReason = true;
+        QSignalSpy busy(&c.session, &DesktopSession::peerBusy);
+        QSignalSpy taken(&a.session, &DesktopSession::preempted);
+        bool interrupted = false;
+        connect(&a.session, &DesktopSession::changed, &a.session, [&] {
+            interrupted |= a.session.state() == DesktopSession::Interrupted;
+        });
+        QSignalSpy auth(&c.session, &DesktopSession::accessPasswordRequired);
+        QSignalSpy fallback(&c.session, &DesktopSession::localUnreachable);
+        QVERIFY(DesktopTransportTest::startViewer(c, b, peer, 23, true, false, false, true));
+        QTRY_COMPARE(busy.size(), 1);
+        QCOMPARE(busy.first()[2].toString(), QStringLiteral("Peer"));
+        QVERIFY(fallback.isEmpty());
+        QCOMPARE(c.session.state(), DesktopSession::Idle);
+        QCOMPARE(viewer.session.state(), DesktopSession::Viewing);
+        QCOMPARE(host.session.state(), DesktopSession::Sharing);
+        QVERIFY(DesktopTransportTest::startViewer(c, b, peer, 23, true, false, true));
+        if (password) {
+            QTRY_COMPARE(auth.size(), 1);
+            // 前四次重试必须携带原验证模式，第五次仅结束候选连接。
+            QSignalSpy frames(DesktopTransportTest::control(c.session), &TrustedChannel::message);
+            for (int attempt = 1; attempt <= 4; ++attempt) {
+                c.session.submitAccessPassword("wrong");
+                QTRY_COMPARE(auth.size(), attempt + 1);
+                QCOMPARE(auth.last().at(2).toString(), QStringLiteral("fixed_password"));
+                QVERIFY(auth.last().last().toBool());
+                // 等待期间可能穿插心跳，只统计本轮验证错误帧。
+                QCOMPARE(std::count_if(frames.cbegin(), frames.cend(), [](const auto &frame) {
+                    return frame.first().toByteArray() == "auth/err:fixed_password";
+                }), attempt);
+                QCOMPARE(a.session.state(), DesktopSession::Viewing);
+                QVERIFY(taken.isEmpty());
+            }
+            c.session.submitAccessPassword("wrong");
+            QTRY_COMPARE(c.session.state(), DesktopSession::Idle);
+            QCOMPARE(frames.last().first().toByteArray(), QByteArray("X访问密码错误次数过多，连接已断开。"));
+            QCOMPARE(auth.size(), 5);
+            QCOMPARE(a.session.state(), DesktopSession::Viewing);
+            QCOMPARE(b.session.state(), DesktopSession::Sharing);
+            QVERIFY(taken.isEmpty());
+
+            // 新请求验证通过后直接进入媒体协商，无需额外的验密成功帧。
+            auth.clear();
+            QVERIFY(DesktopTransportTest::startViewer(c, b, peer, 23, true, false, true));
+            QTRY_COMPARE(auth.size(), 1);
+            QVERIFY(!auth.first().last().toBool());
+            c.session.submitAccessPassword("123456");
+        } else {
+            QTRY_COMPARE(b.session.state(), DesktopSession::Requested);
+            b.session.accept();
+        }
+        QTRY_COMPARE(taken.size(), 1);
+        QVERIFY(taken.first().first().toString().contains("强制接管"));
+        QCOMPARE(a.session.state(), DesktopSession::Idle);
+        QVERIFY(!interrupted);
+        QTRY_COMPARE(c.session.state(), DesktopSession::Viewing);
+        QCOMPARE(b.session.peerKey(), c.store.publicKey());
+        if (password) {
+            // 空白名称必须使用匿名提示，主控端仍应识别为接管。
+            QSignalSpy anonymous(&c.session, &DesktopSession::preempted);
+            b.session.stopForTakeover(QStringLiteral("  "));
+            QTRY_COMPARE(anonymous.size(), 1);
+            QCOMPARE(anonymous.first().first().toString(), QStringLiteral("当前连接已被其他设备强制接管并断开。"));
+            QCOMPARE(c.session.state(), DesktopSession::Idle);
+        } else {
+            c.session.stop();
+        }
+        QTRY_COMPARE(b.session.state(), DesktopSession::Idle);
+    }
+
     void heartbeatTimeout_data()
     {
         QTest::addColumn<bool>("interactive");

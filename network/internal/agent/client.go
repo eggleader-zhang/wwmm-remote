@@ -16,11 +16,14 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	p "github.com/eggleader-zhang/wwmm-remote/network/internal/protocol"
 )
+
+const pendingInviteTimeout = 12 * time.Second
 
 type signal struct {
 	source *websocket.Conn
@@ -51,6 +54,10 @@ type Client struct {
 	localFilter                func(net.IP) bool
 	allowLocal                 bool // 仅由同包的离线测试设置，进程命令不提供绕过地址检查的选项。
 	stun                       string
+
+	// 抢占邀请只由主事件循环维护，宿主停止旧会话后才能放行。
+	pendingInvite         *p.Message
+	pendingInviteDeadline time.Time
 
 	// 以下连接状态供中继等后台协程安全读取，避免与主事件循环写配置产生数据竞争。
 	stateMu      sync.RWMutex
@@ -188,6 +195,9 @@ func (a *Client) Run(ctx context.Context) {
 	}
 }
 func (a *Client) tick(now time.Time) {
+	if a.pendingInvite != nil && !now.Before(a.pendingInviteDeadline) {
+		a.rejectPending("")
+	}
 	if c := a.current.Load(); c != nil && !c.lostAt.IsZero() {
 		if now.After(c.lostAt) {
 			a.finish("transport", true)
@@ -311,14 +321,39 @@ func (a *Client) command(m Command) {
 	case "dial":
 		a.dial(m)
 	case "allow":
+		if a.current.Load() == nil && a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
+			inv := *a.pendingInvite
+			// 等待期间接收策略或账号设备目录可能已更新。
+			if !a.canReceive(inv) || !time.Now().Before(a.pendingInviteDeadline) {
+				a.rejectPending("")
+				return
+			}
+			a.clearPending()
+			a.newCall(inv, true, inv.From, inv.Key)
+		}
 		if c := a.current.Load(); c != nil && c.host && c.invite.SID == m.SID && c.ready.Op == "" {
 			a.answer(c)
 		}
+	case "deny":
+		reason := cleanSignalText(m.Reason)
+		if a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
+			a.rejectPending(reason)
+		} else if c := a.current.Load(); c != nil && c.host && c.invite.SID == m.SID && c.ready.Op == "" {
+			a.current.Store(nil)
+			a.deny(c.invite, reason)
+			a.endCall(c, "closed", "")
+		}
 	case "stop":
+		if m.SID != "" && a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
+			a.rejectPending("")
+			return
+		}
 		if c := a.current.Load(); c != nil && c.invite.SID == m.SID {
 			reason := "closed"
 			if m.TransportLost {
 				reason = "transport"
+			} else if m.Reason == "preempted" {
+				reason = "preempted"
 			}
 			a.finish(reason, true)
 		}
@@ -412,6 +447,7 @@ func (a *Client) closeWS() {
 
 // shutdown 处理显式 disconnect 命令：结束呼叫、关闭连接并回到空闲态，可重复调用。
 func (a *Client) shutdown() {
+	a.rejectPending("")
 	if a.current.Load() != nil {
 		a.finish("closed", true)
 	}
@@ -597,6 +633,7 @@ func (a *Client) connect() {
 	}()
 }
 func (a *Client) disconnect(err error) {
+	a.clearPending()
 	a.closeWS()
 	if c := a.current.Load(); c != nil && !c.active {
 		a.finish("offline", false)
@@ -692,10 +729,15 @@ func (a *Client) handle(e p.Envelope) {
 	case "pong":
 		return
 	case "revoked":
+		a.clearPending()
 		a.finish("revoked", false)
 		a.io.Notify(Event{Op: "error", Message: "revoked"})
 		return
 	case "unavailable", "reserved", "withdrawn":
+		if m.Op != "reserved" && a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
+			a.clearPending()
+			return
+		}
 		if c := a.current.Load(); c != nil && c.invite.SID == m.SID {
 			if m.Op == "withdrawn" || m.Op == "unavailable" {
 				a.finish(m.Op, false)
@@ -728,9 +770,14 @@ func (a *Client) handle(e p.Envelope) {
 	}
 	switch m.Op {
 	case "stop", "deny":
-		if m.Body == "transport" {
-			a.finish("transport", false)
-		} else {
+		switch {
+		case m.Body == "busy":
+			a.finish("busy", false)
+		case strings.HasPrefix(m.Body, "busy:"):
+			a.finishWithHolder("busy", cleanSignalText(strings.TrimPrefix(m.Body, "busy:")), false)
+		case m.Body == "preempted", m.Body == "transport":
+			a.finish(m.Body, false)
+		default:
 			a.finish("closed", false)
 		}
 	case "ready":
@@ -746,6 +793,9 @@ func (a *Client) handle(e p.Envelope) {
 	}
 }
 func (a *Client) finish(reason string, notify bool) {
+	a.finishWithHolder(reason, "", notify)
+}
+func (a *Client) finishWithHolder(reason, holder string, notify bool) {
 	c := a.current.Swap(nil)
 	if c == nil {
 		return
@@ -753,12 +803,15 @@ func (a *Client) finish(reason string, notify bool) {
 	if notify {
 		a.send(c.message("stop", reason))
 	}
+	a.endCall(c, reason, holder)
+}
+func (a *Client) endCall(c *call, reason, holder string) {
 	c.cancel()
 	if c.link != nil {
 		// 结束会话时同步关闭直连资源，确保固定 UDP 端口在上报 ended 前已经释放。
 		c.link.close()
 	}
-	a.io.Notify(Event{Op: "ended", SID: c.invite.SID, Kind: c.invite.Kind, Host: c.host, Message: reason})
+	a.io.Notify(Event{Op: "ended", SID: c.invite.SID, Kind: c.invite.Kind, Host: c.host, Message: reason, Holder: holder})
 }
 func (a *Client) dial(m Command) {
 	fail := func() { a.io.Notify(Event{Op: "ended", SID: m.SID, Message: "unavailable"}) }
@@ -772,12 +825,52 @@ func (a *Client) dial(m Command) {
 		return
 	}
 	v := p.Message{Op: "invite", SID: m.SID, Kind: m.Kind, To: m.ID, Peer: key, Gen: 1, Direct: m.Kind != "pair" && !m.Relay && !a.config.Relay}
+	if m.Force && m.Kind != "pair" {
+		v.Body = "force"
+	}
 	if a.sign(&v) != nil || !a.write(v) {
 		fail()
 		return
 	}
 	a.newCall(v, false, m.ID, key)
 }
+
+// 按完整字符限制签名正文和宿主提示的字节数，非法编码由 range 替换为 U+FFFD。
+func cleanSignalText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > 120 {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (a *Client) deny(inv p.Message, reason string) {
+	a.send(p.Message{Op: "deny", SID: inv.SID, To: inv.From, Kind: inv.Kind, Peer: inv.Key, Body: reason})
+}
+
+func (a *Client) clearPending() {
+	a.pendingInvite = nil
+	a.pendingInviteDeadline = time.Time{}
+}
+
+func (a *Client) rejectPending(reason string) {
+	if inv := a.pendingInvite; inv != nil {
+		a.clearPending()
+		a.deny(*inv, reason)
+	}
+}
+
+func (a *Client) canReceive(m p.Message) bool {
+	allowed := m.Kind == "pair" && !m.Direct || m.Kind != "pair" && bytes.Equal(a.config.Peers[m.From], m.Key) && bytes.Equal(m.Peer, a.config.Key)
+	return allowed && a.config.Receive
+}
+
 func (a *Client) incoming(m p.Message) {
 	if !p.ValidKind(m.Kind) || m.Gen != 1 {
 		return
@@ -786,13 +879,32 @@ func (a *Client) incoming(m p.Message) {
 		return
 	}
 	a.seen[m.SID] = time.Now().Add(time.Minute)
-	allowed := m.Kind == "pair" && !m.Direct || m.Kind != "pair" && bytes.Equal(a.config.Peers[m.From], m.Key) && bytes.Equal(m.Peer, a.config.Key)
-	if !allowed || !a.config.Receive || a.current.Load() != nil {
-		a.send(p.Message{Op: "deny", SID: m.SID, To: m.From, Kind: m.Kind, Peer: m.Key})
+	if !a.canReceive(m) {
+		a.deny(m, "")
 		return
 	}
-	a.newCall(m, true, m.From, m.Key)
-	a.io.Notify(Event{Op: "invite", SID: m.SID, ID: m.From, Kind: m.Kind, Host: true, Key: m.Key, Platform: m.Platform})
+	force := m.Body == "force"
+	if c := a.current.Load(); c != nil {
+		if c.invite.Kind == "pair" || m.Kind == "pair" {
+			a.deny(m, "")
+			return
+		}
+		if !force {
+			a.deny(m, "busy")
+			return
+		}
+		// 拒绝旧邀请时写入失败会断开信令，此时不能再挂起新邀请。
+		ws := a.ws
+		a.rejectPending("")
+		if a.ws != ws {
+			return
+		}
+		a.pendingInvite = &m
+		a.pendingInviteDeadline = time.Now().Add(pendingInviteTimeout)
+	} else {
+		a.newCall(m, true, m.From, m.Key)
+	}
+	a.io.Notify(Event{Op: "invite", SID: m.SID, ID: m.From, Kind: m.Kind, Host: true, Key: m.Key, Platform: m.Platform, Force: force})
 }
 func (a *Client) answer(c *call) {
 	m := c.message("ready", c.invite.Hash())

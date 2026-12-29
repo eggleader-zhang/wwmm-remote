@@ -22,6 +22,9 @@ type Command struct {
 	Receive, Relay, Open, TransportLost bool
 	Peers                               map[string][]byte
 
+	Force  bool   `json:"Force,omitempty"`
+	Reason string `json:"Reason,omitempty"`
+
 	// 账号与云端命令字段；沿用既有管道的首字母大写 JSON 命名风格并省略空值。
 	ReqID        string `json:"ReqID,omitempty"`
 	Email        string `json:"Email,omitempty"`
@@ -47,6 +50,9 @@ type Event struct {
 	Key, Digest                            []byte
 	Platform                               int
 	Host, Online                           bool
+
+	Force  bool   `json:"Force,omitempty"`
+	Holder string `json:"Holder,omitempty"`
 
 	// 账号响应字段；旧事件不携带这些字段，避免向旧客户端输出多余噪音。
 	ReqID string          `json:"ReqID,omitempty"`

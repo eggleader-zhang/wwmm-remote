@@ -1757,10 +1757,14 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(internet_, &InternetAccess::accountSessionExpired, this, &DevicesPanel::showStatus);
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, refreshAccountUi);
     refreshAccountUi();
-    connect(desktop_, &DesktopSession::localUnreachable, this, [this](const QByteArray &key, bool control) {
+    connect(desktop_, &DesktopSession::peerBusy, this, &DevicesPanel::promptForceTakeover);
+    connect(internet_, &InternetAccess::peerBusy, this, &DevicesPanel::promptForceTakeover);
+    connect(desktop_, &DesktopSession::preempted, this, &DevicesPanel::showPreempted);
+    connect(internet_, &InternetAccess::preempted, this, &DevicesPanel::showPreempted);
+    connect(desktop_, &DesktopSession::localUnreachable, this, [this](const QByteArray &key, bool control, bool force) {
         // 局域网超时后统一交给 InternetAccess 判断旧公网绑定或账号设备路径。
         if (!asleep_ && canStartConnection())
-            internet_->dial(key, control);
+            internet_->dial(key, control, false, force);
     });
     connect(&probe, &LanProbe::scopeChanged, this, schedule);
     connect(&probe, &LanProbe::networkRefreshed, this, schedule);
@@ -2702,9 +2706,51 @@ void DevicesPanel::connectSelectedDevice(bool explicitRequest)
         requestDesktop(connection == DeviceConnection::Control);
 }
 
-void DevicesPanel::requestDesktop(bool control)
+void DevicesPanel::promptForceTakeover(const QByteArray &key, const QString &peerName, const QString &holder,
+                                      bool control)
 {
-    const auto key = selectedKey();
+    pendingPeer_.clear();
+    autoDial_.stop();
+    if (findChild<UnifiedDialog *>("forceTakeoverDialog"))
+        return;
+    auto *dialog = new UnifiedDialog(this, UnifiedDialog::Width::Standard, tr("设备已被连接"));
+    dialog->setObjectName("forceTakeoverDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    const auto subtitle = holder.isEmpty() ? tr("「%1」当前已与其他设备保持连接").arg(peerName)
+                                           : tr("「%1」当前正与「%2」保持连接").arg(peerName, holder);
+    dialog->setHeader(UnifiedDialog::Icon::Warning, tr("目标设备已被连接"), subtitle, tr("占用中"));
+    auto *body = UnifiedDialog::makeLabel(dialog,
+        tr("若继续强制连接，将会立即断开对方当前的远程会话。对方会收到「已被其他设备强制接管」的提示，且不会自动重连。"));
+    body->setWordWrap(true);
+    dialog->addCard()->addWidget(body);
+    auto *cancel = dialog->addFooterButton(tr("取消"), ButtonRole::Secondary);
+    auto *confirm = dialog->addFooterButton(tr("强制连接"), ButtonRole::Danger);
+    confirm->setObjectName("confirmForceTakeoverButton");
+    connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(confirm, &QPushButton::clicked, dialog, &QDialog::accept);
+    // 弹窗期间列表可能刷新，确认只针对原设备。
+    connect(dialog, &QDialog::accepted, this, [this, key, control] { requestDesktop(control, true, key); });
+    dialog->open();
+}
+
+void DevicesPanel::showPreempted(const QString &message)
+{
+    pendingPeer_.clear();
+    autoDial_.stop();
+    showStatus(message);
+    if (!isVisible() || findChild<UnifiedDialog *>("preemptedDialog"))
+        return;
+    auto *dialog = new UnifiedDialog(this, UnifiedDialog::Width::Compact, tr("连接已结束"));
+    dialog->setObjectName("preemptedDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setHeader(UnifiedDialog::Icon::Warning, tr("连接已被接管"), message);
+    connect(dialog->addFooterButton(tr("知道了"), ButtonRole::Primary), &QPushButton::clicked, dialog, &QDialog::accept);
+    dialog->open();
+}
+
+void DevicesPanel::requestDesktop(bool control, bool force, const QByteArray &explicitKey)
+{
+    const auto key = explicitKey.isEmpty() ? selectedKey() : explicitKey;
     const auto &persisted = store_.peers().persisted();
     const bool accountPeer = internet_->isAccountPeer(key);
     if (!canStartConnection() || key == repairKey_ || (!persisted.contains(key) && !accountPeer))
@@ -2720,13 +2766,13 @@ void DevicesPanel::requestDesktop(bool control)
     if (peer != online.cend()) {
         const auto target = *peer;
         // 局域网与账号同机融合条目优先直连，超时后由 localUnreachable 回退公网拨号。
-        desktop_->view(target, control, legacyWan || accountPeer);
+        desktop_->view(target, control, legacyWan || accountPeer, force);
     } else if (const auto saved = reachableEndpoint(key)) {
-        desktop_->viewEndpoint(key, *saved, control, legacyWan || accountConnectable);
+        desktop_->viewEndpoint(key, *saved, control, legacyWan || accountConnectable, force);
     } else if (accountPeer && accountDev && accountDev->online && !accountDev->receiving) {
         showStatus(tr("对方已关闭「允许同账号控制本机」，当前仅主控。"));
     } else if (accountConnectable || legacyWan) {
-        if (!internet_->dial(key, control))
+        if (!internet_->dial(key, control, false, force))
             showStatus(tr("设备暂不可用。"));
     } else {
         showStatus(tr("设备已离线。请在对方电脑上打开 WWMM Remote。"));

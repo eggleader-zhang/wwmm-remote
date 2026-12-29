@@ -3,6 +3,15 @@ package com.wwmm.remote.ui.input
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/**
+ * 根据「按照自然滚动方向」开关解析最终发送给远端的滚轮增量。
+ * 手机端三处滚动入口传入的原始增量沿用传统取反符号（手指上滑对应 dy > 0），
+ * 开启自然滚动后将其翻转为与手指滑动同向（手指上滑 dy < 0，远端内容跟随手指上移，
+ * 对齐 iPhone 与 macOS 触控板习惯，且对 macOS / Windows 被控端均生效）。
+ */
+fun resolveScrollDelta(dx: Int, dy: Int, naturalScroll: Boolean): Pair<Int, Int> =
+    if (naturalScroll) -dx to -dy else dx to dy
+
 /** 协议归一化指针坐标（16 位无符号定点数 0..65535）。 */
 data class NormalizedPoint(val x: Int, val y: Int) {
     companion object {

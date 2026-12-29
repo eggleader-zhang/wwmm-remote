@@ -62,7 +62,7 @@ class InternetAccess final : public QObject {
     void offer();
     void cancelPair();
     void pair(const QString &peerId, const QString &code);
-    bool dial(const QByteArray &key, bool control, bool relay = false);
+    bool dial(const QByteArray &key, bool control, bool relay = false, bool force = false);
     static QString formatId(const QString &id);
     static QString digits(QString input);
     static QString origin(const QString &server);
@@ -109,6 +109,8 @@ class InternetAccess final : public QObject {
   signals:
     void changed();
     void notice(const QString &message);
+    void peerBusy(const QByteArray &peerKey, const QString &peerName, const QString &currentHolder, bool control);
+    void preempted(const QString &message);
     void pairFinished(bool success, const QString &message);
     void accountActionFinished(const QString &action, bool ok, const QString &code, const QString &message);
     void accountSessionExpired(const QString &message);
@@ -130,7 +132,7 @@ class InternetAccess final : public QObject {
     void receive();
     bool send(const QJsonObject &command);
     bool write(quint8 type, const QByteArray &body);
-    void stopCall(bool notify, bool lost = false);
+    void stopCall(bool notify, bool lost = false, bool takeover = false);
     void waitForRelayRecovery(const QByteArray &sid, int attempt = 0);
     void startPair(SessionTransport *t);
     void completePair(bool ok, const QString &text);
