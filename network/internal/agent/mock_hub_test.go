@@ -278,6 +278,8 @@ func (s *mockHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authRefresh(w, r)
 	case "/v1/auth/logout":
 		s.authLogout(w, r)
+	case "/v1/auth/account":
+		s.authAccount(w, r)
 	case "/v1/auth/me":
 		s.authMe(w, r)
 	case "/v1/devices":
@@ -1002,7 +1004,7 @@ func (s *mockHub) bindAccountDeviceLocked(userID string, proof p.Message, name s
 		pub:             append([]byte(nil), proof.Key...),
 		name:            name,
 		os:              os,
-		receiving:       true,
+		receiving:       os != 4,
 		requirePassword: false,
 		accessMode:      p.AccessDirect,
 		createdAt:       now,
@@ -1222,7 +1224,7 @@ func (s *mockHub) authRegister(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_name", "设备名长度需为 1~64 个字符")
 		return
 	}
-	if req.Device.OS != 1 && req.Device.OS != 2 && req.Device.OS != 3 {
+	if req.Device.OS < 1 || req.Device.OS > 4 {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}
@@ -1286,7 +1288,7 @@ func (s *mockHub) authLogin(w http.ResponseWriter, r *http.Request) {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_name", "设备名长度需为 1~64 个字符")
 		return
 	}
-	if req.Device.OS != 1 && req.Device.OS != 2 && req.Device.OS != 3 {
+	if req.Device.OS < 1 || req.Device.OS > 4 {
 		mockWriteError(w, http.StatusBadRequest, "invalid_device_os", "设备系统类型无效")
 		return
 	}
@@ -1430,6 +1432,59 @@ func (s *mockHub) authLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.revoked = true
 	s.kickLocked(func(c *mockClient) bool { return c.account && c.sessionID == sess.id })
+	s.mu.Unlock()
+	mockWriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *mockHub) authAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		mockWriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持的请求方法")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if !mockDecodeJSON(w, r, 8192, &req) {
+		return
+	}
+	s.mu.Lock()
+	_, user, _, status, code, msg := s.accountForRequestLocked(r)
+	if status != 0 {
+		s.mu.Unlock()
+		mockWriteError(w, status, code, msg)
+		return
+	}
+	if req.Password == "" {
+		s.mu.Unlock()
+		mockWriteError(w, http.StatusBadRequest, "invalid_request", "请输入当前账号密码")
+		return
+	}
+	if user.password != req.Password {
+		s.mu.Unlock()
+		mockWriteError(w, http.StatusForbidden, "invalid_password", "当前密码不正确")
+		return
+	}
+	for id, dev := range s.accountDevices {
+		if dev.userID == user.id {
+			delete(s.accountByPub, string(dev.pub))
+			delete(s.accountDevices, id)
+		}
+	}
+	for sid, sess := range s.sessions {
+		if sess.userID == user.id {
+			delete(s.accessTokens, sess.accessToken)
+			delete(s.refreshTokens, sess.refreshToken)
+			delete(s.sessions, sid)
+		}
+	}
+	for key := range s.emailCodes {
+		if strings.HasPrefix(key, user.email+"|") {
+			delete(s.emailCodes, key)
+		}
+	}
+	s.kickLocked(func(c *mockClient) bool { return c.account && c.userID == user.id })
+	delete(s.usersByEmail, user.email)
+	delete(s.users, user.id)
 	s.mu.Unlock()
 	mockWriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -720,7 +720,7 @@ bool DesktopSession::attachInternet(SessionTransport *transport)
     const auto &info = transport->info();
     if (info.sessionId != route_.sessionId || info.peerKey != selected_ || info.control != interactive_ ||
         info.host != host_ || info.peerId != route_.peerId || info.service != route_.service ||
-        (info.platform < int(DesktopOS::macOS) || info.platform > int(DesktopOS::android)) ||
+        (info.platform < int(DesktopOS::macOS) || info.platform > int(DesktopOS::ios)) ||
         info.binding.size() != 32 ||
         (!info.isDirect() && info.route != ConnectionRoute::Relay))
         return false;
@@ -1150,11 +1150,11 @@ void DesktopSession::handleFrame(const QByteArray &data, bool verified)
     const bool rttOffer = frameRateOffer || (cursorOptions && data[baseSize] == 17);
     const bool cursorOffer = rttOffer || (cursorOptions && data[baseSize] == 16);
     const bool v15 = modern && data.size() == baseSize + 1 && data.back() == 15;
-    // macOS 共享端遇到 Android 主控端时同样启用 Mac 键位映射协议。
+    // macOS 共享端遇到 Android 或 iOS 主控端时同样启用 Mac 键位映射协议。
     const bool macKeysOffer = (cursorOffer || v15) && controlOffer &&
         ((host_ && platform_ == DesktopOS::macOS &&
           (quint8(data[osOffset]) == quint8(DesktopOS::windows) ||
-           quint8(data[osOffset]) == quint8(DesktopOS::android))) ||
+           isMobileControllerOS(DesktopOS(quint8(data[osOffset]))))) ||
          (!host_ && platform_ == DesktopOS::windows && quint8(data[osOffset]) == quint8(DesktopOS::macOS)));
     const bool adaptiveOffer = cursorOffer || macKeysOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 14);
     const bool richOffer = adaptiveOffer || (modern && data.size() == baseSize + 1 && quint8(data.back()) == 13);
@@ -1165,7 +1165,7 @@ void DesktopSession::handleFrame(const QByteArray &data, bool verified)
                                    !validFrameRate(requestedFps))) ||
         (controlOffer && quint8(data[osOffset]) != quint8(DesktopOS::macOS) &&
          quint8(data[osOffset]) != quint8(DesktopOS::windows) &&
-         quint8(data[osOffset]) != quint8(DesktopOS::android)))
+         !isMobileControllerOS(DesktopOS(quint8(data[osOffset])))))
         return stop(tr("对方发送了无效的桌面消息。"));
     if (!isTrustedPeer(selected_))
         return stop(tr("设备信任已撤销。"));

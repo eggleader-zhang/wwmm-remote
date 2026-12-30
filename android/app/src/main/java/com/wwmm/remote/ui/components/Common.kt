@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -132,7 +133,7 @@ fun StatusDot(online: Boolean, size: Dp = 9.dp, modifier: Modifier = Modifier) {
     )
 }
 
-/** 设备系统图标（macOS / Windows / Android / 未知）。 */
+/** 设备系统图标（macOS / Windows / Android / iOS / 未知）。 */
 @Composable
 fun OsIcon(
     os: String?,
@@ -146,6 +147,7 @@ fun OsIcon(
         DesktopOs.name(DesktopOs.MACOS) -> Icons.Filled.LaptopMac
         DesktopOs.name(DesktopOs.WINDOWS) -> Icons.Filled.DesktopWindows
         DesktopOs.name(DesktopOs.ANDROID) -> Icons.Filled.PhoneAndroid
+        DesktopOs.name(DesktopOs.IOS) -> Icons.Filled.PhoneIphone
         else -> Icons.Filled.Computer
     }
     Box(

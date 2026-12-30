@@ -244,6 +244,7 @@ class DeviceRepositoryTest {
     @Test
     fun filtersAndroidControllerOnlyAccountDevicesFromMergedList() {
         val androidKey = key(60)
+        val iosKey = key(62)
         val macKey = key(61)
         val merged = DeviceRepository.merge(
             accountDevices = listOf(
@@ -255,6 +256,13 @@ class DeviceRepositoryTest {
                     os = DesktopOs.ANDROID
                 ),
                 account(
+                    "000000000062",
+                    iosKey,
+                    "iPhone Duo",
+                    online = true,
+                    os = DesktopOs.IOS
+                ),
+                account(
                     "000000000061",
                     macKey,
                     "Office Mac",
@@ -264,9 +272,10 @@ class DeviceRepositoryTest {
             ),
             selfPublicKeyHex = key(0).toHexLower()
         )
-        // Android 仅做主控端，不应出现在首页可控设备列表中。
+        // Android 与 iOS 仅做主控端，不应出现在首页可控设备列表中。
         assertEquals(1, merged.size)
         assertEquals(macKey.toHexLower(), merged.single().publicKeyHex)
         assertFalse(merged.any { it.os == DesktopOs.name(DesktopOs.ANDROID) })
+        assertFalse(merged.any { it.os == DesktopOs.name(DesktopOs.IOS) })
     }
 }

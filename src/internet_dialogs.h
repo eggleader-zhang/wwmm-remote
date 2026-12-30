@@ -23,5 +23,6 @@ std::optional<DesktopControls::AccessPasswordResult> promptAccountAccessPassword
     const QByteArray &peerKey, const QString &peerName, const QString &mode,
     bool retryAfterError, QWidget *parent);
 void openAccountDevicesDialog(QWidget *parent, InternetAccess &access);
+void openAccountDeleteDialog(QWidget *parent, InternetAccess &access);
 void openAccountMenu(QWidget *anchor, InternetAccess &access);
 } // namespace wwmm

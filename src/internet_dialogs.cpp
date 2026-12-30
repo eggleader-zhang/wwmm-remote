@@ -1780,11 +1780,15 @@ private:
 
         const bool windows = device.os == DesktopOS::windows;
         const bool android = device.os == DesktopOS::android;
-        const QString osBadgeText = android ? QStringLiteral("Android")
-                                            : windows ? QStringLiteral("Windows") : QStringLiteral("macOS");
-        const QString osBadgeAccessible = android ? tr("Android 设备")
-                                                  : windows ? tr("Windows 设备") : tr("macOS 设备");
-        // Android 仅作为主控端出现在账号设备目录中，使用绿色成功徽标区分。
+        const bool ios = device.os == DesktopOS::ios;
+        const bool controllerOnly = isMobileControllerOS(device.os);
+        const QString osBadgeText = ios ? QStringLiteral("iOS")
+                                        : android ? QStringLiteral("Android")
+                                        : windows ? QStringLiteral("Windows") : QStringLiteral("macOS");
+        const QString osBadgeAccessible = ios ? tr("iOS 设备")
+                                              : android ? tr("Android 设备")
+                                              : windows ? tr("Windows 设备") : tr("macOS 设备");
+        // Android 使用绿色成功徽标区分，iOS 使用蓝色信息徽标与桌面/Android 区分。
         auto *osBadge = Dialog::makeBadge(card, osBadgeText,
                                           android ? Tone::Success : Tone::Info);
         osBadge->setObjectName("accountDeviceOsBadge");
@@ -1821,8 +1825,8 @@ private:
         auto *statusBadge = Dialog::makeBadge(card, statusText, statusTone);
         statusBadge->setObjectName("accountDeviceStatusBadge");
         badges->addWidget(statusBadge);
-        // 手机主控端不接收远程桌面，因此不再展示无意义的被控密码模式。
-        auto *modeBadge = Dialog::makeBadge(card, android ? tr("仅主控") : shortModeText(device.accessMode),
+        // 移动主控端不接收远程桌面，因此不再展示无意义的被控密码模式。
+        auto *modeBadge = Dialog::makeBadge(card, controllerOnly ? tr("仅主控") : shortModeText(device.accessMode),
                                             Tone::Info);
         modeBadge->setObjectName("accountDeviceAccessModeBadge");
         badges->addWidget(modeBadge);
@@ -2659,6 +2663,161 @@ void openAccountDevicesDialog(QWidget *parent, InternetAccess &access)
     dialog->show();
     dialog->raise();
     dialog->activateWindow();
+}
+
+// 永久注销账号二次确认弹窗，对齐 Penpot「桌面 · 09 永久注销账号确认弹窗」。
+void openAccountDeleteDialog(QWidget *parent, InternetAccess &access)
+{
+    static QPointer<Dialog> current;
+    if (current) {
+        if (current->isVisible()) {
+            current->show();
+            current->raise();
+            current->activateWindow();
+            return;
+        }
+        current->deleteLater();
+        current = nullptr;
+    }
+    const auto email = access.accountEmail().trimmed();
+    const int deviceCount = int(access.allAccountDevices().size());
+    auto *dialog = new Dialog(parent, Dialog::Width::Standard, QObject::tr("永久注销账号"));
+    current = dialog;
+    dialog->setObjectName("deleteAccountDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setHeader(Dialog::Icon::Warning, QObject::tr("确认永久注销账号？"),
+                      QObject::tr("此操作不可恢复，请谨慎确认"));
+
+    // 风险提示卡：通过 addCard 构建并按当前浅/深色主题着色。
+    auto *riskLayout = dialog->addCard(QMargins(14, 12, 14, 12), 5);
+    auto *riskSurface = riskLayout->parentWidget();
+    const bool isDarkTheme = dark(dialog);
+    const auto &theme = uiTheme(isDarkTheme);
+    if (auto *frame = qobject_cast<QFrame *>(riskSurface)) {
+        frame->setObjectName("deleteAccountRiskCard");
+        frame->setStyleSheet(QStringLiteral(
+            "QFrame#deleteAccountRiskCard{background:%1;border:1px solid %2;border-radius:8px;}")
+            .arg(QLatin1StringView(theme.dangerFill), QLatin1StringView(theme.dangerSoftBorder)));
+    }
+    const QStringList risks = {
+        email.isEmpty() ? QObject::tr("• 永久删除云端账号及个人资料")
+                        : QObject::tr("• 永久删除云端账号（%1）及资料").arg(email),
+        QObject::tr("• 立即解绑全部 %1 台设备并断开跨网会话").arg(deviceCount),
+        QObject::tr("• 本地保存的局域网配对记录保留，不受影响")
+    };
+    QList<QLabel *> riskLabels;
+    for (const auto &line : risks) {
+        auto *lbl = new QLabel(line, riskSurface);
+        lbl->setWordWrap(true);
+        lbl->setTextFormat(Qt::PlainText);
+        lbl->setStyleSheet(QStringLiteral("color:%1;font-size:12px;background:transparent;")
+                               .arg(QLatin1StringView(theme.danger)));
+        riskLayout->addWidget(lbl);
+        riskLabels.append(lbl);
+    }
+
+    // 二次验证密码输入框 + 内嵌显隐切换按钮。
+    auto *pwdCard = dialog->addCard();
+    auto *surface = pwdCard->parentWidget();
+    auto *pwdLabel = Dialog::makeLabel(surface, QObject::tr("请输入当前账号密码以确认注销"), Text::Secondary);
+    pwdLabel->setWordWrap(true);
+    pwdCard->addWidget(pwdLabel);
+    auto *pwdEdit = Dialog::makeInput(surface);
+    pwdEdit->setObjectName("deleteAccountPasswordEdit");
+    pwdEdit->setAccessibleName(QObject::tr("当前账号密码"));
+    pwdEdit->setEchoMode(QLineEdit::Password);
+    pwdEdit->setPlaceholderText(QObject::tr("请输入当前账号密码"));
+    pwdEdit->setFixedHeight(34);
+    auto *toggle = Dialog::makeInlineButton(pwdEdit, QObject::tr("显示"));
+    toggle->setObjectName("deleteAccountPasswordToggle");
+    toggle->setAccessibleName(QObject::tr("显示密码"));
+    toggle->setCursor(Qt::PointingHandCursor);
+    toggle->setFixedSize(46, 24);
+    auto *pwdInner = new QHBoxLayout(pwdEdit);
+    pwdInner->setContentsMargins(0, 0, 6, 0);
+    pwdInner->addStretch(1);
+    pwdInner->addWidget(toggle);
+    pwdEdit->setTextMargins(0, 0, 50, 0);
+    QObject::connect(toggle, &QPushButton::clicked, pwdEdit, [pwdEdit, toggle] {
+        const bool hidden = pwdEdit->echoMode() == QLineEdit::Password;
+        pwdEdit->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+        toggle->setText(hidden ? QObject::tr("隐藏") : QObject::tr("显示"));
+        toggle->setAccessibleName(hidden ? QObject::tr("隐藏密码") : QObject::tr("显示密码"));
+    });
+    pwdCard->addWidget(pwdEdit);
+
+    auto *errorLabel = new QLabel(surface);
+    errorLabel->setObjectName("deleteAccountErrorLabel");
+    errorLabel->setWordWrap(true);
+    errorLabel->setTextFormat(Qt::PlainText);
+    errorLabel->setStyleSheet(QStringLiteral("color:%1;font-size:12px;background:transparent;")
+                                  .arg(QLatin1StringView(theme.danger)));
+    errorLabel->setVisible(false);
+    pwdCard->addWidget(errorLabel);
+
+    QObject::connect(dialog, &Dialog::themeChanged, dialog, [dialog, riskSurface, riskLabels, errorLabel] {
+        const auto &t = uiTheme(dark(dialog));
+        if (auto *frame = qobject_cast<QFrame *>(riskSurface)) {
+            frame->setStyleSheet(QStringLiteral(
+                "QFrame#deleteAccountRiskCard{background:%1;border:1px solid %2;border-radius:8px;}")
+                .arg(QLatin1StringView(t.dangerFill), QLatin1StringView(t.dangerSoftBorder)));
+        }
+        for (auto *lbl : riskLabels)
+            lbl->setStyleSheet(QStringLiteral("color:%1;font-size:12px;background:transparent;")
+                                   .arg(QLatin1StringView(t.danger)));
+        errorLabel->setStyleSheet(QStringLiteral("color:%1;font-size:12px;background:transparent;")
+                                      .arg(QLatin1StringView(t.danger)));
+    });
+
+    auto *cancel = dialog->addFooterButton(QObject::tr("取消"), Role::Secondary);
+    auto *confirm = dialog->addFooterButton(QObject::tr("确认永久注销"), Role::Danger);
+    confirm->setObjectName("deleteAccountConfirmButton");
+    QObject::connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+
+    auto busy = std::make_shared<bool>(false);
+    auto setBusy = [cancel, confirm, pwdEdit, busy](bool active) {
+        *busy = active;
+        cancel->setEnabled(!active);
+        pwdEdit->setEnabled(!active);
+        confirm->setEnabled(!active);
+        confirm->setText(active ? QObject::tr("注销中…") : QObject::tr("确认永久注销"));
+    };
+
+    QObject::connect(confirm, &QPushButton::clicked, dialog, [pwdEdit, errorLabel, &access, setBusy, busy] {
+        if (*busy)
+            return;
+        const auto password = pwdEdit->text();
+        if (password.isEmpty()) {
+            errorLabel->setText(QObject::tr("请输入当前账号密码"));
+            errorLabel->setVisible(true);
+            pwdEdit->setFocus();
+            return;
+        }
+        errorLabel->setVisible(false);
+        setBusy(true);
+        access.deleteAccount(password);
+    });
+    QObject::connect(pwdEdit, &QLineEdit::returnPressed, confirm, &QPushButton::click);
+    QObject::connect(&access, &InternetAccess::accountActionFinished, dialog,
+                     [dialog, errorLabel, pwdEdit, setBusy](const QString &action, bool ok, const QString &,
+                                                            const QString &message) {
+                         if (action != QStringLiteral("account.deleteAccount"))
+                             return;
+                         if (ok) {
+                             dialog->accept();
+                             return;
+                         }
+                         setBusy(false);
+                         errorLabel->setText(message.isEmpty() ? QObject::tr("注销账号失败，请稍后重试") : message);
+                         errorLabel->setVisible(true);
+                         pwdEdit->setFocus();
+                         pwdEdit->selectAll();
+                     });
+    settleDialogSize(*dialog, 440);
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+    pwdEdit->setFocus();
 }
 
 void openAccountMenu(QWidget *anchor, InternetAccess &access)

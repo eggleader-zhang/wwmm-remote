@@ -689,6 +689,37 @@ QWidget *SettingsDialog::buildAccountPage()
         openAccountDirectPortDialog(this, *panel_.internet_);
     });
     loggedInLayout->addWidget(policyCard);
+
+    // 危险操作区：永久注销账号入口，对齐 Penpot「桌面 · 08 设置中心 · 账号危险区」。
+    accountDangerCard_ = new QFrame(accountLoggedInHost_);
+    accountDangerCard_->setObjectName("settingsAccountDangerCard");
+    accountDangerCard_->setAttribute(Qt::WA_StyledBackground, true);
+    auto *dangerLayout = new QHBoxLayout(accountDangerCard_);
+    dangerLayout->setContentsMargins(14, 12, 14, 12);
+    dangerLayout->setSpacing(12);
+    auto *dangerTextCol = new QVBoxLayout;
+    dangerTextCol->setSpacing(2);
+    accountDangerTitle_ = new QLabel(tr("危险操作 · 永久注销账号"), accountDangerCard_);
+    accountDangerTitle_->setObjectName("settingsAccountDangerTitle");
+    auto dangerFont = accountDangerTitle_->font();
+    dangerFont.setPixelSize(13);
+    dangerFont.setWeight(QFont::DemiBold);
+    accountDangerTitle_->setFont(dangerFont);
+    accountDangerNote_ = new QLabel(tr("永久删除云端账号与设备绑定，本地局域网配对保留。"), accountDangerCard_);
+    accountDangerNote_->setObjectName("settingsAccountDangerNote");
+    accountDangerNote_->setWordWrap(true);
+    dangerTextCol->addWidget(accountDangerTitle_);
+    dangerTextCol->addWidget(accountDangerNote_);
+    dangerLayout->addLayout(dangerTextCol, 1);
+    deleteAccountButton_ = Dialog::makeRoleButton(accountDangerCard_, tr("永久注销账号…"), Role::DangerSoft, 12);
+    deleteAccountButton_->setObjectName("settingsDeleteAccountButton");
+    deleteAccountButton_->setFixedHeight(30);
+    connect(deleteAccountButton_, &QPushButton::clicked, this, [this] {
+        openAccountDeleteDialog(this, *panel_.internet_);
+    });
+    dangerLayout->addWidget(deleteAccountButton_, 0, Qt::AlignVCenter);
+    loggedInLayout->addWidget(accountDangerCard_);
+
     loggedInLayout->addStretch(1);
     layout->addWidget(accountLoggedInHost_);
     layout->addStretch(1);
@@ -1469,6 +1500,19 @@ void SettingsDialog::refreshTheme()
     const auto &theme = uiTheme(dark);
     if (client_)
         client_->setStyleSheet(Dialog::themeStyleSheet(dark) + settingsExtraStyle(theme));
+    if (accountDangerCard_) {
+        accountDangerCard_->setStyleSheet(QStringLiteral(
+            "QFrame#settingsAccountDangerCard{background:%1;border:1px solid %2;border-radius:10px;}")
+            .arg(QLatin1StringView(theme.dangerFill), QLatin1StringView(theme.dangerSoftBorder)));
+    }
+    if (accountDangerTitle_) {
+        accountDangerTitle_->setStyleSheet(QStringLiteral("color:%1;background:transparent;")
+                                               .arg(QLatin1StringView(theme.danger)));
+    }
+    if (accountDangerNote_) {
+        accountDangerNote_->setStyleSheet(QStringLiteral("color:%1;font-size:11px;background:transparent;")
+                                              .arg(dark ? "#E8BBC5" : "#7D3041"));
+    }
     for (auto *widget : findChildren<QWidget *>())
         widget->update();
 }

@@ -23,6 +23,7 @@ QString osName(DesktopOS os)
     case DesktopOS::macOS: return QStringLiteral("macOS");
     case DesktopOS::windows: return QStringLiteral("Windows");
     case DesktopOS::android: return QStringLiteral("Android");
+    case DesktopOS::ios: return QStringLiteral("iOS");
     }
     return QStringLiteral("Windows");
 }

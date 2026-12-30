@@ -102,6 +102,10 @@ private:
     QTimer *copyOneTimeFeedback_ = nullptr;
     SegmentedControl *routeSegments_ = nullptr;
     NavRowButton *directPortRow_ = nullptr;
+    QFrame *accountDangerCard_ = nullptr;
+    QLabel *accountDangerTitle_ = nullptr;
+    QLabel *accountDangerNote_ = nullptr;
+    QPushButton *deleteAccountButton_ = nullptr;
 
     // 显示与控制
     QLabel *virtualDisplayStatusBadge_ = nullptr;

@@ -1,6 +1,7 @@
 package com.wwmm.remote.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,6 +74,7 @@ import com.wwmm.remote.ui.components.WwmmDangerSolidButton
 import com.wwmm.remote.ui.components.WwmmDivider
 import com.wwmm.remote.ui.components.WwmmGhostButton
 import com.wwmm.remote.ui.components.WwmmNavRow
+import com.wwmm.remote.ui.components.WwmmPasswordToggle
 import com.wwmm.remote.ui.components.WwmmPrimaryButton
 import com.wwmm.remote.ui.components.WwmmSecondaryButton
 import com.wwmm.remote.ui.components.WwmmTextField
@@ -455,6 +459,11 @@ fun SettingsSectionDetail(
     var unbindTarget by remember(section) { mutableStateOf<AccountDevice?>(null) }
     var removePeerHex by remember(section) { mutableStateOf<String?>(null) }
     var showAddressPairing by remember(section) { mutableStateOf(false) }
+    var showDeleteAccount by remember(section) { mutableStateOf(false) }
+    var deletePassword by remember(section) { mutableStateOf("") }
+    var deletePasswordVisible by remember(section) { mutableStateOf(false) }
+    var deleteError by remember(section) { mutableStateOf<String?>(null) }
+    var deleteBusy by remember(section) { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -565,6 +574,51 @@ fun SettingsSectionDetail(
                                 color = colors.textMuted,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
+                // 危险操作区：永久注销账号入口，对齐 Penpot「Android · 14 账号与远程设备」。
+                if (hasAccount) {
+                    Spacer(Modifier.height(16.dp))
+                    SectionTitle("危险操作")
+                    Spacer(Modifier.height(8.dp))
+                    androidx.compose.material3.Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.dangerBg,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.dangerSoftBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "永久注销账号",
+                                color = colors.dangerFg,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "永久删除云端账号与绑定关系，本地保存的局域网配对记录保留，不受影响。",
+                                color = colors.dangerFg,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                            WwmmDangerSoftButton(
+                                text = "永久注销账号…",
+                                onClick = {
+                                    deletePassword = ""
+                                    deletePasswordVisible = false
+                                    deleteError = null
+                                    deleteBusy = false
+                                    showDeleteAccount = true
+                                },
+                                modifier = Modifier.fillMaxWidth().height(38.dp),
+                                fontSize = 12.sp
                             )
                         }
                     }
@@ -1026,6 +1080,145 @@ fun SettingsSectionDetail(
         )
     }
 
+    // 永久注销账号二次确认弹窗，对齐 Penpot「Android · 15 永久注销账号确认弹窗」。
+    if (showDeleteAccount) {
+        val currentEmail = account?.email.orEmpty()
+        AlertDialog(
+            onDismissRequest = { if (!deleteBusy) showDeleteAccount = false },
+            containerColor = colors.surface,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("确认永久注销账号？", fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                    WwmmBadge(
+                        text = "不可恢复",
+                        background = colors.dangerBg,
+                        foreground = colors.dangerFg
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    androidx.compose.material3.Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.dangerBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, colors.dangerSoftBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (currentEmail.isNotBlank()) {
+                                    "• 永久删除云端账号（$currentEmail）及资料"
+                                } else {
+                                    "• 永久删除云端账号及个人资料"
+                                },
+                                color = colors.dangerFg,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                            Text(
+                                text = "• 立即解绑全部 ${accountDevices.size} 台设备并断开跨网会话",
+                                color = colors.dangerFg,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                            Text(
+                                text = "• 本地保存的局域网配对记录保留，不受影响",
+                                color = colors.dangerFg,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                    Text(
+                        text = "请输入当前账号密码以确认注销",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp
+                    )
+                    WwmmTextField(
+                        value = deletePassword,
+                        onValueChange = {
+                            deletePassword = it
+                            if (deleteError != null) deleteError = null
+                        },
+                        label = "当前账号密码",
+                        placeholder = "请输入当前账号密码",
+                        singleLine = true,
+                        visualTransformation = if (deletePasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            WwmmPasswordToggle(
+                                visible = deletePasswordVisible,
+                                onToggle = { deletePasswordVisible = !deletePasswordVisible }
+                            )
+                        },
+                        enabled = !deleteBusy
+                    )
+                    val err = deleteError
+                    if (!err.isNullOrBlank()) {
+                        Text(
+                            text = err,
+                            color = colors.dangerFg,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                WwmmDangerSolidButton(
+                    text = "确认永久注销",
+                    loading = deleteBusy,
+                    loadingText = "注销中…",
+                    onClick = {
+                        if (deleteBusy) return@WwmmDangerSolidButton
+                        if (deletePassword.isEmpty()) {
+                            deleteError = "请输入当前账号密码"
+                            return@WwmmDangerSolidButton
+                        }
+                        deleteBusy = true
+                        deleteError = null
+                        scope.launch {
+                            val result = container.networkBridge.deleteAccount(deletePassword)
+                            deleteBusy = false
+                            when (result) {
+                                is ApiResult.Success -> {
+                                    showDeleteAccount = false
+                                    deletePassword = ""
+                                    feedback = "账号已永久注销。"
+                                    feedbackError = false
+                                }
+                                is ApiResult.Failure -> {
+                                    if (result.code == "session_revoked") {
+                                        showDeleteAccount = false
+                                        feedback = result.message.ifBlank { "账号登录已失效，请重新登录。" }
+                                        feedbackError = true
+                                    } else {
+                                        deleteError = result.message.ifBlank { "注销账号失败，请稍后重试。" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                WwmmSecondaryButton(
+                    text = "取消",
+                    enabled = !deleteBusy,
+                    onClick = { showDeleteAccount = false }
+                )
+            }
+        )
+    }
+
     // 移除信任确认弹窗：L2 取消 + L4 Danger Solid 确认移除。
     val removeHex = removePeerHex
     if (removeHex != null) {
@@ -1219,8 +1412,8 @@ private fun AccountDeviceRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (device.os == DesktopOs.ANDROID) {
-                            // Android 仅作为主控端，不展示无意义的被控密码模式。
+                        if (DesktopOs.isControllerOnly(device.os)) {
+                            // Android 与 iOS 仅作为主控端，不展示无意义的被控密码模式。
                             WwmmBadge(
                                 text = "仅主控",
                                 background = colors.p2pBadgeBg,

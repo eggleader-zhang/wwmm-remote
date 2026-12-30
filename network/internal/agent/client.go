@@ -253,7 +253,7 @@ func (a *Client) command(m Command) {
 			strings.TrimRight(endpoint, "/") == strings.TrimRight(strings.TrimSpace(a.testEndpoint), "/") {
 			schemeOK = true
 		}
-		if !schemeOK || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 3 {
+		if !schemeOK || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(m.Key) != 32 || m.Platform < 1 || m.Platform > 4 {
 			a.io.Notify(Event{Op: "error", Message: "address"})
 			return
 		}
@@ -365,7 +365,7 @@ func (a *Client) command(m Command) {
 		configured := a.effectiveEndpoint("") != ""
 		data, _ := json.Marshal(map[string]bool{"configured": configured})
 		a.io.Notify(Event{Op: "response", ReqID: m.ReqID, OK: true, Data: data})
-	case "account.sendCode", "account.register", "account.login", "account.resetPassword", "account.refresh", "account.logout", "account.me", "account.devices", "account.patchDevice", "account.deleteDevice":
+	case "account.sendCode", "account.register", "account.login", "account.resetPassword", "account.refresh", "account.logout", "account.deleteAccount", "account.me", "account.devices", "account.patchDevice", "account.deleteDevice":
 		a.startAccountCommand(m)
 	}
 }
@@ -748,7 +748,7 @@ func (a *Client) handle(e p.Envelope) {
 		}
 		return
 	}
-	if !m.Valid(a.config.Hub) || m.To != a.config.ID || !p.ValidSID(m.SID) || !p.ValidID(m.From) || m.From == m.To || m.Platform < 1 || m.Platform > 3 {
+	if !m.Valid(a.config.Hub) || m.To != a.config.ID || !p.ValidSID(m.SID) || !p.ValidID(m.From) || m.From == m.To || m.Platform < 1 || m.Platform > 4 {
 		return
 	}
 	if m.Op == "invite" {

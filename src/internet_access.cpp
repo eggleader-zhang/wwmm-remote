@@ -58,6 +58,8 @@ DesktopOS deviceOs(int os)
         return DesktopOS::windows;
     if (os == int(DesktopOS::android))
         return DesktopOS::android;
+    if (os == int(DesktopOS::ios))
+        return DesktopOS::ios;
     return DesktopOS::macOS;
 }
 QJsonArray deviceArray(const QJsonValue &value)
@@ -491,6 +493,33 @@ void InternetAccess::logoutAccount()
         loggingOut_ = false;
         send({{"Op", "disconnect"}});
         emit accountActionFinished(QStringLiteral("account.logout"), false, QStringLiteral("network_error"),
+                                   tr("无法连接账号服务，请检查网络"));
+    }
+}
+void InternetAccess::deleteAccount(const QString &password)
+{
+    if (!loggedIn()) {
+        emit accountActionFinished(QStringLiteral("account.deleteAccount"), false, QStringLiteral("invalid_token"),
+                                   tr("请先登录账号"));
+        return;
+    }
+    if (password.isEmpty()) {
+        emit accountActionFinished(QStringLiteral("account.deleteAccount"), false, QStringLiteral("invalid_request"),
+                                   tr("请输入当前账号密码"));
+        return;
+    }
+    if (!ensureProcess()) {
+        emit accountActionFinished(QStringLiteral("account.deleteAccount"), false, QStringLiteral("not_configured"),
+                                   tr("未配置账号服务"));
+        return;
+    }
+    // 永久注销必须等待服务端验证密码并完成删除后，才能清理本机账号凭据。
+    const auto id = requestId();
+    pending_.insert(id, {QStringLiteral("account.deleteAccount"), QStringLiteral("delete"), {}});
+    if (!send({{"Op", "account.deleteAccount"}, {"Password", password},
+               {"AccessToken", accountAccessToken()}, {"ReqID", id}})) {
+        pending_.remove(id);
+        emit accountActionFinished(QStringLiteral("account.deleteAccount"), false, QStringLiteral("network_error"),
                                    tr("无法连接账号服务，请检查网络"));
     }
 }
@@ -1125,6 +1154,12 @@ void InternetAccess::handleResponse(const QJsonObject &message)
         emit changed();
         return;
     }
+    if (pending.op == QStringLiteral("account.deleteAccount")) {
+        clearAccountSession(true, tr("账号已永久注销。"));
+        emit accountActionFinished(pending.op, true, {}, {});
+        emit changed();
+        return;
+    }
     if (pending.op == QStringLiteral("account.devices")) {
         handleDevices(data);
         accountActionFinished(pending.op, true, {}, {});
@@ -1495,7 +1530,7 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
             info.peerName = device->name;
             info.service = QStringLiteral("account");
             if (info.platform != int(DesktopOS::macOS) && info.platform != int(DesktopOS::windows) &&
-                info.platform != int(DesktopOS::android))
+                info.platform != int(DesktopOS::android) && info.platform != int(DesktopOS::ios))
                 info.platform = int(device->os);
         } else if (store_.peers().contains(key) && peerId(key) == remote) {
             info.peerName = store_.peers().value(key);

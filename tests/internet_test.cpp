@@ -838,10 +838,12 @@ private slots:
         const QString controlId = QStringLiteral("200000000004");
         const QString offlineId = QStringLiteral("200000000005");
         const QString androidId = QStringLiteral("200000000006");
+        const QString iosId = QStringLiteral("200000000007");
         const QByteArray remoteKey(32, 'r');
         const QByteArray controlKey(32, 'c');
         const QByteArray offlineKey(32, 'f');
         const QByteArray androidKey(32, 'a');
+        const QByteArray iosKey(32, 'i');
         QString error;
         QJsonObject profile{
             {"loggedIn", true}, {"accessToken", QStringLiteral("ui-test-token")}, {"deviceId", localId},
@@ -870,6 +872,9 @@ private slots:
                         {"access_mode", QStringLiteral("direct")}, {"last_seen", now - 3600}, {"self", false}},
             QJsonObject{{"id", androidId}, {"pub", encodeKey(androidKey)}, {"name", QStringLiteral("安卓手机")},
                         {"os", int(DesktopOS::android)}, {"online", true}, {"receiving", false},
+                        {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", false}},
+            QJsonObject{{"id", iosId}, {"pub", encodeKey(iosKey)}, {"name", QStringLiteral("我的 iPhone Duo")},
+                        {"os", int(DesktopOS::ios)}, {"online", true}, {"receiving", false},
                         {"access_mode", QStringLiteral("direct")}, {"last_seen", now}, {"self", false}}};
         net->handleDevices(devices);
         net->accountOnline_ = true;
@@ -886,8 +891,9 @@ private slots:
         QVERIFY(keys.contains(lanPeerKey) && keys.contains(remoteKey) && keys.contains(controlKey) &&
                 keys.contains(offlineKey));
         QVERIFY(!keys.contains(localKey));
-        // Android 手机仅主控，不得进入可控制电脑列表。
+        // Android 与 iOS 移动设备仅主控，不得进入可控制电脑列表。
         QVERIFY(!keys.contains(androidKey));
+        QVERIFY(!keys.contains(iosKey));
         auto itemFor = [&](const QByteArray &key) -> QListWidgetItem * {
             for (int i = 0; i < list->count(); ++i)
                 if (list->item(i)->data(Qt::UserRole).toByteArray() == key)
@@ -1187,18 +1193,28 @@ private slots:
         QTRY_VERIFY(!modeDialog->isVisible());
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
-        // 账号设备管理弹窗列表渲染（本机、四台同账号电脑与一台 Android 手机）。
+        // 账号设备管理弹窗列表渲染（本机、四台同账号电脑、一台 Android 手机与一台 iOS 设备）。
         net->helper_ = networkTestHelper();
         openAccountDevicesDialog(&panel, *net);
         auto *devicesDialog = panel.findChild<QDialog *>("accountDevicesDialog");
         QVERIFY(devicesDialog);
         QTRY_VERIFY(devicesDialog->isVisible());
-        QTRY_VERIFY(devicesDialog->findChildren<QFrame *>("accountDeviceCard").size() == 6);
+        QTRY_VERIFY(devicesDialog->findChildren<QFrame *>("accountDeviceCard").size() == 7);
         QFrame *androidCard = nullptr;
-        for (auto *card : devicesDialog->findChildren<QFrame *>("accountDeviceCard"))
+        QFrame *iosCard = nullptr;
+        for (auto *card : devicesDialog->findChildren<QFrame *>("accountDeviceCard")) {
             if (card->property("deviceId").toString() == androidId)
                 androidCard = card;
-        QVERIFY(androidCard);
+            else if (card->property("deviceId").toString() == iosId)
+                iosCard = card;
+        }
+        QVERIFY(androidCard && iosCard);
+        auto *iosOsBadge = iosCard->findChild<QLabel *>("accountDeviceOsBadge");
+        auto *iosModeBadge = iosCard->findChild<QLabel *>("accountDeviceAccessModeBadge");
+        QVERIFY(iosOsBadge && iosModeBadge);
+        QCOMPARE(iosOsBadge->text(), QStringLiteral("iOS"));
+        QCOMPARE(iosOsBadge->accessibleName(), QStringLiteral("iOS 设备"));
+        QCOMPARE(iosModeBadge->text(), QStringLiteral("仅主控"));
         auto *androidOsBadge = androidCard->findChild<QLabel *>("accountDeviceOsBadge");
         auto *androidModeBadge = androidCard->findChild<QLabel *>("accountDeviceAccessModeBadge");
         QVERIFY(androidOsBadge && androidModeBadge);
@@ -1233,6 +1249,18 @@ private slots:
         QVERIFY(settingsAvatar && settingsNickname && settingsEmail && settingsOnline && settingsCount);
         QCOMPARE(settingsAvatar->text(), QStringLiteral("测"));
         QCOMPARE(settingsNickname->text(), QStringLiteral("测试账号"));
+        // 验证设置中心危险区入口可打开永久注销确认弹窗并展示密码输入框与确认按钮。
+        auto *deleteBtn = settingsCenter->findChild<QPushButton *>("settingsDeleteAccountButton");
+        QVERIFY(deleteBtn && deleteBtn->isVisible());
+        deleteBtn->click();
+        auto *deleteDialog = settingsCenter->findChild<QDialog *>("deleteAccountDialog");
+        QVERIFY(deleteDialog);
+        QTRY_VERIFY(deleteDialog->isVisible());
+        QVERIFY(deleteDialog->findChild<QLineEdit *>("deleteAccountPasswordEdit"));
+        QVERIFY(deleteDialog->findChild<QPushButton *>("deleteAccountConfirmButton"));
+        deleteDialog->reject();
+        QTRY_VERIFY(!deleteDialog->isVisible());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCOMPARE(settingsEmail->text(), QStringLiteral("tester@example.com"));
         QCOMPARE(settingsOnline->text(), QStringLiteral("在线"));
         QVERIFY(settingsCount->text().contains(QStringLiteral("台设备")));
@@ -1315,6 +1343,7 @@ private slots:
     void accessPasswordToggleEmbedded()
     {
         QCOMPARE(osName(DesktopOS::android), QStringLiteral("Android"));
+        QCOMPARE(osName(DesktopOS::ios), QStringLiteral("iOS"));
         bool found = false, embedded = false, widthOk = false, heightOk = false;
         bool toggled = false, restored = false;
         QString accessible, afterAccessible;
@@ -2081,8 +2110,23 @@ private slots:
         QVERIFY(b.store.remember(first, QStringLiteral("局域网-A"), error, true));
         QVERIFY(a.store.peers().persisted().contains(second));
         QVERIFY(a.store.allowsDirectAccess(second));
-        client.logoutAccount();
-        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.logout")), 10000);
+        // 验证永久注销账号：空密码拦截、错误密码保留会话、正确密码注销并保留本地局域网配对。
+        client.deleteAccount({});
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.deleteAccount")), 10000);
+        advance();
+        QCOMPARE(picked.at(1).toBool(), false);
+        QCOMPARE(picked.at(2).toString(), QStringLiteral("invalid_request"));
+        QVERIFY(client.loggedIn());
+
+        client.deleteAccount(QStringLiteral("wrong-password-123"));
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.deleteAccount")), 10000);
+        advance();
+        QCOMPARE(picked.at(1).toBool(), false);
+        QCOMPARE(picked.at(2).toString(), QStringLiteral("invalid_password"));
+        QVERIFY(client.loggedIn());
+
+        client.deleteAccount(password);
+        QTRY_VERIFY_WITH_TIMEOUT(pick(QStringLiteral("account.deleteAccount")), 10000);
         advance();
         QVERIFY2(picked.at(1).toBool(), qPrintable(picked.at(3).toString()));
         QTRY_VERIFY_WITH_TIMEOUT(!client.loggedIn() && !client.accountOnline(), 10000);

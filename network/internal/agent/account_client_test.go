@@ -539,6 +539,106 @@ func TestAccountAndroidPlatform(t *testing.T) {
 	}
 }
 
+// TestAccountIOSPlatform 验证平台号 4（iOS）可以正常注册、登录、保持仅主控并启动信令连接。
+func TestAccountIOSPlatform(t *testing.T) {
+	srv := startAccountServer(t)
+	const email = "ios-platform@example.com"
+	const password = "ios-pass-123"
+	pub, priv := newTestKey(t)
+	peer := newAccountPeer(t, priv)
+	useServerTLS(peer, srv)
+
+	sendCode(t, peer, email, "register")
+	code := srv.latestCode(t, email)
+	ev := peer.call(t, Command{
+		Op: "account.register", Email: email, Password: password, Code: code,
+		Nickname: "iOS 用户", Name: "iPhone Duo", Platform: 4, Key: pub,
+	})
+	if !ev.OK {
+		t.Fatalf("iOS 平台注册失败：%s %s", ev.Code, ev.Message)
+	}
+	var auth p.AuthResponse
+	if err := json.Unmarshal(ev.Data, &auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Device.OS != 4 || auth.Device.Receiving {
+		t.Fatalf("iOS 注册应返回 os=4 且 receiving=false，实际 %+v", auth.Device)
+	}
+
+	ev = peer.call(t, Command{
+		Op: "account.login", Email: email, Password: password,
+		Name: "iPad Pro", Platform: 4, Key: pub,
+	})
+	if !ev.OK {
+		t.Fatalf("iOS 平台登录失败：%s %s", ev.Code, ev.Message)
+	}
+	var login p.AuthResponse
+	if err := json.Unmarshal(ev.Data, &login); err != nil {
+		t.Fatal(err)
+	}
+	if login.Device.OS != 4 || login.Device.ID != auth.Device.ID || login.Device.Receiving {
+		t.Fatalf("iOS 登录响应异常：%+v", login.Device)
+	}
+
+	if !peer.Submit(Command{
+		Op: "start", Key: pub, Platform: 4, ID: login.Device.ID, Hub: login.Hub,
+		AccessToken: login.AccessToken, Receive: false, Relay: false,
+	}) {
+		t.Fatal("提交 iOS 平台 start 命令失败")
+	}
+	online := peer.waitWhere(t, "iOS 平台设备上线", 12*time.Second, func(e Event) bool {
+		return e.Op == "online" && e.ID == login.Device.ID
+	})
+	if online.Hub != login.Hub {
+		t.Fatalf("online 事件 Hub 不匹配：%+v", online)
+	}
+}
+
+// TestAccountDeleteAccount 验证永久注销账号命令的错误密码保留与成功清理闭环。
+func TestAccountDeleteAccount(t *testing.T) {
+	srv := startAccountServer(t)
+	const email = "delete-client@example.com"
+	const password = "delete-pass-123"
+	pub, priv := newTestKey(t)
+	peer := newAccountPeer(t, priv)
+	useServerTLS(peer, srv)
+
+	auth := registerAccount(t, peer, srv, email, password, "待注销设备", pub)
+	if !peer.Submit(Command{
+		Op: "start", Key: pub, Platform: 1, ID: auth.Device.ID, Hub: auth.Hub,
+		AccessToken: auth.AccessToken, Receive: true, Relay: false,
+	}) {
+		t.Fatal("提交 start 失败")
+	}
+	peer.waitWhere(t, "设备上线", 12*time.Second, func(e Event) bool {
+		return e.Op == "online" && e.ID == auth.Device.ID
+	})
+
+	// 错误密码应返回 invalid_password 且保持登录态有效。
+	ev := peer.call(t, Command{Op: "account.deleteAccount", AccessToken: auth.AccessToken, Password: "wrong-password"})
+	if ev.OK || ev.Code != "invalid_password" {
+		t.Fatalf("错误密码注销应返回 invalid_password，实际 %+v", ev)
+	}
+	me := peer.call(t, Command{Op: "account.me", AccessToken: auth.AccessToken})
+	if !me.OK {
+		t.Fatalf("密码错误时会话不应失效：%+v", me)
+	}
+
+	// 正确密码注销成功后应收到 revoked 且旧令牌失效，原邮箱可重新注册。
+	ev = peer.call(t, Command{Op: "account.deleteAccount", AccessToken: auth.AccessToken, Password: password})
+	if !ev.OK {
+		t.Fatalf("正确密码注销应成功：%+v", ev)
+	}
+	peer.waitWhere(t, "注销后收到 revoked", 12*time.Second, func(e Event) bool {
+		return e.Op == "error" && e.Message == "revoked"
+	})
+	me = peer.call(t, Command{Op: "account.me", AccessToken: auth.AccessToken})
+	if me.OK {
+		t.Fatalf("注销后原 access token 应已失效：%+v", me)
+	}
+	_ = registerAccount(t, peer, srv, email, "new-pass-456", "重新注册设备", pub)
+}
+
 func setupTwoAccountPeers(t *testing.T, srv *accountTestServer, email, password, nameA, nameB string, start, relay bool) (*accountPeer, *accountPeer, ed25519.PublicKey, ed25519.PublicKey, p.AuthResponse, p.AuthResponse) {
 	t.Helper()
 	pubA, privA := newTestKey(t)

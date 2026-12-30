@@ -4377,6 +4377,35 @@ class DesktopTest final : public QObject
         QTRY_COMPARE(share.state(), DesktopSession::Idle);
     }
 
+    // 验证共享端握手接受 iOS（平台号 4）作为控制端，并在 macOS 上启用 Mac 键位映射。
+    void iosControllerHandshake()
+    {
+        const auto links = loop();
+        QVERIFY(!links.isEmpty());
+        const auto capabilities = [] { return VideoCodecCapabilities{}; };
+        Node iosViewer(links, capabilities, DesktopOS::ios), host(links, capabilities);
+        iosViewer.trust(host);
+        host.trust(iosViewer);
+        const auto listener = host.probe.endpoints().value(0, {links.first(), 3512});
+        NearbyDevice peer{host.store.publicKey(), "Peer", localOS(), {listener.link.address, listener.port}, listener.link};
+        peer.desktop = DesktopAccess::Control;
+        peer.initialMediaPrefs = true;
+        auto &view = iosViewer.session, &share = host.session;
+        QVERIFY(DesktopTransportTest::startViewer(iosViewer, host, peer, 22, true));
+        QTRY_COMPARE(share.state(), DesktopSession::Requested);
+        QCOMPARE(share.peerOS(), DesktopOS::ios);
+        if (localOS() == DesktopOS::macOS)
+            QVERIFY(DesktopTransportTest::macKeyboardProtocol(share));
+        share.accept();
+        QTRY_COMPARE(share.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(view.state(), DesktopSession::Viewing);
+        QCOMPARE(share.peerOS(), DesktopOS::ios);
+        QCOMPARE(view.peerOS(), localOS());
+
+        view.stop();
+        QTRY_COMPARE(share.state(), DesktopSession::Idle);
+    }
+
     void stopReasonPropagatesToViewer_data()
     {
         QTest::addColumn<int>("version");

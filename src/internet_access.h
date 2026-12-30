@@ -95,6 +95,7 @@ class InternetAccess final : public QObject {
     void loginAccount(const QString &email, const QString &password);
     void resetPassword(const QString &email, const QString &code, const QString &newPassword);
     void logoutAccount();
+    void deleteAccount(const QString &password);
     void refreshAccountDevices();
     void renameAccountDevice(const QString &deviceId, const QString &newName);
     void unbindAccountDevice(const QString &deviceId);

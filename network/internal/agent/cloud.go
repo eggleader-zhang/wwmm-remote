@@ -198,6 +198,11 @@ type cloudRefreshRequest struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
+// cloudDeleteAccountRequest 是永久注销账号请求体。
+type cloudDeleteAccountRequest struct {
+	Password string `json:"password"`
+}
+
 type cloudPatchDeviceRequest struct {
 	Name       *string `json:"name,omitempty"`
 	Receiving  *bool   `json:"receiving,omitempty"`
@@ -368,6 +373,8 @@ func (a *Client) runAccount(m Command) (json.RawMessage, string, string) {
 		return a.cloudDo(ctx, http.MethodPost, "/v1/auth/refresh", "", body)
 	case "account.logout":
 		return a.cloudDo(ctx, http.MethodPost, "/v1/auth/logout", m.AccessToken, nil)
+	case "account.deleteAccount":
+		return a.cloudDo(ctx, http.MethodDelete, "/v1/auth/account", m.AccessToken, cloudDeleteAccountRequest{Password: m.Password})
 	case "account.me":
 		return a.cloudDo(ctx, http.MethodGet, "/v1/auth/me", m.AccessToken, nil)
 	case "account.devices":

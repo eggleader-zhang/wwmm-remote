@@ -370,6 +370,39 @@ class NetworkBridge internal constructor(
         result
     }
 
+    /**
+     * 永久注销当前登录账号：校验当前密码后请求服务端永久删除账号与全部设备绑定；
+     * 仅在服务端明确成功（或会话已失效）时清理本地账号凭据，本地局域网配对记录保留。
+     */
+    suspend fun deleteAccount(password: String): ApiResult<Unit> {
+        if (password.isEmpty()) {
+            return ApiResult.Failure("invalid_request", "请输入当前账号密码")
+        }
+        return refreshMutex.withLock {
+            val profile = identityStore.snapshot().account
+                ?: return@withLock ApiResult.Failure("invalid_token", "请先登录账号")
+            val result = request("account.deleteAccount") {
+                put("AccessToken", profile.accessToken)
+                put("Password", password)
+            }.mapUnit()
+            when (result) {
+                is ApiResult.Success -> accountMutex.withLock {
+                    val current = identityStore.snapshot().account
+                    if (current != null && current.refreshToken != profile.refreshToken) return@withLock
+                    clearSession("账号已永久注销。")
+                }
+                is ApiResult.Failure -> if (result.code == "session_revoked") {
+                    accountMutex.withLock {
+                        val current = identityStore.snapshot().account
+                        if (current != null && current.refreshToken != profile.refreshToken) return@withLock
+                        clearSession("账号登录已失效，请重新登录")
+                    }
+                }
+            }
+            result
+        }
+    }
+
     suspend fun fetchDevices(): ApiResult<List<AccountDevice>> {
         val profile = identityStore.snapshot().account
             ?: return ApiResult.Failure("invalid_token", "请先登录账号")

@@ -193,7 +193,7 @@ QList<QString> inputTextChunks(const QString &s)
 }
 
 HostInput::HostInput(DesktopOS source, DesktopOS target, InputSink &sink)
-    // Android 主控端沿用非 macOS 的通用键位映射。
+    // Android 与 iOS 主控端沿用非 macOS 的通用键位映射。
     : source_(source == DesktopOS::macOS ? DesktopOS::macOS : DesktopOS::windows),
       target_(target), sink_(sink)
 {

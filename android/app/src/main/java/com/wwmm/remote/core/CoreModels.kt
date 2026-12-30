@@ -18,16 +18,21 @@ import java.util.Locale
 /** Android 客户端接入桌面/Go 信令时使用的独立平台编号（Android = 3）。 */
 const val ANDROID_AGENT_PLATFORM = 3
 
-/** 桌面端 DesktopOS 枚举值（src/probe_message.h）：macOS = 1，Windows = 2，Android = 3。 */
+/** 桌面端 DesktopOS 枚举值（src/probe_message.h）：macOS = 1，Windows = 2，Android = 3，iOS = 4。 */
 object DesktopOs {
     const val MACOS = 1
     const val WINDOWS = 2
     const val ANDROID = 3
+    const val IOS = 4
+
+    /** 是否为仅主控端移动设备（Android / iOS）。 */
+    fun isControllerOnly(os: Int): Boolean = os == ANDROID || os == IOS
 
     fun name(os: Int): String = when (os) {
         MACOS -> "macOS"
         WINDOWS -> "Windows"
         ANDROID -> "Android"
+        IOS -> "iOS"
         else -> ""
     }
 
@@ -35,6 +40,7 @@ object DesktopOs {
         "macOS" -> MACOS
         "Windows" -> WINDOWS
         "Android" -> ANDROID
+        "iOS" -> IOS
         else -> 0
     }
 }

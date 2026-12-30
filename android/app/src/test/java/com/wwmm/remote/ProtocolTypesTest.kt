@@ -99,9 +99,16 @@ class ProtocolTypesTest {
     @Test
     fun androidUsesIndependentPlatformNumberAndDesktopOsMapping() {
         assertEquals(3, DesktopOs.ANDROID)
+        assertEquals(4, DesktopOs.IOS)
         assertEquals(3, ANDROID_AGENT_PLATFORM)
         assertEquals("Android", DesktopOs.name(DesktopOs.ANDROID))
         assertEquals(DesktopOs.ANDROID, DesktopOs.fromName("Android"))
+        assertEquals("iOS", DesktopOs.name(DesktopOs.IOS))
+        assertEquals(DesktopOs.IOS, DesktopOs.fromName("iOS"))
+        assertTrue(DesktopOs.isControllerOnly(DesktopOs.ANDROID))
+        assertTrue(DesktopOs.isControllerOnly(DesktopOs.IOS))
+        assertFalse(DesktopOs.isControllerOnly(DesktopOs.MACOS))
+        assertFalse(DesktopOs.isControllerOnly(DesktopOs.WINDOWS))
         assertEquals("macOS", DesktopOs.name(DesktopOs.MACOS))
         assertEquals(DesktopOs.MACOS, DesktopOs.fromName("macOS"))
         assertEquals("Windows", DesktopOs.name(DesktopOs.WINDOWS))

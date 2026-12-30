@@ -7,6 +7,7 @@ import com.wwmm.remote.core.CallEnded
 import com.wwmm.remote.core.DeviceIdentityStore
 import com.wwmm.remote.core.DeviceRepository
 import com.wwmm.remote.core.NetworkBridge
+import com.wwmm.remote.core.PairedPeer
 import com.wwmm.remote.core.RemoteSessionController
 import com.wwmm.remote.core.SessionPhase
 import com.wwmm.remote.core.readU32Be
@@ -365,6 +366,42 @@ class NetworkBridgeTest {
             assertFalse(controller.sendClipboardText("test"))
         } finally {
             controller.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun deleteAccountValidatesPasswordKeepsSessionOnErrorAndPreservesLanPeersOnSuccess() = runBlocking {
+        val store = store()
+        val peerKey = "01".repeat(32)
+        store.savePairedPeer(peerKey, PairedPeer(name = "局域网 Mac"))
+        val helper = Helper()
+        val bridge = NetworkBridge(store) { helper }
+        try {
+            // 空密码应在本地直接拦截。
+            val emptyRes = bridge.deleteAccount("")
+            assertTrue(emptyRes is ApiResult.Failure && emptyRes.code == "invalid_request")
+            assertEquals(account, store.snapshot().account)
+
+            // 密码错误时保留登录态并返回错误码。
+            val wrongJob = async { bridge.deleteAccount("wrong-pass") }
+            val wrongCmd = helper.command("account.deleteAccount")
+            assertEquals("wrong-pass", wrongCmd.getValue("Password").jsonPrimitive.content)
+            helper.emit("""{"Op":"response","ReqID":${wrongCmd["ReqID"]},"OK":false,"Code":"invalid_password","Message":"当前密码不正确"}""")
+            val wrongRes = wrongJob.await()
+            assertTrue(wrongRes is ApiResult.Failure && wrongRes.code == "invalid_password")
+            assertEquals(account, store.snapshot().account)
+
+            // 注销成功后清空账号凭据，但保留本地局域网配对记录。
+            val okJob = async { bridge.deleteAccount("secret-pass") }
+            val okCmd = helper.command("account.deleteAccount")
+            assertEquals("secret-pass", okCmd.getValue("Password").jsonPrimitive.content)
+            helper.emit("""{"Op":"response","ReqID":${okCmd["ReqID"]},"OK":true}""")
+            val okRes = okJob.await()
+            assertTrue(okRes is ApiResult.Success)
+            assertNull(store.snapshot().account)
+            assertTrue(store.snapshot().pairedPeers.containsKey(peerKey))
+        } finally {
             bridge.close()
         }
     }
