@@ -4,3 +4,4 @@
 /dist/
 .DS_Store
 __pycache__/
+/scripts/macos-export-ci-secrets.sh
