@@ -381,7 +381,7 @@ struct SmokeMain {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", choices=("core", "network", "all"), default="all")
-    parser.add_argument("--min-ios", default="17.0")
+    parser.add_argument("--min-ios", default="26.0")
     parser.add_argument("--output-dir", default="ios/Frameworks")
     parser.add_argument("--build-dir", default="build-ios")
     parser.add_argument("--verify", action="store_true")

@@ -47,22 +47,21 @@ struct FoldableHomeView: View {
                     .frame(width: cols.leading, height: geo.size.height)
 
                 // 折痕安全隔离带：严禁放置可点击控件或文字。
-                Rectangle()
-                    .fill(palette.window)
+                Color.clear
                     .frame(width: cols.creaseGap, height: geo.size.height)
                     .overlay(
                         Rectangle()
-                            .fill(palette.divider.opacity(0.6))
+                            .fill(palette.divider.opacity(0.55))
                             .frame(width: 1)
                     )
 
                 NavigationStack {
                     trailingPane
-                        .background(palette.window.ignoresSafeArea())
+                        .background(WwmmAmbientBackdrop(palette: palette))
                 }
                 .frame(width: cols.trailing, height: geo.size.height)
             }
-            .background(palette.window.ignoresSafeArea())
+            .background(WwmmAmbientBackdrop(palette: palette))
         }
     }
 
@@ -76,32 +75,39 @@ struct FoldableHomeView: View {
                     Text("WWMM Remote")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(palette.text)
-                    WwmmBadge(text: "Duo 展开模式", background: palette.iosBadgeBg, foreground: palette.iosBadgeFg)
+                    Text("Duo 展开模式")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(palette.iosBadgeFg)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .wwmmGlassCapsule(tint: palette.iosBadgeBg.opacity(0.7), interactive: false)
                 }
             }
             .padding(.top, 8)
 
             accountMiniCard
 
-            VStack(spacing: 6) {
-                ForEach(Section.allCases) { sec in
-                    let active = (selection == sec)
-                    Button {
-                        selection = sec
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: sec.icon)
-                                .font(.system(size: 15, weight: .medium))
-                                .frame(width: 22)
-                            Text(sec.rawValue)
-                                .font(.system(size: 15, weight: active ? .semibold : .regular))
-                            Spacer()
+            GlassEffectContainer(spacing: 6) {
+                VStack(spacing: 6) {
+                    ForEach(Section.allCases) { sec in
+                        let active = (selection == sec)
+                        Button {
+                            selection = sec
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: sec.icon)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .frame(width: 22)
+                                Text(sec.rawValue)
+                                    .font(.system(size: 15, weight: active ? .semibold : .regular))
+                                Spacer()
+                            }
+                            .foregroundColor(active ? palette.accent : palette.text)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .modifier(OptionalGlassSelectionModifier(active: active, tint: palette.selected))
                         }
-                        .foregroundColor(active ? palette.accent : palette.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(active ? palette.selected : .clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
             }
@@ -117,7 +123,7 @@ struct FoldableHomeView: View {
             .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette, compact: true))
         }
         .padding(16)
-        .background(palette.surface.opacity(0.65))
+        .background(palette.surface.opacity(0.45))
     }
 
     @ViewBuilder
@@ -276,6 +282,20 @@ struct FoldableHomeView: View {
                         .disabled(!device.canViewOnly)
                 }
             }
+        }
+    }
+}
+
+/// 仅对选中项应用液态玻璃选中态，避免未选中导航项产生视觉噪音。
+private struct OptionalGlassSelectionModifier: ViewModifier {
+    let active: Bool
+    let tint: Color
+
+    func body(content: Content) -> some View {
+        if active {
+            content.wwmmGlassRounded(cornerRadius: 12, tint: tint, interactive: true)
+        } else {
+            content
         }
     }
 }

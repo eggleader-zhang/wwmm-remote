@@ -68,10 +68,9 @@ struct TabletopTrackpadConsole: View {
                             }
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(dragLocked ? .white : palette.secondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(dragLocked ? palette.accent : palette.button)
-                            .clipShape(Capsule())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .glassEffect(.regular.tint(dragLocked ? palette.accent : nil).interactive(), in: .capsule)
                         }
                         .padding(10)
                     }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 统一卡片容器。
+/// 统一内容卡片容器（遵循 Apple HIG：主内容卡片保持不透明高对比，避免多层玻璃叠加）。
 struct WwmmCard<Content: View>: View {
     let palette: WwmmPalette
     var borderColor: Color?
@@ -12,10 +12,56 @@ struct WwmmCard<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(palette.surface)
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(borderColor ?? palette.border, lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+/// 柔光环境背景层：为顶栏/底栏/悬浮按钮的 iOS 26 液态玻璃折射提供细腻色彩层次。
+struct WwmmAmbientBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let palette: WwmmPalette
+
+    var body: some View {
+        ZStack {
+            palette.window
+            GeometryReader { geo in
+                let isDark = (colorScheme == .dark)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                palette.primary.opacity(isDark ? 0.24 : 0.14),
+                                .clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: max(geo.size.width, geo.size.height) * 0.55
+                        )
+                    )
+                    .frame(width: geo.size.width * 1.1, height: geo.size.width * 1.1)
+                    .position(x: geo.size.width * 0.85, y: geo.size.height * 0.08)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                palette.online.opacity(isDark ? 0.14 : 0.10),
+                                .clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: max(geo.size.width, geo.size.height) * 0.5
+                        )
+                    )
+                    .frame(width: geo.size.width * 0.95, height: geo.size.width * 0.95)
+                    .position(x: geo.size.width * 0.12, y: geo.size.height * 0.92)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 }
 

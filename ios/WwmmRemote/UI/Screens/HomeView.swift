@@ -17,7 +17,7 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                palette.window.ignoresSafeArea()
+                WwmmAmbientBackdrop(palette: palette)
                 ScrollView {
                     VStack(spacing: 14) {
                         accountBanner
@@ -30,6 +30,7 @@ struct HomeView: View {
                         }
                     }
                     .padding(16)
+                    .padding(.bottom, 12)
                 }
             }
             .navigationTitle("WWMM Remote")
@@ -64,6 +65,63 @@ struct HomeView: View {
                         .foregroundColor(palette.accent)
                     }
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                floatingBottomBar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    /// 底部液态玻璃悬浮操作条：左侧状态胶囊 + 右侧品牌蓝圆形「+」配对按钮。
+    private var floatingBottomBar: some View {
+        let onlineCount = repository.devices.filter(\.isOnline).count
+        let statusLabel = repository.devices.isEmpty
+            ? "正在扫描局域网…"
+            : "\(onlineCount) / \(repository.devices.count) 台电脑在线"
+
+        return GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    onOpenPairing(.discover)
+                } label: {
+                    HStack(spacing: 8) {
+                        StatusDot(online: onlineCount > 0, palette: palette)
+                        Text(statusLabel)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(palette.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(palette.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 46)
+                    .wwmmGlassCapsule(interactive: true)
+                }
+                .accessibilityLabel("局域网设备状态与发现")
+
+                Menu {
+                    Button {
+                        onOpenPairing(.discover)
+                    } label: {
+                        Label("配对局域网设备", systemImage: "wave.3.right")
+                    }
+                    Button {
+                        onOpenPairing(.byAddress)
+                    } label: {
+                        Label("按地址配对", systemImage: "number")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .glassEffect(.regular.tint(palette.primary).interactive(), in: .circle)
+                }
+                .accessibilityLabel("添加或配对设备")
             }
         }
     }

@@ -131,10 +131,10 @@ struct RemoteViewerView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.black.opacity(0.65))
-            .clipShape(Capsule())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(.clear.interactive(), in: .capsule)
+            .environment(\.colorScheme, .dark)
             .padding(10)
         }
     }
@@ -222,10 +222,10 @@ struct RemoteViewerView: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.white)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.65))
-                .clipShape(Capsule())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .glassEffect(.clear.interactive(), in: .capsule)
+                .environment(\.colorScheme, .dark)
             }
         }
     }
@@ -303,158 +303,169 @@ struct RemoteViewerView: View {
     }
 
     private var topControlBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                controller.disconnect()
-            } label: {
-                Image(systemName: "xmark")
-                    .foregroundColor(.white)
-                    .frame(width: 30, height: 30)
-                    .background(Color.red.opacity(0.75))
-                    .clipShape(Circle())
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(controller.uiState.deviceName)
-                        .font(.system(size: 13, weight: .semibold))
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    controller.disconnect()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white)
+                        .frame(width: 38, height: 38)
+                        .glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .circle)
+                }
+                .accessibilityLabel("断开连接")
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(palette.online)
+                            .frame(width: 7, height: 7)
+                        Text(controller.uiState.deviceName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        if hardwareInputMonitor.hasAnyHardwareInput {
+                            Text(activePointerLockState ? "指针已锁定" : "键鼠已接管")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(WwmmPalette.dark.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text(controller.uiState.stats.formatSummary())
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.82))
                         .lineLimit(1)
-                    if hardwareInputMonitor.hasAnyHardwareInput {
-                        Text(activePointerLockState ? "指针已锁定" : "键鼠已接管")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(palette.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.14))
-                            .clipShape(Capsule())
-                    }
                 }
-                Text(controller.uiState.stats.formatSummary())
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.82))
-                    .lineLimit(1)
-            }
+                .padding(.horizontal, 14)
+                .frame(height: 38)
+                .glassEffect(.regular, in: .capsule)
 
-            Spacer()
+                Spacer(minLength: 4)
 
-            if !controller.uiState.viewOnly && hardwareInputMonitor.hasHardwarePointer {
-                Button {
-                    userUnlockedPointer.toggle()
-                } label: {
-                    Image(systemName: shouldLockPointer ? "lock.fill" : "lock.open")
-                        .foregroundColor(shouldLockPointer ? palette.accent : .white)
-                }
-                .padding(6)
-                .accessibilityLabel(shouldLockPointer ? "释放指针锁定" : "锁定指针")
-            }
-
-            if !controller.uiState.viewOnly && !hideVirtualControls {
-                Button {
-                    showTextInput.toggle()
-                } label: {
-                    Image(systemName: "character.cursor.ibeam")
-                        .foregroundColor(showTextInput ? palette.accent : .white)
-                }
-                .padding(6)
-
-                Button {
-                    withAnimation { showShortcutBar.toggle() }
-                } label: {
-                    Image(systemName: "keyboard")
-                        .foregroundColor(showShortcutBar ? palette.accent : .white)
-                }
-                .padding(6)
-            }
-
-            Menu {
-                if !controller.uiState.viewOnly {
-                    Picker("触控模式", selection: Binding(
-                        get: { controller.uiState.touchMode },
-                        set: { controller.setTouchMode($0) }
-                    )) {
-                        ForEach(TouchMode.allCases) { m in Text(m.label).tag(m) }
-                    }
-                    if hardwareInputMonitor.hasHardwarePointer {
+                HStack(spacing: 2) {
+                    if !controller.uiState.viewOnly && hardwareInputMonitor.hasHardwarePointer {
                         Button {
                             userUnlockedPointer.toggle()
                         } label: {
+                            Image(systemName: shouldLockPointer ? "lock.fill" : "lock.open")
+                                .foregroundColor(shouldLockPointer ? WwmmPalette.dark.accent : .white)
+                                .frame(width: 32, height: 32)
+                        }
+                        .accessibilityLabel(shouldLockPointer ? "释放指针锁定" : "锁定指针")
+                    }
+
+                    if !controller.uiState.viewOnly && !hideVirtualControls {
+                        Button {
+                            showTextInput.toggle()
+                        } label: {
+                            Image(systemName: "character.cursor.ibeam")
+                                .foregroundColor(showTextInput ? WwmmPalette.dark.accent : .white)
+                                .frame(width: 32, height: 32)
+                        }
+
+                        Button {
+                            withAnimation { showShortcutBar.toggle() }
+                        } label: {
+                            Image(systemName: "keyboard")
+                                .foregroundColor(showShortcutBar ? WwmmPalette.dark.accent : .white)
+                                .frame(width: 32, height: 32)
+                        }
+                    }
+
+                    Menu {
+                        if !controller.uiState.viewOnly {
+                            Picker("触控模式", selection: Binding(
+                                get: { controller.uiState.touchMode },
+                                set: { controller.setTouchMode($0) }
+                            )) {
+                                ForEach(TouchMode.allCases) { m in Text(m.label).tag(m) }
+                            }
+                            if hardwareInputMonitor.hasHardwarePointer {
+                                Button {
+                                    userUnlockedPointer.toggle()
+                                } label: {
+                                    Label(
+                                        shouldLockPointer ? "释放指针锁定" : "启用指针锁定",
+                                        systemImage: shouldLockPointer ? "lock.open" : "scope"
+                                    )
+                                }
+                            }
+                            Button {
+                                controller.sendMouseButton(down: true, button: 2)
+                                controller.sendMouseButton(down: false, button: 2)
+                            } label: { Label("发送鼠标右键", systemImage: "computermouse") }
+                        }
+
+                        if controller.uiState.remoteDisplays.count > 1 {
+                            Menu("切换显示器") {
+                                ForEach(controller.uiState.remoteDisplays) { disp in
+                                    Button(disp.name) { controller.chooseDisplay(disp.id) }
+                                }
+                            }
+                        }
+
+                        Menu("画质 (\(controller.uiState.stats.quality.label))") {
+                            ForEach(VideoQuality.allCases) { q in
+                                Button(q.label) { controller.setQuality(q) }
+                            }
+                        }
+                        Menu("帧率 (\(controller.uiState.stats.frameRate) FPS)") {
+                            ForEach(supportedFrameRates, id: \.self) { fps in
+                                Button("\(fps) FPS") { controller.setFrameRate(fps) }
+                            }
+                        }
+                        if controller.uiState.hevcSupported {
+                            Menu("视频编码 (\(controller.uiState.videoCodec.label))") {
+                                Button("H.264") { controller.setVideoCodec(.h264) }
+                                Button("H.265") { controller.setVideoCodec(.hevc) }
+                            }
+                        }
+                        if controller.uiState.bitrateControlSupported {
+                            Menu("码率上限 (\(bitrateLimitLabel(controller.uiState.bitrateLimitMbps)))") {
+                                ForEach(supportedBitrateLimitsMbps, id: \.self) { mbps in
+                                    Button(bitrateLimitLabel(mbps)) { controller.setBitrateLimitMbps(mbps) }
+                                }
+                            }
+                        }
+
+                        Button {
+                            controller.setAudioEnabled(!controller.uiState.stats.audioEnabled)
+                        } label: {
                             Label(
-                                shouldLockPointer ? "释放指针锁定" : "启用指针锁定",
-                                systemImage: shouldLockPointer ? "lock.open" : "scope"
+                                controller.uiState.stats.audioEnabled ? "关闭系统声音" : "开启系统声音",
+                                systemImage: controller.uiState.stats.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash"
                             )
                         }
-                    }
-                    Button {
-                        controller.sendMouseButton(down: true, button: 2)
-                        controller.sendMouseButton(down: false, button: 2)
-                    } label: { Label("发送鼠标右键", systemImage: "computermouse") }
-                }
 
-                if controller.uiState.remoteDisplays.count > 1 {
-                    Menu("切换显示器") {
-                        ForEach(controller.uiState.remoteDisplays) { disp in
-                            Button(disp.name) { controller.chooseDisplay(disp.id) }
+                        if !controller.uiState.viewOnly {
+                            Button {
+                                controller.lockRemoteScreen()
+                            } label: {
+                                Label("锁定远端屏幕", systemImage: "lock.display")
+                            }
                         }
-                    }
-                }
 
-                Menu("画质 (\(controller.uiState.stats.quality.label))") {
-                    ForEach(VideoQuality.allCases) { q in
-                        Button(q.label) { controller.setQuality(q) }
-                    }
-                }
-                Menu("帧率 (\(controller.uiState.stats.frameRate) FPS)") {
-                    ForEach(supportedFrameRates, id: \.self) { fps in
-                        Button("\(fps) FPS") { controller.setFrameRate(fps) }
-                    }
-                }
-                if controller.uiState.hevcSupported {
-                    Menu("视频编码 (\(controller.uiState.videoCodec.label))") {
-                        Button("H.264") { controller.setVideoCodec(.h264) }
-                        Button("H.265") { controller.setVideoCodec(.hevc) }
-                    }
-                }
-                if controller.uiState.bitrateControlSupported {
-                    Menu("码率上限 (\(bitrateLimitLabel(controller.uiState.bitrateLimitMbps)))") {
-                        ForEach(supportedBitrateLimitsMbps, id: \.self) { mbps in
-                            Button(bitrateLimitLabel(mbps)) { controller.setBitrateLimitMbps(mbps) }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
+                        } label: {
+                            Label("收起工具栏", systemImage: "eye.slash")
                         }
-                    }
-                }
-
-                Button {
-                    controller.setAudioEnabled(!controller.uiState.stats.audioEnabled)
-                } label: {
-                    Label(
-                        controller.uiState.stats.audioEnabled ? "关闭系统声音" : "开启系统声音",
-                        systemImage: controller.uiState.stats.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash"
-                    )
-                }
-
-                if !controller.uiState.viewOnly {
-                    Button {
-                        controller.lockRemoteScreen()
                     } label: {
-                        Label("锁定远端屏幕", systemImage: "lock.display")
+                        Image(systemName: "slider.horizontal.3")
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 32)
                     }
                 }
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
-                } label: {
-                    Label("收起工具栏", systemImage: "eye.slash")
-                }
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .foregroundColor(.white)
-                    .padding(6)
+                .padding(.horizontal, 6)
+                .frame(height: 38)
+                .glassEffect(.regular.interactive(), in: .capsule)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.68))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .environment(\.colorScheme, .dark)
     }
 
     private var textInputBar: some View {
@@ -463,12 +474,12 @@ struct RemoteViewerView: View {
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { flushTextInput() }
             Button("发送") { flushTextInput() }
-                .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette, compact: true))
+                .buttonStyle(WwmmButtonStyle(kind: .primary, palette: .dark, compact: true))
                 .disabled(textInput.isEmpty)
         }
-        .padding(8)
-        .background(Color.black.opacity(0.75))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(10)
+        .wwmmGlassRounded(cornerRadius: 18)
+        .environment(\.colorScheme, .dark)
     }
 
     private var shortcutBar: some View {
@@ -489,26 +500,28 @@ struct RemoteViewerView: View {
             ("→", "Right")
         ]
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Button("右键") {
-                    controller.sendMouseButton(down: true, button: 2)
-                    controller.sendMouseButton(down: false, button: 2)
-                }
-                .shortcutChipStyle()
-
-                ForEach(items, id: \.1) { title, shortcut in
-                    Button(title) {
-                        controller.sendShortcut(shortcut)
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button("右键") {
+                        controller.sendMouseButton(down: true, button: 2)
+                        controller.sendMouseButton(down: false, button: 2)
                     }
                     .shortcutChipStyle()
+
+                    ForEach(items, id: \.1) { title, shortcut in
+                        Button(title) {
+                            controller.sendShortcut(shortcut)
+                        }
+                        .shortcutChipStyle()
+                    }
                 }
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
         }
         .padding(.vertical, 8)
-        .padding(.horizontal, 6)
-        .background(Color.black.opacity(0.72))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 8)
+        .wwmmGlassRounded(cornerRadius: 18)
+        .environment(\.colorScheme, .dark)
     }
 
     private func flushTextInput() {
@@ -524,9 +537,8 @@ private extension View {
         self
             .font(.system(size: 13, weight: .medium))
             .foregroundColor(.white)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(0.16))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .glassEffect(.clear.interactive(), in: .capsule)
     }
 }

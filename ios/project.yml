@@ -2,7 +2,7 @@ name: WwmmRemote
 options:
   bundleIdPrefix: com.wwmm.remote
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
   developmentLanguage: zh_CN
   createIntermediateGroups: true
 settings:

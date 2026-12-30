@@ -195,12 +195,7 @@ struct FullDesktopKeyboardPanel: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(active ? palette.accent : (cap.modifierBit != nil ? palette.button : palette.surface))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(active ? palette.accent : palette.border, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .modifier(KeyCapSurfaceModifier(active: active, isModifier: cap.modifierBit != nil, palette: palette))
         }
     }
 
@@ -225,6 +220,25 @@ struct FullDesktopKeyboardPanel: View {
         for bit in pressedBits.reversed() {
             held &= ~(1 << bit)
             controller.sendKey(down: false, usage: 224 + bit, mods: held, macKeyboard: true)
+        }
+    }
+}
+
+/// 键盘键帽表面样式：普通键保持高对比不透明，激活态黏滞修饰键切换为着色液态玻璃。
+private struct KeyCapSurfaceModifier: ViewModifier {
+    let active: Bool
+    let isModifier: Bool
+    let palette: WwmmPalette
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        if active {
+            content.glassEffect(.regular.tint(palette.accent).interactive(), in: shape)
+        } else {
+            content
+                .background(isModifier ? palette.button : palette.surface)
+                .overlay(shape.stroke(palette.border, lineWidth: 1))
+                .clipShape(shape)
         }
     }
 }

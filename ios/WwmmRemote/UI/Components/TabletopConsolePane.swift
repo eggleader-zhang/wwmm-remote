@@ -18,41 +18,42 @@ struct TabletopConsolePane: View {
                 }
                 .pickerStyle(.segmented)
 
-                Button {
-                    controller.setAudioEnabled(!controller.uiState.stats.audioEnabled)
-                } label: {
-                    Image(systemName: controller.uiState.stats.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
-                        .font(.system(size: 14))
-                        .foregroundColor(controller.uiState.stats.audioEnabled ? palette.accent : palette.secondary)
-                        .frame(width: 34, height: 32)
-                        .background(palette.button)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .accessibilityLabel(controller.uiState.stats.audioEnabled ? "关闭系统声音" : "开启系统声音")
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button {
+                            controller.setAudioEnabled(!controller.uiState.stats.audioEnabled)
+                        } label: {
+                            Image(systemName: controller.uiState.stats.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                .font(.system(size: 14))
+                                .foregroundColor(controller.uiState.stats.audioEnabled ? palette.accent : palette.secondary)
+                                .frame(width: 34, height: 32)
+                                .glassEffect(.regular.interactive(), in: .circle)
+                        }
+                        .accessibilityLabel(controller.uiState.stats.audioEnabled ? "关闭系统声音" : "开启系统声音")
 
-                Button {
-                    controller.lockRemoteScreen()
-                } label: {
-                    Image(systemName: "lock.display")
-                        .font(.system(size: 14))
-                        .foregroundColor(palette.secondary)
-                        .frame(width: 34, height: 32)
-                        .background(palette.button)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .accessibilityLabel("锁定远端屏幕")
+                        Button {
+                            controller.lockRemoteScreen()
+                        } label: {
+                            Image(systemName: "lock.display")
+                                .font(.system(size: 14))
+                                .foregroundColor(palette.secondary)
+                                .frame(width: 34, height: 32)
+                                .glassEffect(.regular.interactive(), in: .circle)
+                        }
+                        .accessibilityLabel("锁定远端屏幕")
 
-                Button {
-                    controller.disconnect()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 34, height: 32)
-                        .background(palette.dangerSolid)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Button {
+                            controller.disconnect()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 32)
+                                .glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .circle)
+                        }
+                        .accessibilityLabel("断开连接")
+                    }
                 }
-                .accessibilityLabel("断开连接")
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)

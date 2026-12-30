@@ -40,7 +40,7 @@ struct IPadWorkbenchView: View {
             sidebar
         } detail: {
             detailContent
-                .background(palette.window.ignoresSafeArea())
+                .background(WwmmAmbientBackdrop(palette: palette))
         }
         .navigationSplitViewStyle(.balanced)
     }
@@ -52,13 +52,16 @@ struct IPadWorkbenchView: View {
                     Image(systemName: "display.2")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(palette.accent)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("WWMM Remote")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(palette.text)
                         Text("iPad 工作台")
-                            .font(.system(size: 11))
-                            .foregroundColor(palette.muted)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .wwmmGlassCapsule(tint: palette.iosBadgeBg.opacity(0.65), interactive: false)
                     }
                 }
                 .padding(.vertical, 4)
@@ -90,23 +93,25 @@ struct IPadWorkbenchView: View {
         }
         .navigationTitle("WWMM")
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                if !identityStore.snapshotState.hasAccount {
+            GlassEffectContainer(spacing: 8) {
+                VStack(spacing: 8) {
+                    if !identityStore.snapshotState.hasAccount {
+                        Button {
+                            onOpenAuth()
+                        } label: {
+                            Label("登录账号", systemImage: "person.badge.plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                    }
                     Button {
-                        onOpenAuth()
+                        onOpenPairing(.discover)
                     } label: {
-                        Label("登录账号", systemImage: "person.badge.plus")
+                        Label("配对电脑", systemImage: "plus")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                    .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette, compact: true))
                 }
-                Button {
-                    onOpenPairing(.discover)
-                } label: {
-                    Label("配对电脑", systemImage: "plus")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette, compact: true))
             }
             .padding(14)
         }

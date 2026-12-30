@@ -11,7 +11,8 @@ struct SessionOverlayView: View {
 
     var body: some View {
         ZStack {
-            palette.window.opacity(0.95).ignoresSafeArea()
+            WwmmAmbientBackdrop(palette: palette)
+                .opacity(0.92)
             switch controller.uiState.phase {
             case .connecting:
                 statusCard(
@@ -32,18 +33,18 @@ struct SessionOverlayView: View {
             case .passwordRequired(let mode, let retry):
                 passwordCard(mode: mode, retry: retry)
             case .busyConfirm(let deviceName, let holderName):
-                WwmmCard(palette: palette) {
-                    VStack(spacing: 14) {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 32))
-                            .foregroundColor(palette.accent)
-                        Text("\(deviceName) 当前正被控制")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(palette.text)
-                        Text(holderName.isEmpty ? "另一台设备正在连接，是否强制接管？" : "当前持有者：\(holderName)。是否强制接管？")
-                            .font(.system(size: 13))
-                            .foregroundColor(palette.secondary)
-                            .multilineTextAlignment(.center)
+                VStack(spacing: 14) {
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 32))
+                        .foregroundColor(palette.accent)
+                    Text("\(deviceName) 当前正被控制")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(palette.text)
+                    Text(holderName.isEmpty ? "另一台设备正在连接，是否强制接管？" : "当前持有者：\(holderName)。是否强制接管？")
+                        .font(.system(size: 13))
+                        .foregroundColor(palette.secondary)
+                        .multilineTextAlignment(.center)
+                    GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
                             Button("取消") { controller.disconnect() }
                                 .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette))
@@ -53,8 +54,10 @@ struct SessionOverlayView: View {
                                 .frame(maxWidth: .infinity)
                         }
                     }
-                    .padding(8)
                 }
+                .padding(22)
+                .frame(maxWidth: 400)
+                .wwmmGlassRounded(cornerRadius: 22)
                 .padding(24)
             case .interrupted(let reason, let canRetry):
                 statusCard(
@@ -77,24 +80,24 @@ struct SessionOverlayView: View {
         primaryTitle: String?,
         primaryAction: (() -> Void)?
     ) -> some View {
-        WwmmCard(palette: palette) {
-            VStack(spacing: 14) {
-                if showProgress {
-                    ProgressView()
-                        .scaleEffect(1.2)
-                } else {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 32))
-                        .foregroundColor(palette.danger)
-                }
-                Text(title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(palette.text)
-                    .multilineTextAlignment(.center)
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundColor(palette.secondary)
-                    .multilineTextAlignment(.center)
+        VStack(spacing: 14) {
+            if showProgress {
+                ProgressView()
+                    .scaleEffect(1.2)
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 32))
+                    .foregroundColor(palette.danger)
+            }
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(palette.text)
+                .multilineTextAlignment(.center)
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundColor(palette.secondary)
+                .multilineTextAlignment(.center)
+            GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button("返回") { controller.disconnect() }
                         .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette))
@@ -106,28 +109,30 @@ struct SessionOverlayView: View {
                     }
                 }
             }
-            .padding(8)
         }
+        .padding(22)
+        .frame(maxWidth: 400)
+        .wwmmGlassRounded(cornerRadius: 22)
         .padding(24)
     }
 
     private func passwordCard(mode: String, retry: Bool) -> some View {
-        WwmmCard(palette: palette) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(mode == AccessModes.oneTimePassword ? "输入一次性访问密码" : "输入固定访问密码")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(palette.text)
-                if retry {
-                    Text("密码不正确，请重试。")
-                        .font(.system(size: 13))
-                        .foregroundColor(palette.danger)
-                }
-                SecureField("访问密码", text: $password)
-                    .textFieldStyle(.roundedBorder)
-                if mode == AccessModes.fixedPassword {
-                    Toggle("记住此电脑的访问密码", isOn: $remember)
-                        .font(.system(size: 13))
-                }
+        VStack(alignment: .leading, spacing: 14) {
+            Text(mode == AccessModes.oneTimePassword ? "输入一次性访问密码" : "输入固定访问密码")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(palette.text)
+            if retry {
+                Text("密码不正确，请重试。")
+                    .font(.system(size: 13))
+                    .foregroundColor(palette.danger)
+            }
+            SecureField("访问密码", text: $password)
+                .textFieldStyle(.roundedBorder)
+            if mode == AccessModes.fixedPassword {
+                Toggle("记住此电脑的访问密码", isOn: $remember)
+                    .font(.system(size: 13))
+            }
+            GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button("取消") { controller.disconnect() }
                         .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette))
@@ -141,8 +146,10 @@ struct SessionOverlayView: View {
                     .disabled(password.isEmpty)
                 }
             }
-            .padding(6)
         }
+        .padding(22)
+        .frame(maxWidth: 400)
+        .wwmmGlassRounded(cornerRadius: 22)
         .padding(24)
     }
 }

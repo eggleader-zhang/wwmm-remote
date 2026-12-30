@@ -86,7 +86,7 @@ extension Color {
     }
 }
 
-/// 统一 4 级按钮体系（Primary / Secondary / Ghost / Danger）。
+/// 统一 4 级按钮体系（iOS 26 原生 Liquid Glass 胶囊按钮）。
 struct WwmmButtonStyle: ButtonStyle {
     enum Kind {
         case primary
@@ -101,18 +101,30 @@ struct WwmmButtonStyle: ButtonStyle {
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let base = configuration.label
             .font(.system(size: compact ? 13 : 15, weight: .semibold))
             .foregroundColor(foreground)
-            .padding(.horizontal, compact ? 12 : 16)
-            .padding(.vertical, compact ? 7 : 11)
-            .background(background(pressed: configuration.isPressed))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(borderColor, lineWidth: borderWidth)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .opacity(configuration.isPressed ? 0.9 : 1.0)
+            .padding(.horizontal, compact ? 14 : 18)
+            .padding(.vertical, compact ? 8 : 11)
+            .contentShape(Capsule())
+
+        Group {
+            switch kind {
+            case .primary:
+                base.glassEffect(.regular.tint(palette.primary).interactive(), in: .capsule)
+            case .secondary:
+                base.glassEffect(.regular.interactive(), in: .capsule)
+            case .danger:
+                base.glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .capsule)
+            case .dangerSoft:
+                base.glassEffect(.regular.tint(palette.dangerFill).interactive(), in: .capsule)
+            case .ghost:
+                base
+                    .background(configuration.isPressed ? palette.pressed.opacity(0.45) : .clear)
+                    .clipShape(Capsule())
+            }
+        }
+        .opacity(configuration.isPressed ? 0.92 : 1.0)
     }
 
     private var foreground: Color {
@@ -123,26 +135,30 @@ struct WwmmButtonStyle: ButtonStyle {
         case .dangerSoft: return palette.danger
         }
     }
+}
 
-    private func background(pressed: Bool) -> Color {
-        switch kind {
-        case .primary: return pressed ? palette.primary.opacity(0.85) : palette.primary
-        case .secondary: return pressed ? palette.pressed : palette.button
-        case .ghost: return pressed ? palette.pressed.opacity(0.5) : .clear
-        case .danger: return pressed ? palette.dangerSolid.opacity(0.85) : palette.dangerSolid
-        case .dangerSoft: return pressed ? palette.dangerFill.opacity(0.8) : palette.dangerFill
+extension View {
+    /// 应用原生 iOS 26 液态玻璃胶囊材质（导航按钮、悬浮状态胶囊、快捷操作）。
+    func wwmmGlassCapsule(tint: Color? = nil, clear: Bool = false, interactive: Bool = true) -> some View {
+        var glass: Glass = clear ? .clear : .regular
+        if let tint {
+            glass = glass.tint(tint)
         }
+        if interactive {
+            glass = glass.interactive()
+        }
+        return self.glassEffect(glass, in: .capsule)
     }
 
-    private var borderColor: Color {
-        switch kind {
-        case .secondary: return palette.border
-        case .dangerSoft: return palette.dangerSoftBorder
-        default: return .clear
+    /// 应用原生 iOS 26 液态玻璃圆角容器材质（悬浮工具栏、会话状态弹层）。
+    func wwmmGlassRounded(cornerRadius: CGFloat = 18, tint: Color? = nil, clear: Bool = false, interactive: Bool = false) -> some View {
+        var glass: Glass = clear ? .clear : .regular
+        if let tint {
+            glass = glass.tint(tint)
         }
-    }
-
-    private var borderWidth: CGFloat {
-        (kind == .secondary || kind == .dangerSoft) ? 1 : 0
+        if interactive {
+            glass = glass.interactive()
+        }
+        return self.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
