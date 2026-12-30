@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct WwmmRemoteApp: App {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var container = AppContainer()
     @State private var showSettings = false
     @State private var showAuth = false
@@ -9,18 +10,35 @@ struct WwmmRemoteApp: App {
 
     var body: some Scene {
         WindowGroup {
-            HomeView(
-                identityStore: container.identityStore,
-                networkBridge: container.networkBridge,
-                lanDiscovery: container.lanDiscovery,
-                repository: container.repository,
-                onConnect: { device, viewOnly in
-                    container.sessionController.connect(to: device, viewOnly: viewOnly)
-                },
-                onOpenSettings: { showSettings = true },
-                onOpenAuth: { showAuth = true },
-                onOpenPairing: { mode in pairingMode = mode }
-            )
+            Group {
+                if horizontalSizeClass == .regular {
+                    IPadWorkbenchView(
+                        identityStore: container.identityStore,
+                        networkBridge: container.networkBridge,
+                        lanDiscovery: container.lanDiscovery,
+                        repository: container.repository,
+                        hardwareInputMonitor: container.hardwareInputMonitor,
+                        onConnect: { device, viewOnly in
+                            container.sessionController.connect(to: device, viewOnly: viewOnly)
+                        },
+                        onOpenAuth: { showAuth = true },
+                        onOpenPairing: { mode in pairingMode = mode }
+                    )
+                } else {
+                    HomeView(
+                        identityStore: container.identityStore,
+                        networkBridge: container.networkBridge,
+                        lanDiscovery: container.lanDiscovery,
+                        repository: container.repository,
+                        onConnect: { device, viewOnly in
+                            container.sessionController.connect(to: device, viewOnly: viewOnly)
+                        },
+                        onOpenSettings: { showSettings = true },
+                        onOpenAuth: { showAuth = true },
+                        onOpenPairing: { mode in pairingMode = mode }
+                    )
+                }
+            }
             .onAppear {
                 container.startServices()
             }
@@ -28,6 +46,7 @@ struct WwmmRemoteApp: App {
                 SettingsView(
                     identityStore: container.identityStore,
                     networkBridge: container.networkBridge,
+                    hardwareInputMonitor: container.hardwareInputMonitor,
                     onOpenAuth: { showAuth = true }
                 )
             }
@@ -51,7 +70,11 @@ struct WwmmRemoteApp: App {
                     if !presented { container.sessionController.disconnect() }
                 }
             )) {
-                RemoteViewerView(controller: container.sessionController)
+                RemoteViewerView(
+                    controller: container.sessionController,
+                    identityStore: container.identityStore,
+                    hardwareInputMonitor: container.hardwareInputMonitor
+                )
             }
         }
     }

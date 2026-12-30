@@ -292,7 +292,7 @@ struct PairedPeer: Codable, Equatable {
     }
 }
 
-/// 用户偏好设置。
+/// 用户偏好设置（向后兼容旧版持久化 JSON）。
 struct UserPreferences: Codable, Equatable {
     var preferredQuality: VideoQuality = .fullHD
     var preferredFps: Int = 60
@@ -300,6 +300,36 @@ struct UserPreferences: Codable, Equatable {
     var defaultTouchMode: TouchMode = .trackpad
     var autoClipboard: Bool = true
     var deviceName: String = ""
+    /// 外接键鼠接入时自动隐藏虚拟快捷键栏与软键盘栏。
+    var autoHideVirtualControlsWithHardwareInput: Bool = true
+    /// 外接鼠标/触控板接入时在远控会话中默认启用指针锁定相对模式。
+    var preferPointerLock: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case preferredQuality
+        case preferredFps
+        case preferredCodec
+        case defaultTouchMode
+        case autoClipboard
+        case deviceName
+        case autoHideVirtualControlsWithHardwareInput
+        case preferPointerLock
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preferredQuality = try c.decodeIfPresent(VideoQuality.self, forKey: .preferredQuality) ?? .fullHD
+        preferredFps = try c.decodeIfPresent(Int.self, forKey: .preferredFps) ?? 60
+        preferredCodec = try c.decodeIfPresent(VideoCodec.self, forKey: .preferredCodec) ?? .h264
+        defaultTouchMode = try c.decodeIfPresent(TouchMode.self, forKey: .defaultTouchMode) ?? .trackpad
+        autoClipboard = try c.decodeIfPresent(Bool.self, forKey: .autoClipboard) ?? true
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        autoHideVirtualControlsWithHardwareInput =
+            try c.decodeIfPresent(Bool.self, forKey: .autoHideVirtualControlsWithHardwareInput) ?? true
+        preferPointerLock = try c.decodeIfPresent(Bool.self, forKey: .preferPointerLock) ?? true
+    }
 }
 
 /// 首页展示用的合并设备模型（仅含可控桌面设备，排除 Android/iOS）。

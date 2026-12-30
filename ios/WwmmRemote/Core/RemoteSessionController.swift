@@ -257,7 +257,7 @@ final class RemoteSessionController: ObservableObject, NetworkBridgeListener {
         moveCursor(normalized: next)
     }
 
-    func sendMouseButton(down: Bool, button: Int = 1, normalized point: CGPoint? = nil) {
+    func sendMouseButton(down: Bool, button: Int = 1, mods: Int = 0, normalized point: CGPoint? = nil) {
         guard canSendInput() else { return }
         let pt = point ?? cursorNormalized
         let clamped = CGPoint(x: max(0, min(1, pt.x)), y: max(0, min(1, pt.y)))
@@ -265,15 +265,15 @@ final class RemoteSessionController: ObservableObject, NetworkBridgeListener {
         let x = Int((clamped.x * 65535.0).rounded())
         let y = Int((clamped.y * 65535.0).rounded())
         inputSeq &+= 1
-        sendControlFrame(InputEncoder.packButton(down: down, sequence: inputSeq, x: x, y: y, button: button))
+        sendControlFrame(InputEncoder.packButton(down: down, sequence: inputSeq, x: x, y: y, mods: mods, button: button))
     }
 
-    func sendWheel(dx: Int, dy: Int, pixels: Bool = true) {
+    func sendWheel(dx: Int, dy: Int, pixels: Bool = true, mods: Int = 0) {
         guard canSendInput() else { return }
         let x = Int((cursorNormalized.x * 65535.0).rounded())
         let y = Int((cursorNormalized.y * 65535.0).rounded())
         inputSeq &+= 1
-        sendControlFrame(InputEncoder.packWheel(sequence: inputSeq, x: x, y: y, pixels: pixels, dx: dx, dy: dy))
+        sendControlFrame(InputEncoder.packWheel(sequence: inputSeq, x: x, y: y, mods: mods, pixels: pixels, dx: dx, dy: dy))
     }
 
     func sendText(_ text: String) {
@@ -283,9 +283,9 @@ final class RemoteSessionController: ObservableObject, NetworkBridgeListener {
         }
     }
 
-    func sendKey(down: Bool, usage: Int, letter: Character? = nil, mods: Int = 0) {
+    func sendKey(down: Bool, usage: Int, letter: Character? = nil, mods: Int = 0, macKeyboard: Bool = false) {
         guard canSendInput() else { return }
-        sendControlFrame(InputEncoder.packKey(down: down, hidUsage: usage, letter: letter, mods: mods))
+        sendControlFrame(InputEncoder.packKey(down: down, hidUsage: usage, letter: letter, mods: mods, macKeyboard: macKeyboard))
     }
 
     func sendShortcut(_ name: String) {

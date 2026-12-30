@@ -1,12 +1,14 @@
 import SwiftUI
 
-/// 全屏远程桌面查看器（对应 Penpot `iOS · 06` 横屏与竖屏自适应）：
+/// 全屏远程桌面查看器（对应 Penpot `iOS · 06` 与 `iPad · 11` Magic Keyboard 沉浸模式）：
 /// - Metal 零拷贝 NV12 渲染；
 /// - 触控板相对手势与直接触控手势切换；
-/// - 可收起控制栏、显示器/画质/帧率/编码/码率上限调节、音频开关、系统输入法桥接与快捷键条。
+/// - iPadOS 外接 Magic Keyboard / 蓝牙键鼠接入时支持 USB HID 透传、prefersPointerLocked 相对指针模式与自动隐藏虚拟控件。
 struct RemoteViewerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: RemoteSessionController
+    @ObservedObject var identityStore: DeviceIdentityStore
+    @ObservedObject var hardwareInputMonitor: HardwareInputMonitor
 
     @State private var toolbarVisible = true
     @State private var showShortcutBar = false
@@ -14,8 +16,41 @@ struct RemoteViewerView: View {
     @State private var textInput = ""
     @State private var lastDragLocation: CGPoint?
     @State private var dragStartAt: Date?
+    @State private var userUnlockedPointer = false
+    @State private var activePointerLockState = false
 
     private var palette: WwmmPalette { .resolve(colorScheme) }
+
+    private var preferences: UserPreferences {
+        identityStore.snapshotState.preferences
+    }
+
+    private var shouldLockPointer: Bool {
+        HardwareInputPolicy.shouldLockPointer(
+            isViewing: controller.uiState.phase == .viewing,
+            viewOnly: controller.uiState.viewOnly,
+            hasHardwarePointer: hardwareInputMonitor.hasHardwarePointer,
+            preferPointerLock: preferences.preferPointerLock,
+            userUnlockedManually: userUnlockedPointer
+        )
+    }
+
+    private var hideVirtualControls: Bool {
+        HardwareInputPolicy.shouldHideVirtualControls(
+            hasHardwareInput: hardwareInputMonitor.hasAnyHardwareInput,
+            autoHideEnabled: preferences.autoHideVirtualControlsWithHardwareInput
+        )
+    }
+
+    private var showLocalCursor: Bool {
+        HardwareInputPolicy.shouldShowLocalVirtualCursor(
+            isViewing: controller.uiState.phase == .viewing,
+            viewOnly: controller.uiState.viewOnly,
+            touchMode: controller.uiState.touchMode,
+            pointerLocked: activePointerLockState,
+            hasHardwarePointer: hardwareInputMonitor.hasHardwarePointer
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -26,12 +61,24 @@ struct RemoteViewerView: View {
                     MetalVideoView(frameStore: controller.frameStore)
                         .ignoresSafeArea()
 
-                    if !controller.uiState.viewOnly && controller.uiState.touchMode == .trackpad && controller.uiState.phase == .viewing {
+                    if showLocalCursor {
                         virtualCursor(in: geo.size)
                     }
 
                     if controller.uiState.phase == .viewing && !controller.uiState.viewOnly {
                         gestureLayer(size: geo.size)
+                            .allowsHitTesting(!activePointerLockState)
+
+                        // 硬件键鼠与指针锁定原生承载层
+                        HardwareInputSurface(
+                            controller: controller,
+                            active: controller.uiState.phase == .viewing && !controller.uiState.viewOnly,
+                            pointerLocked: shouldLockPointer,
+                            onPointerLockChanged: { locked in
+                                activePointerLockState = locked
+                            }
+                        )
+                        .allowsHitTesting(hardwareInputMonitor.hasHardwarePointer || shouldLockPointer)
                     }
                 }
             }
@@ -43,36 +90,20 @@ struct RemoteViewerView: View {
                             .padding(.horizontal, 12)
                             .padding(.top, 8)
                     } else {
-                        HStack {
-                            Spacer()
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = true }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle().fill(palette.online).frame(width: 7, height: 7)
-                                    Text(controller.uiState.stats.formatSummary())
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                        .foregroundColor(.white)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.65))
-                                .clipShape(Capsule())
-                            }
+                        collapsedStatusPill
                             .padding(.top, 8)
                             .padding(.trailing, 12)
-                        }
                     }
 
                     Spacer()
 
-                    if showTextInput {
+                    if showTextInput && !hideVirtualControls {
                         textInputBar
                             .padding(.horizontal, 12)
                             .padding(.bottom, 6)
                     }
 
-                    if showShortcutBar && !controller.uiState.viewOnly {
+                    if showShortcutBar && !controller.uiState.viewOnly && !hideVirtualControls {
                         shortcutBar
                             .padding(.horizontal, 12)
                             .padding(.bottom, 10)
@@ -87,6 +118,49 @@ struct RemoteViewerView: View {
             if next == .idle {
                 showShortcutBar = false
                 showTextInput = false
+                userUnlockedPointer = false
+                activePointerLockState = false
+            } else if next == .viewing && hideVirtualControls {
+                // 外接键鼠接入时自动收起虚拟控件与顶栏，保留极简状态胶囊。
+                showShortcutBar = false
+                showTextInput = false
+                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
+            }
+        }
+        .onChange(of: hardwareInputMonitor.hasAnyHardwareInput) { _, hasInput in
+            if hasInput && preferences.autoHideVirtualControlsWithHardwareInput && controller.uiState.phase == .viewing {
+                showShortcutBar = false
+                showTextInput = false
+                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
+            }
+        }
+    }
+
+    private var collapsedStatusPill: some View {
+        HStack {
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = true }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle().fill(palette.online).frame(width: 7, height: 7)
+                    if activePointerLockState {
+                        Image(systemName: "scope")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                    } else if hardwareInputMonitor.hasHardwareKeyboard {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                    Text(controller.uiState.stats.formatSummary())
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.65))
+                .clipShape(Capsule())
             }
         }
     }
@@ -122,16 +196,13 @@ struct RemoteViewerView: View {
                             let pt = normalizedPoint(at: value.location, containerSize: size)
                             if dragStartAt == nil {
                                 dragStartAt = Date()
-                                controller.moveCursor(normalized: pt)
-                            } else {
-                                controller.moveCursor(normalized: pt)
                             }
+                            controller.moveCursor(normalized: pt)
                         }
                     }
                     .onEnded { value in
                         let dist = hypot(value.translation.width, value.translation.height)
-                        let isTap = dist < 8
-                        if isTap {
+                        if dist < 8 {
                             if controller.uiState.touchMode == .directTouch {
                                 let pt = normalizedPoint(at: value.location, containerSize: size)
                                 controller.sendMouseButton(down: true, button: 1, normalized: pt)
@@ -179,10 +250,21 @@ struct RemoteViewerView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(controller.uiState.deviceName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(controller.uiState.deviceName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if hardwareInputMonitor.hasAnyHardwareInput {
+                        Text(activePointerLockState ? "指针已锁定" : "键鼠已接管")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                }
                 Text(controller.uiState.stats.formatSummary())
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.82))
@@ -191,7 +273,18 @@ struct RemoteViewerView: View {
 
             Spacer()
 
-            if !controller.uiState.viewOnly {
+            if !controller.uiState.viewOnly && hardwareInputMonitor.hasHardwarePointer {
+                Button {
+                    userUnlockedPointer.toggle()
+                } label: {
+                    Image(systemName: shouldLockPointer ? "lock.fill" : "lock.open")
+                        .foregroundColor(shouldLockPointer ? palette.accent : .white)
+                }
+                .padding(6)
+                .accessibilityLabel(shouldLockPointer ? "释放指针锁定" : "锁定指针")
+            }
+
+            if !controller.uiState.viewOnly && !hideVirtualControls {
                 Button {
                     showTextInput.toggle()
                 } label: {
@@ -210,7 +303,6 @@ struct RemoteViewerView: View {
             }
 
             Menu {
-                // 触控模式
                 if !controller.uiState.viewOnly {
                     Picker("触控模式", selection: Binding(
                         get: { controller.uiState.touchMode },
@@ -218,13 +310,22 @@ struct RemoteViewerView: View {
                     )) {
                         ForEach(TouchMode.allCases) { m in Text(m.label).tag(m) }
                     }
+                    if hardwareInputMonitor.hasHardwarePointer {
+                        Button {
+                            userUnlockedPointer.toggle()
+                        } label: {
+                            Label(
+                                shouldLockPointer ? "释放指针锁定" : "启用指针锁定",
+                                systemImage: shouldLockPointer ? "lock.open" : "scope"
+                            )
+                        }
+                    }
                     Button {
                         controller.sendMouseButton(down: true, button: 2)
                         controller.sendMouseButton(down: false, button: 2)
                     } label: { Label("发送鼠标右键", systemImage: "computermouse") }
                 }
 
-                // 显示器切换
                 if controller.uiState.remoteDisplays.count > 1 {
                     Menu("切换显示器") {
                         ForEach(controller.uiState.remoteDisplays) { disp in
@@ -233,7 +334,6 @@ struct RemoteViewerView: View {
                     }
                 }
 
-                // 画质 / 帧率 / 编码 / 码率
                 Menu("画质 (\(controller.uiState.stats.quality.label))") {
                     ForEach(VideoQuality.allCases) { q in
                         Button(q.label) { controller.setQuality(q) }
@@ -258,7 +358,6 @@ struct RemoteViewerView: View {
                     }
                 }
 
-                // 音频开关
                 Button {
                     controller.setAudioEnabled(!controller.uiState.stats.audioEnabled)
                 } label: {
