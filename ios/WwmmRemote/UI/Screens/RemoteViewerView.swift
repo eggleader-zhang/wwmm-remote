@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// 全屏远程桌面查看器（对应 Penpot `iOS · 06` 与 `iPad · 11` Magic Keyboard 沉浸模式）：
-/// - Metal 零拷贝 NV12 渲染；
-/// - 触控板相对手势与直接触控手势切换；
-/// - iPadOS 外接 Magic Keyboard / 蓝牙键鼠接入时支持 USB HID 透传、prefersPointerLocked 相对指针模式与自动隐藏虚拟控件。
+/// 全屏远程桌面查看器（统一支持 iPhone 直板、iPad Magic Keyboard 与 iPhone Duo 半折悬停态）：
+/// - 直板 / 平板 / 展开态：全屏 Metal 画面 + 触屏手势或 Magic Keyboard `prefersPointerLocked`；
+/// - 半折悬停态（iOS 27.1+）：原生 `ArrangementView(.split)` 上半屏画面 + 下半屏精准触控板 / 5 行桌面键盘。
 struct RemoteViewerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: RemoteSessionController
     @ObservedObject var identityStore: DeviceIdentityStore
     @ObservedObject var hardwareInputMonitor: HardwareInputMonitor
 
+    @State private var foldPosture: FoldPosture
     @State private var toolbarVisible = true
     @State private var showShortcutBar = false
     @State private var showTextInput = false
@@ -18,6 +18,18 @@ struct RemoteViewerView: View {
     @State private var dragStartAt: Date?
     @State private var userUnlockedPointer = false
     @State private var activePointerLockState = false
+
+    init(
+        controller: RemoteSessionController,
+        identityStore: DeviceIdentityStore,
+        hardwareInputMonitor: HardwareInputMonitor,
+        initialFoldPosture: FoldPosture = .flat
+    ) {
+        self.controller = controller
+        self.identityStore = identityStore
+        self.hardwareInputMonitor = hardwareInputMonitor
+        self._foldPosture = State(initialValue: initialFoldPosture)
+    }
 
     private var palette: WwmmPalette { .resolve(colorScheme) }
 
@@ -52,7 +64,82 @@ struct RemoteViewerView: View {
         )
     }
 
+    private var useTabletopSplit: Bool {
+        FoldableLayoutPolicy.shouldUseTabletopViewer(
+            posture: foldPosture,
+            viewOnly: controller.uiState.viewOnly,
+            hasHardwareInput: hardwareInputMonitor.hasAnyHardwareInput,
+            autoHideVirtualControls: preferences.autoHideVirtualControlsWithHardwareInput
+        )
+    }
+
     var body: some View {
+        Group {
+            if controller.uiState.phase == .viewing && useTabletopSplit {
+                if #available(iOS 27.1, *) {
+                    ArrangementView {
+                        tabletopPrimaryVideoPane
+                    } secondary: {
+                        TabletopConsolePane(controller: controller)
+                    }
+                    .arrangementViewStyle(.split)
+                } else {
+                    standardViewerBody
+                }
+            } else {
+                standardViewerBody
+            }
+        }
+        .observeFoldPosture($foldPosture)
+        .statusBarHidden(controller.uiState.phase == .viewing && !toolbarVisible && !useTabletopSplit)
+        .onChange(of: controller.uiState.phase) { _, next in
+            if next == .idle {
+                showShortcutBar = false
+                showTextInput = false
+                userUnlockedPointer = false
+                activePointerLockState = false
+            } else if next == .viewing && hideVirtualControls {
+                showShortcutBar = false
+                showTextInput = false
+                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
+            }
+        }
+        .onChange(of: hardwareInputMonitor.hasAnyHardwareInput) { _, hasInput in
+            if hasInput && preferences.autoHideVirtualControlsWithHardwareInput && controller.uiState.phase == .viewing {
+                showShortcutBar = false
+                showTextInput = false
+                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
+            }
+        }
+    }
+
+    private var tabletopPrimaryVideoPane: some View {
+        ZStack(alignment: .topTrailing) {
+            Color(hex: 0x0C121D).ignoresSafeArea()
+            GeometryReader { geo in
+                ZStack {
+                    MetalVideoView(frameStore: controller.frameStore)
+                    if showLocalCursor {
+                        virtualCursor(in: geo.size)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Circle().fill(palette.online).frame(width: 7, height: 7)
+                Text("悬停模式 · \(controller.uiState.stats.formatSummary())")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.black.opacity(0.65))
+            .clipShape(Capsule())
+            .padding(10)
+        }
+    }
+
+    private var standardViewerBody: some View {
         ZStack {
             Color(hex: 0x0C121D).ignoresSafeArea()
 
@@ -69,7 +156,6 @@ struct RemoteViewerView: View {
                         gestureLayer(size: geo.size)
                             .allowsHitTesting(!activePointerLockState)
 
-                        // 硬件键鼠与指针锁定原生承载层
                         HardwareInputSurface(
                             controller: controller,
                             active: controller.uiState.phase == .viewing && !controller.uiState.viewOnly,
@@ -111,27 +197,6 @@ struct RemoteViewerView: View {
                 }
             } else {
                 SessionOverlayView(controller: controller)
-            }
-        }
-        .statusBarHidden(controller.uiState.phase == .viewing && !toolbarVisible)
-        .onChange(of: controller.uiState.phase) { _, next in
-            if next == .idle {
-                showShortcutBar = false
-                showTextInput = false
-                userUnlockedPointer = false
-                activePointerLockState = false
-            } else if next == .viewing && hideVirtualControls {
-                // 外接键鼠接入时自动收起虚拟控件与顶栏，保留极简状态胶囊。
-                showShortcutBar = false
-                showTextInput = false
-                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
-            }
-        }
-        .onChange(of: hardwareInputMonitor.hasAnyHardwareInput) { _, hasInput in
-            if hasInput && preferences.autoHideVirtualControlsWithHardwareInput && controller.uiState.phase == .viewing {
-                showShortcutBar = false
-                showTextInput = false
-                withAnimation(.easeInOut(duration: 0.2)) { toolbarVisible = false }
             }
         }
     }
