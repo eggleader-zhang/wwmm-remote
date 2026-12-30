@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_TOOLCHAIN_FILE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS deployment target")
 endif()
-project(WWMMRemote VERSION 3.4.3 LANGUAGES C CXX)
+project(WWMMRemote VERSION 3.4.4 LANGUAGES C CXX)
 set(WWMM_BUILD_NUMBER 0 CACHE STRING "Native package build number")
 configure_file(src/release_version.h.in release_version.h @ONLY)
 set(wwmm_bundle_build "${PROJECT_VERSION}")
@@ -75,7 +75,8 @@ if(APPLE)
         "-framework CoreMedia" "-framework CoreVideo" "-framework CoreGraphics" "-framework Metal" "-framework QuartzCore" "-framework AppKit"
         "-framework ApplicationServices" "-framework Carbon" "-framework AudioToolbox" "-framework ColorSync" "-framework IOKit")
 elseif(WIN32)
-    target_sources(wwmm_widgets PRIVATE platform/windows/keyboard_grab.cpp platform/windows/console_bridge.cpp)
+    target_sources(wwmm_widgets PRIVATE platform/windows/keyboard_grab.cpp platform/windows/console_bridge.cpp
+        platform/windows/wheel_source.cpp platform/windows/wheel_source.h)
     target_link_libraries(wwmm_widgets PRIVATE user32 advapi32)
     add_library(wwmm_native STATIC platform/windows/desktop.cpp platform/windows/graphics_capture.cpp
         platform/windows/console_session.cpp platform/windows/headless_workspace.cpp platform/windows/display_target.cpp platform/windows/pointer.cpp platform/windows/input.cpp platform/windows/audio.cpp platform/windows/virtual_display.cpp)
@@ -163,7 +164,8 @@ if(BUILD_TESTING)
     wwmm_qt_test(wwmm_readonly_desktop wwmm_desktop_tests)
     # 完整测试集在本地运行，发行构建单独执行关键路径冒烟和公网集成测试。
     wwmm_qt_test(wwmm_ci_smoke wwmm_desktop_tests
-             noTrustNoScreen controlConsentAndDelivery windowsMonitorHotplug macDisplayPlan)
+             noTrustNoScreen controlConsentAndDelivery windowsMonitorHotplug macDisplayPlan
+             windowsWheelDirection windowsWheelFallback)
     set_tests_properties(wwmm_ci_smoke PROPERTIES TIMEOUT 30)
 endif()
 

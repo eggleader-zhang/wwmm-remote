@@ -2,6 +2,7 @@
 #include "transfer_bar.h"
 #ifdef Q_OS_WIN
 #include "../platform/windows/keyboard_grab.h"
+#include "../platform/windows/wheel_source.h"
 #include <QApplication>
 #endif
 #include <QDragEnterEvent>
@@ -15,12 +16,12 @@
 
 namespace wwmm {
 QPoint adjustWheelDelta(QPoint delta, bool eventInverted, bool fromTouchPad, DesktopOS localOs,
-                        DesktopOS peerOs, bool naturalScroll)
+                        DesktopOS peerOs, bool naturalScroll, bool windowsPadReversed)
 {
-    // Windows 精密触控板通常已由系统处理自然滚动。
     if (peerOs != DesktopOS::macOS || (localOs != DesktopOS::macOS && localOs != DesktopOS::windows))
         return delta;
-    const bool currentNatural = eventInverted || (localOs == DesktopOS::windows && fromTouchPad);
+    const bool naturalPad = localOs == DesktopOS::windows && fromTouchPad && !windowsPadReversed;
+    const bool currentNatural = eventInverted || naturalPad;
     return naturalScroll == currentNatural ? delta : -delta;
 }
 
@@ -167,14 +168,42 @@ InputWindow::InputWindow(bool interactive) : interactive_(interactive)
         }
     });
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-        updateKeyboardGrab();
+        updateInputCapture();
         if (state != Qt::ApplicationActive && interactive_)
             resetInput();
     });
-    connect(qApp, &QGuiApplication::focusObjectChanged, this, [this] { updateKeyboardGrab(); });
+    connect(qApp, &QGuiApplication::focusObjectChanged, this, [this] { updateInputCapture(); });
 }
 
 InputWindow::~InputWindow() = default;
+
+void InputWindow::setPeerOS(DesktopOS os)
+{
+    peerOS_ = os;
+#ifdef Q_OS_WIN
+    updateWheelSource();
+#endif
+}
+
+#ifdef Q_OS_WIN
+void InputWindow::updateWheelSource()
+{
+    if (!interactive_ || !ready_ || !focused_ || peerOS_ != DesktopOS::macOS || !handle() ||
+        QGuiApplication::applicationState() != Qt::ApplicationActive ||
+        QGuiApplication::platformName() != QStringLiteral("windows")) {
+        wheelSource_.reset();
+    } else if (!wheelSource_) {
+        wheelSource_ = std::make_unique<WindowsWheelSource>(winId());
+    }
+}
+
+bool InputWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result)
+{
+    if (wheelSource_ && message && type == "windows_generic_MSG")
+        wheelSource_->observe(message);
+    return QWindow::nativeEvent(type, message, result);
+}
+#endif
 
 void InputWindow::setMacKeyboard(bool enabled)
 {
@@ -182,7 +211,7 @@ void InputWindow::setMacKeyboard(bool enabled)
         return;
     macKeyboard_ = enabled;
     resetInput(false); // The session fences the old mode with a reliable Reset.
-    updateKeyboardGrab();
+    updateInputCapture();
 }
 
 bool InputWindow::keyboardGrabbed() const
@@ -194,9 +223,10 @@ bool InputWindow::keyboardGrabbed() const
 #endif
 }
 
-void InputWindow::updateKeyboardGrab()
+void InputWindow::updateInputCapture()
 {
 #ifdef Q_OS_WIN
+    updateWheelSource();
     const bool active = macKeyboard_ && interactive_ && ready_ && focused_ && isVisible() &&
                         QGuiApplication::applicationState() == Qt::ApplicationActive &&
                         QGuiApplication::focusObject() == this && !QApplication::activePopupWidget();
@@ -227,7 +257,7 @@ void InputWindow::updateKeyboardGrab()
     connect(grab_.get(), &WindowsKeyboardGrab::releaseRequested, this, [this, generation] {
         if (generation == grabGeneration_) {
             focused_ = false;
-            updateKeyboardGrab();
+            updateInputCapture();
             resetInput();
             emit keyboardReleaseRequested();
         }
@@ -249,7 +279,7 @@ void InputWindow::updateKeyboardGrab()
 void InputWindow::presented()
 {
     ready_ = true;
-    updateKeyboardGrab();
+    updateInputCapture();
     if (focused_)
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
     emit firstPictureShown();
@@ -259,7 +289,7 @@ void InputWindow::changeDisplay()
 {
     resetInput();
     ready_ = false;
-    updateKeyboardGrab();
+    updateInputCapture();
     picture_ = {};
     emit pictureSizeChanged();
 }
@@ -281,7 +311,7 @@ void InputWindow::setInputFocus(InputFocus kind)
         return;
     cancelPreedit();
     focus_ = kind;
-    updateKeyboardGrab();
+    updateInputCapture();
     if (QGuiApplication::focusObject() == this)
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
 }
@@ -293,7 +323,7 @@ void InputWindow::setPhysicalKeyPassthrough(bool enabled)
     physicalKeyPassthrough_ = enabled;
     if (enabled)
         cancelPreedit();
-    updateKeyboardGrab();
+    updateInputCapture();
     if (QGuiApplication::focusObject() == this)
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
 }
@@ -426,6 +456,15 @@ bool InputWindow::wheel(QWheelEvent *w)
 {
     if (!focused_)
         return true;
+    bool fromTouchPad = w->device() && w->device()->type() == QInputDevice::DeviceType::TouchPad;
+    bool windowsPadReversed = false;
+#ifdef Q_OS_WIN
+    if (wheelSource_) {
+        // 先消费来源，再检查画面范围，避免黑边上的事件遗留到下一笔输入。
+        fromTouchPad = isTouchPad(wheelSource_->take(quint32(w->timestamp()), w->angleDelta()), fromTouchPad);
+        windowsPadReversed = fromTouchPad && WindowsWheelSource::reversed();
+    }
+#endif
     const auto scale = devicePixelRatio();
     auto p = screenPoint(w->position() * scale, size() * scale, picture_, buttons_ != 0, viewport_);
     if (!p)
@@ -433,9 +472,8 @@ bool InputWindow::wheel(QWheelEvent *w)
     InputEvent e;
     e.kind = InputKind::Wheel;
     e.pixels = !w->pixelDelta().isNull();
-    const bool fromTouchPad = w->device() && w->device()->type() == QInputDevice::DeviceType::TouchPad;
     const auto delta = adjustWheelDelta(e.pixels ? w->pixelDelta() : w->angleDelta(), w->inverted(),
-                                        fromTouchPad, localOS(), peerOS_, naturalScroll_);
+                                        fromTouchPad, localOS(), peerOS_, naturalScroll_, windowsPadReversed);
     if (delta.isNull())
         return true;
     e.dx = qint16(qBound(-32767, delta.x(), 32767));
@@ -483,12 +521,12 @@ bool InputWindow::event(QEvent *ev)
     }
     if (ev->type() == QEvent::FocusIn) {
         focused_ = true;
-        updateKeyboardGrab();
+        updateInputCapture();
         QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
     }
     if (ev->type() == QEvent::FocusOut || ev->type() == QEvent::Hide) {
         focused_ = false;
-        updateKeyboardGrab();
+        updateInputCapture();
         resetInput();
     }
     if (!ready_)

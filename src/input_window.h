@@ -8,8 +8,9 @@
 
 namespace wwmm {
 QPoint adjustWheelDelta(QPoint delta, bool eventInverted, bool fromTouchPad, DesktopOS localOs,
-                        DesktopOS peerOs, bool naturalScroll);
+                        DesktopOS peerOs, bool naturalScroll, bool windowsPadReversed = false);
 class WindowsKeyboardGrab;
+class WindowsWheelSource;
 class InputWindow final : public QWindow {
     Q_OBJECT
   public:
@@ -39,7 +40,7 @@ class InputWindow final : public QWindow {
     bool physicalKeyPassthrough() const { return physicalKeyPassthrough_; }
     void setNaturalScroll(bool enabled) { naturalScroll_ = enabled; }
     bool naturalScroll() const { return naturalScroll_; }
-    void setPeerOS(DesktopOS os) { peerOS_ = os; }
+    void setPeerOS(DesktopOS os);
     void releaseInput() { resetInput(); }
     bool keyboardGrabbed() const;
 
@@ -59,10 +60,13 @@ class InputWindow final : public QWindow {
 
   protected:
     bool event(QEvent *event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override;
+#endif
 
   private:
     void resetInput(bool notify = true);
-    void updateKeyboardGrab();
+    void updateInputCapture();
     void cancelPreedit();
     void handleKey(QKeyEvent *event);
     void sendMove(ScreenPoint point);
@@ -80,6 +84,8 @@ class InputWindow final : public QWindow {
     bool macKeyboard_ = false;
     bool physicalKeyPassthrough_ = false;
 #ifdef Q_OS_WIN
+    void updateWheelSource();
+    std::unique_ptr<WindowsWheelSource> wheelSource_;
     std::unique_ptr<WindowsKeyboardGrab> grab_;
     quint64 grabGeneration_ = 0;
 #endif

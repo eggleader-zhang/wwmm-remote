@@ -11,6 +11,7 @@
 #include "../platform/macos/presentation.h"
 #include "../platform/windows/console_bridge.h"
 #include "../platform/windows/console_session.h"
+#include "../platform/windows/wheel_source.h"
 #include <QLocalServer>
 #include "video_packets.h"
 #include "video_link.h"
@@ -733,6 +734,63 @@ class DesktopTest final : public QObject
                                  (local == DesktopOS::windows && (touch || inverted) != enabled));
                             QCOMPARE(adjustWheelDelta(delta, inverted, touch, local, peer, enabled), flip ? -delta : delta);
                         }
+    }
+
+    void windowsWheelDirection()
+    {
+        // 重现 Windows 后端把两种设备都交给 Qt 默认鼠标、且 inverted 为假的情况。
+        WheelMessages messages;
+        for (const QPoint native : {QPoint(0, -30), QPoint(0, 120), QPoint(1, 0), QPoint(-120, 0)}) {
+            const QPoint angle = native.x() ? -native : native;
+            QWheelEvent event({50, 50}, {50, 50}, {}, angle, Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            event.setTimestamp(123);
+            // 刻意让鼠标与触摸板使用完全相同的时间和增量，包含高精度鼠标和整格手势。
+            messages.recordWheel(123, native, WheelDevice::TouchPad, false, false);
+            messages.recordWheel(123, native, WheelDevice::Mouse, false, false);
+            for (bool pad : {true, false}) {
+                const auto device = messages.take(event.timestamp(), event.angleDelta());
+                QCOMPARE(isTouchPad(device, false), pad);
+                QCOMPARE(isTouchPad(device, true), pad);
+                for (bool reversed : {false, true}) {
+                    for (bool enabled : {false, true}) {
+                        auto scroll = [&](DesktopOS local, DesktopOS peer) {
+                            return adjustWheelDelta(event.angleDelta(), event.inverted(), isTouchPad(device, false),
+                                                    local, peer, enabled, reversed);
+                        };
+                        const QPoint expected = pad && !reversed ? angle : -angle;
+                        QCOMPARE(scroll(DesktopOS::windows, DesktopOS::macOS), enabled ? expected : -expected);
+                        QCOMPARE(scroll(DesktopOS::windows, DesktopOS::windows), angle);
+                        QCOMPARE(scroll(DesktopOS::macOS, DesktopOS::macOS), enabled ? -angle : angle);
+                        QCOMPARE(scroll(DesktopOS::android, DesktopOS::macOS), angle);
+                    }
+                }
+            }
+            QCOMPARE(messages.take(123, angle), WheelDevice::Unknown);
+        }
+    }
+
+    void windowsWheelFallback()
+    {
+        WheelMessages messages;
+        const QPoint vertical(0, -15), horizontal(-15, 0);
+        // 旧系统有原始滚轮信息时精确配对。没有证据时保持原有 Qt 判断。
+        messages.recordRaw(10, vertical, false);
+        messages.recordRaw(10, horizontal, true);
+        messages.recordWheel(10, horizontal, WheelDevice::Unknown, false, false);
+        messages.recordWheel(10, vertical, WheelDevice::Unknown, true, false);
+        QCOMPARE(messages.take(10, -horizontal), WheelDevice::Mouse);
+        QCOMPARE(messages.take(10, horizontal), WheelDevice::TouchPad);
+        messages.recordRaw(11, vertical, false);
+        messages.recordWheel(12, vertical, WheelDevice::Unknown, false, false);
+        QCOMPARE(messages.take(12, vertical), WheelDevice::Unknown);
+        messages.recordRaw(13, vertical, false);
+        messages.recordWheel(13, vertical, WheelDevice::Unknown, false, true);
+        QCOMPARE(messages.take(13, vertical), WheelDevice::Unknown);
+        messages.recordWheel(13, vertical, WheelDevice::Unknown, false, false);
+        QCOMPARE(messages.take(13, vertical), WheelDevice::Unknown);
+        QVERIFY(!isTouchPad(WheelDevice::Unknown, false));
+        QVERIFY(isTouchPad(WheelDevice::Unknown, true));
     }
 
     void naturalScrollControls()
