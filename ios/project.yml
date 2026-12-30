@@ -1,0 +1,61 @@
+name: WwmmRemote
+options:
+  bundleIdPrefix: com.wwmm.remote
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: zh_CN
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "3.4.4"
+    CURRENT_PROJECT_VERSION: "30404"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+targets:
+  WwmmRemote:
+    type: application
+    platform: iOS
+    sources:
+      - path: WwmmRemote
+        excludes:
+          - "Resources/Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wwmm.remote.ios
+        INFOPLIST_FILE: WwmmRemote/Resources/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS:
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - framework: Frameworks/WwmmCore.xcframework
+        embed: false
+      - framework: Frameworks/WwmmNetwork.xcframework
+        embed: false
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: AVFoundation.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreFoundation.framework
+  WwmmRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: WwmmRemoteTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wwmm.remote.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/WwmmRemote.app/WwmmRemote"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: WwmmRemote

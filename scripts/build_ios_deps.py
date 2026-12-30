@@ -99,10 +99,14 @@ def find_static_lib(build_dir: Path, name: str) -> Path:
 
 
 def write_module_headers(headers_dir: Path, header_src: Path, module_name: str, extra_links=()):
+    """把头文件与 module.modulemap 放入 Headers/<ModuleName>/ 子目录，
+    避免多个静态库 XCFramework 在 Xcode ProcessXCFramework 时发生 module.modulemap 冲突。
+    """
     if headers_dir.exists():
         shutil.rmtree(headers_dir)
-    headers_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(header_src, headers_dir / header_src.name)
+    sub_dir = headers_dir / module_name
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(header_src, sub_dir / header_src.name)
     links = "".join(f'    link "{lib}"\n' for lib in extra_links)
     modulemap = (
         f"module {module_name} {{\n"
@@ -111,7 +115,7 @@ def write_module_headers(headers_dir: Path, header_src: Path, module_name: str, 
         f"    export *\n"
         f"}}\n"
     )
-    (headers_dir / "module.modulemap").write_text(modulemap, encoding="utf-8")
+    (sub_dir / "module.modulemap").write_text(modulemap, encoding="utf-8")
 
 
 def build_core_slice(dev_dir: str, build_root: Path, sdk_name: str, min_ios: str, out_lib: Path):
@@ -357,8 +361,8 @@ struct SmokeMain {
                 "-parse-as-library",
                 "-target", target,
                 "-sdk", sdk_path,
-                "-I", core_slice / "Headers",
-                "-I", net_slice / "Headers",
+                "-I", core_slice / "Headers" / "WwmmCore",
+                "-I", net_slice / "Headers" / "WwmmNetwork",
                 "-L", core_slice,
                 "-L", net_slice,
                 "-lWwmmCore",

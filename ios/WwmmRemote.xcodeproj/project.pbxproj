@@ -1,0 +1,662 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		07D80ADC9FAB3D71F6C1D460 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */; };
+		1BB2E59E1EF59453B4D29CAA /* DeviceIdentityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F476A5A7C6885C4BD6B9509 /* DeviceIdentityStore.swift */; };
+		2081C103DF96987FCA50E172 /* NativeCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF479F1A9B231FD874D47504 /* NativeCoreTests.swift */; };
+		219F6C58B3E8D2597421CFCC /* RemoteViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F45A020AFE2CD0CDE1633B2 /* RemoteViewerView.swift */; };
+		24AF43A5EBE36D111875F8D6 /* DeviceRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CFE6A0012B01629960DB947 /* DeviceRepository.swift */; };
+		2818DCF83D87DC2C953CCEC1 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8821E2BF29F8A280FB10AE /* HomeView.swift */; };
+		318FCD3D192CBDFC68FD3064 /* RemoteProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A833D61BC6041F15D8D0C377 /* RemoteProtocol.swift */; };
+		37C477D8A3B2E1882C360161 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F18949545AF7CA5AD3670854 /* Metal.framework */; };
+		405DFA5DEDD9A3A4B7182159 /* NetworkAndRepositoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C96A85AE4BD647370870931 /* NetworkAndRepositoryTests.swift */; };
+		43BB06ECB5FCA0D6D7A53B40 /* ProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B62F2208ABE4664831328E10 /* ProtocolTests.swift */; };
+		48C6066F3A38A7E8E134A465 /* AuthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99623EEDEDAF7B59F761B3CD /* AuthView.swift */; };
+		4B74D094E3CF9107F7C97BC9 /* RemoteSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 883D8E112F9CE1DA837BE0A9 /* RemoteSessionController.swift */; };
+		5007D9CBD26B687A39CDF877 /* AppContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A2906BD4F1048AA585CD3A4 /* AppContainer.swift */; };
+		59557FFE1CB8CECC659B0F47 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11815BE17C045DDA76147739 /* SettingsView.swift */; };
+		5BA8FEBF3CBD7697FCA8C7BC /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0172AD44BB3E000B96B68A53 /* QuartzCore.framework */; };
+		5C986729EA024AF9DC40E9AA /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 842D6CC0AFE9C23C94E783F4 /* Network.framework */; };
+		5D3B8D541303D52CCC113326 /* AudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B457F2315050242A02840C0B /* AudioPlayer.swift */; };
+		69068DA1F0102185BFB4D199 /* CoreFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B6D37C1B734406ECF85F9DA4 /* CoreFoundation.framework */; };
+		6AFFDC165F594C52404703FB /* NativeCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4971CEA10BD5F2C6DDC44F2D /* NativeCoreBridge.swift */; };
+		6B8A0503D926B434F20D3AEF /* PairingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E296546090073968730BA17 /* PairingSheet.swift */; };
+		7388018CCA01599F21EB0431 /* InputEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 953714375456B26DDC45F9BB /* InputEncoder.swift */; };
+		79159B37F9E08652EAED658B /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CF33A379467A767A61E634F5 /* CoreMedia.framework */; };
+		84DDD3CA5E096811D13C30A9 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D9CAE116D4B3E368CC18075 /* Assets.xcassets */; };
+		8A837644599C2C7081B4A9EF /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D8A53FD9300D581A03D3DB5E /* AVFoundation.framework */; };
+		8C0EE93B4AAB556BFE6A019D /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6C27CBDB985C8B8342FC4BC0 /* VideoToolbox.framework */; };
+		9555024701AD23AAAA510261 /* LanDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29E4026AAD7682E468065AE /* LanDiscovery.swift */; };
+		9DA1A8E58F5A8AB3686667ED /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2E06A5AED00969201CD3D30B /* Security.framework */; };
+		9F429F3107FE540B36AE7687 /* WwmmRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935C3289E531746A9923B2B9 /* WwmmRemoteApp.swift */; };
+		AB0092CAC27C129B5DB55E68 /* MetalVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A498D425E19CEAF7676107CD /* MetalVideoView.swift */; };
+		AB9E5504A85DF95DCF6216BA /* WwmmNetwork.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BCFB5523E7D93A2A1DFE4C11 /* WwmmNetwork.xcframework */; };
+		B1F57822942B66EFFAC7C5FC /* NetworkBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E54BC8193DC5FBA7E927E944 /* NetworkBridge.swift */; };
+		BD57A6DD99DAF42DCFCE215F /* RtpVideoAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67F3B8707CB04BFFC95E609B /* RtpVideoAssembler.swift */; };
+		BECD8381CB46D08F143051DF /* LanPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DC30F4F53F5798F019B93D8 /* LanPairing.swift */; };
+		BF7E5E18250D9448CD5D4AD9 /* WwmmCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AB40494B8C978496FF8EEA4E /* WwmmCore.xcframework */; };
+		C1A3C0A9831C2ED523CD5593 /* SessionOverlays.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A3295F9A64997A07896A3AA /* SessionOverlays.swift */; };
+		C6223221429760B7A6C0CC30 /* CoreModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4887EB49B0126DB8B9DF7930 /* CoreModels.swift */; };
+		D74A3924528357EFAF237ED8 /* WwmmComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F3D689E266CD24B4B562886 /* WwmmComponents.swift */; };
+		DC2789550882CEC988C19E9F /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B3703F66A1D24CADC8FEC4A2 /* MetalKit.framework */; };
+		DDB1D3A9A720BC25D36A9A3B /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 22FD8F943C898168C55B6CC4 /* SystemConfiguration.framework */; };
+		E08A17FAA06125F445C6B666 /* WwmmTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = F997431E8CD8687DA280282D /* WwmmTheme.swift */; };
+		E525870CC72E7C22637645EF /* ProtocolConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = E878067C18149FC389D6FE56 /* ProtocolConstants.swift */; };
+		F455D5B826BCCB00E2F01510 /* AccountSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D312A97B91C4559376F8A835 /* AccountSettingsView.swift */; };
+		FEBADDE4029B9262CE687867 /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8EDECB31DBDDCF39EC110CD /* VideoDecoder.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C8C316432296DB928DC5A889 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 28C370488E854DD619668742 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 50991C0D9000BB86024F3A6C;
+			remoteInfo = WwmmRemote;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		0172AD44BB3E000B96B68A53 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		05F426F7728E95052C3A54AF /* WwmmRemoteTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = WwmmRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		0CFE6A0012B01629960DB947 /* DeviceRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRepository.swift; sourceTree = "<group>"; };
+		11815BE17C045DDA76147739 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		22FD8F943C898168C55B6CC4 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		2E06A5AED00969201CD3D30B /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		4887EB49B0126DB8B9DF7930 /* CoreModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreModels.swift; sourceTree = "<group>"; };
+		4971CEA10BD5F2C6DDC44F2D /* NativeCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeCoreBridge.swift; sourceTree = "<group>"; };
+		5C96A85AE4BD647370870931 /* NetworkAndRepositoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkAndRepositoryTests.swift; sourceTree = "<group>"; };
+		5F476A5A7C6885C4BD6B9509 /* DeviceIdentityStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentityStore.swift; sourceTree = "<group>"; };
+		67F3B8707CB04BFFC95E609B /* RtpVideoAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RtpVideoAssembler.swift; sourceTree = "<group>"; };
+		6C27CBDB985C8B8342FC4BC0 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		6DC30F4F53F5798F019B93D8 /* LanPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanPairing.swift; sourceTree = "<group>"; };
+		6F45A020AFE2CD0CDE1633B2 /* RemoteViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteViewerView.swift; sourceTree = "<group>"; };
+		7A2906BD4F1048AA585CD3A4 /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
+		7E296546090073968730BA17 /* PairingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSheet.swift; sourceTree = "<group>"; };
+		7F3D689E266CD24B4B562886 /* WwmmComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WwmmComponents.swift; sourceTree = "<group>"; };
+		842D6CC0AFE9C23C94E783F4 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		883D8E112F9CE1DA837BE0A9 /* RemoteSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionController.swift; sourceTree = "<group>"; };
+		8A3295F9A64997A07896A3AA /* SessionOverlays.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOverlays.swift; sourceTree = "<group>"; };
+		8D9CAE116D4B3E368CC18075 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		935C3289E531746A9923B2B9 /* WwmmRemoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WwmmRemoteApp.swift; sourceTree = "<group>"; };
+		953714375456B26DDC45F9BB /* InputEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputEncoder.swift; sourceTree = "<group>"; };
+		99623EEDEDAF7B59F761B3CD /* AuthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthView.swift; sourceTree = "<group>"; };
+		A498D425E19CEAF7676107CD /* MetalVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoView.swift; sourceTree = "<group>"; };
+		A833D61BC6041F15D8D0C377 /* RemoteProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteProtocol.swift; sourceTree = "<group>"; };
+		AB40494B8C978496FF8EEA4E /* WwmmCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = WwmmCore.xcframework; path = Frameworks/WwmmCore.xcframework; sourceTree = "<group>"; };
+		AC8821E2BF29F8A280FB10AE /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		B3703F66A1D24CADC8FEC4A2 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		B457F2315050242A02840C0B /* AudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayer.swift; sourceTree = "<group>"; };
+		B62F2208ABE4664831328E10 /* ProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolTests.swift; sourceTree = "<group>"; };
+		B6D37C1B734406ECF85F9DA4 /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
+		BCFB5523E7D93A2A1DFE4C11 /* WwmmNetwork.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = WwmmNetwork.xcframework; path = Frameworks/WwmmNetwork.xcframework; sourceTree = "<group>"; };
+		BF479F1A9B231FD874D47504 /* NativeCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeCoreTests.swift; sourceTree = "<group>"; };
+		CF33A379467A767A61E634F5 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		D29E4026AAD7682E468065AE /* LanDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanDiscovery.swift; sourceTree = "<group>"; };
+		D312A97B91C4559376F8A835 /* AccountSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSettingsView.swift; sourceTree = "<group>"; };
+		D8A53FD9300D581A03D3DB5E /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		E54BC8193DC5FBA7E927E944 /* NetworkBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkBridge.swift; sourceTree = "<group>"; };
+		E878067C18149FC389D6FE56 /* ProtocolConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolConstants.swift; sourceTree = "<group>"; };
+		E8EDECB31DBDDCF39EC110CD /* VideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoDecoder.swift; sourceTree = "<group>"; };
+		F18949545AF7CA5AD3670854 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		F997431E8CD8687DA280282D /* WwmmTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WwmmTheme.swift; sourceTree = "<group>"; };
+		FFC5B4FD67054D59545CB380 /* WwmmRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = WwmmRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CE81EA2EDF811EF6857CDCD7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BF7E5E18250D9448CD5D4AD9 /* WwmmCore.xcframework in Frameworks */,
+				AB9E5504A85DF95DCF6216BA /* WwmmNetwork.xcframework in Frameworks */,
+				5C986729EA024AF9DC40E9AA /* Network.framework in Frameworks */,
+				9DA1A8E58F5A8AB3686667ED /* Security.framework in Frameworks */,
+				8C0EE93B4AAB556BFE6A019D /* VideoToolbox.framework in Frameworks */,
+				79159B37F9E08652EAED658B /* CoreMedia.framework in Frameworks */,
+				8A837644599C2C7081B4A9EF /* AVFoundation.framework in Frameworks */,
+				37C477D8A3B2E1882C360161 /* Metal.framework in Frameworks */,
+				DC2789550882CEC988C19E9F /* MetalKit.framework in Frameworks */,
+				5BA8FEBF3CBD7697FCA8C7BC /* QuartzCore.framework in Frameworks */,
+				DDB1D3A9A720BC25D36A9A3B /* SystemConfiguration.framework in Frameworks */,
+				69068DA1F0102185BFB4D199 /* CoreFoundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0C8B22C1EB85797ECC238DD3 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				F997431E8CD8687DA280282D /* WwmmTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		113C23DBD433F0808FE9C1AC /* Components */ = {
+			isa = PBXGroup;
+			children = (
+				7F3D689E266CD24B4B562886 /* WwmmComponents.swift */,
+			);
+			path = Components;
+			sourceTree = "<group>";
+		};
+		3E7CDD140445DA1431564985 = {
+			isa = PBXGroup;
+			children = (
+				9353AA7D6BA1DED4CAC67959 /* WwmmRemote */,
+				FA5D8D71CBEFDEF224A028FC /* WwmmRemoteTests */,
+				6ECC56F6E2A194C3C59FFBDD /* Frameworks */,
+				C99F1D0D27289FAE5C954561 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		46003D42618CC9AA1A083AB4 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				7A2906BD4F1048AA585CD3A4 /* AppContainer.swift */,
+				935C3289E531746A9923B2B9 /* WwmmRemoteApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		503FA3276741C37177192C71 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				B457F2315050242A02840C0B /* AudioPlayer.swift */,
+				4887EB49B0126DB8B9DF7930 /* CoreModels.swift */,
+				5F476A5A7C6885C4BD6B9509 /* DeviceIdentityStore.swift */,
+				0CFE6A0012B01629960DB947 /* DeviceRepository.swift */,
+				953714375456B26DDC45F9BB /* InputEncoder.swift */,
+				D29E4026AAD7682E468065AE /* LanDiscovery.swift */,
+				6DC30F4F53F5798F019B93D8 /* LanPairing.swift */,
+				A498D425E19CEAF7676107CD /* MetalVideoView.swift */,
+				4971CEA10BD5F2C6DDC44F2D /* NativeCoreBridge.swift */,
+				E54BC8193DC5FBA7E927E944 /* NetworkBridge.swift */,
+				E878067C18149FC389D6FE56 /* ProtocolConstants.swift */,
+				A833D61BC6041F15D8D0C377 /* RemoteProtocol.swift */,
+				883D8E112F9CE1DA837BE0A9 /* RemoteSessionController.swift */,
+				67F3B8707CB04BFFC95E609B /* RtpVideoAssembler.swift */,
+				E8EDECB31DBDDCF39EC110CD /* VideoDecoder.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		6ECC56F6E2A194C3C59FFBDD /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D8A53FD9300D581A03D3DB5E /* AVFoundation.framework */,
+				B6D37C1B734406ECF85F9DA4 /* CoreFoundation.framework */,
+				CF33A379467A767A61E634F5 /* CoreMedia.framework */,
+				F18949545AF7CA5AD3670854 /* Metal.framework */,
+				B3703F66A1D24CADC8FEC4A2 /* MetalKit.framework */,
+				842D6CC0AFE9C23C94E783F4 /* Network.framework */,
+				0172AD44BB3E000B96B68A53 /* QuartzCore.framework */,
+				2E06A5AED00969201CD3D30B /* Security.framework */,
+				22FD8F943C898168C55B6CC4 /* SystemConfiguration.framework */,
+				6C27CBDB985C8B8342FC4BC0 /* VideoToolbox.framework */,
+				AB40494B8C978496FF8EEA4E /* WwmmCore.xcframework */,
+				BCFB5523E7D93A2A1DFE4C11 /* WwmmNetwork.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		6F42DC980C8A98B3A15B1B94 /* Screens */ = {
+			isa = PBXGroup;
+			children = (
+				D312A97B91C4559376F8A835 /* AccountSettingsView.swift */,
+				99623EEDEDAF7B59F761B3CD /* AuthView.swift */,
+				AC8821E2BF29F8A280FB10AE /* HomeView.swift */,
+				7E296546090073968730BA17 /* PairingSheet.swift */,
+				6F45A020AFE2CD0CDE1633B2 /* RemoteViewerView.swift */,
+				8A3295F9A64997A07896A3AA /* SessionOverlays.swift */,
+				11815BE17C045DDA76147739 /* SettingsView.swift */,
+			);
+			path = Screens;
+			sourceTree = "<group>";
+		};
+		9353AA7D6BA1DED4CAC67959 /* WwmmRemote */ = {
+			isa = PBXGroup;
+			children = (
+				46003D42618CC9AA1A083AB4 /* App */,
+				503FA3276741C37177192C71 /* Core */,
+				E94F27A044C925C018D199F1 /* Resources */,
+				0C8B22C1EB85797ECC238DD3 /* Theme */,
+				9779972728960838BE003F73 /* UI */,
+			);
+			path = WwmmRemote;
+			sourceTree = "<group>";
+		};
+		9779972728960838BE003F73 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				113C23DBD433F0808FE9C1AC /* Components */,
+				6F42DC980C8A98B3A15B1B94 /* Screens */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		C99F1D0D27289FAE5C954561 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				FFC5B4FD67054D59545CB380 /* WwmmRemote.app */,
+				05F426F7728E95052C3A54AF /* WwmmRemoteTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		E94F27A044C925C018D199F1 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				8D9CAE116D4B3E368CC18075 /* Assets.xcassets */,
+				31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		FA5D8D71CBEFDEF224A028FC /* WwmmRemoteTests */ = {
+			isa = PBXGroup;
+			children = (
+				BF479F1A9B231FD874D47504 /* NativeCoreTests.swift */,
+				5C96A85AE4BD647370870931 /* NetworkAndRepositoryTests.swift */,
+				B62F2208ABE4664831328E10 /* ProtocolTests.swift */,
+			);
+			path = WwmmRemoteTests;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		50991C0D9000BB86024F3A6C /* WwmmRemote */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 01EB314C78953199DCC8CA1F /* Build configuration list for PBXNativeTarget "WwmmRemote" */;
+			buildPhases = (
+				839AB7E09686B98C286F1176 /* Sources */,
+				0905303983C75DD56039733B /* Resources */,
+				CE81EA2EDF811EF6857CDCD7 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WwmmRemote;
+			packageProductDependencies = (
+			);
+			productName = WwmmRemote;
+			productReference = FFC5B4FD67054D59545CB380 /* WwmmRemote.app */;
+			productType = "com.apple.product-type.application";
+		};
+		DF7193CF66814AD7B6814269 /* WwmmRemoteTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6FF7A9A3B6B0A90A289B9FFE /* Build configuration list for PBXNativeTarget "WwmmRemoteTests" */;
+			buildPhases = (
+				FCFC86E3558DB74FF0FD85BA /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				29C9B2ECA3204F93EB988D1F /* PBXTargetDependency */,
+			);
+			name = WwmmRemoteTests;
+			packageProductDependencies = (
+			);
+			productName = WwmmRemoteTests;
+			productReference = 05F426F7728E95052C3A54AF /* WwmmRemoteTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		28C370488E854DD619668742 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					50991C0D9000BB86024F3A6C = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = AD5AE80F59C340CEC81B1580 /* Build configuration list for PBXProject "WwmmRemote" */;
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				zh_CN,
+			);
+			mainGroup = 3E7CDD140445DA1431564985;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C99F1D0D27289FAE5C954561 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				50991C0D9000BB86024F3A6C /* WwmmRemote */,
+				DF7193CF66814AD7B6814269 /* WwmmRemoteTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		0905303983C75DD56039733B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				84DDD3CA5E096811D13C30A9 /* Assets.xcassets in Resources */,
+				07D80ADC9FAB3D71F6C1D460 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		839AB7E09686B98C286F1176 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F455D5B826BCCB00E2F01510 /* AccountSettingsView.swift in Sources */,
+				5007D9CBD26B687A39CDF877 /* AppContainer.swift in Sources */,
+				5D3B8D541303D52CCC113326 /* AudioPlayer.swift in Sources */,
+				48C6066F3A38A7E8E134A465 /* AuthView.swift in Sources */,
+				C6223221429760B7A6C0CC30 /* CoreModels.swift in Sources */,
+				1BB2E59E1EF59453B4D29CAA /* DeviceIdentityStore.swift in Sources */,
+				24AF43A5EBE36D111875F8D6 /* DeviceRepository.swift in Sources */,
+				2818DCF83D87DC2C953CCEC1 /* HomeView.swift in Sources */,
+				7388018CCA01599F21EB0431 /* InputEncoder.swift in Sources */,
+				9555024701AD23AAAA510261 /* LanDiscovery.swift in Sources */,
+				BECD8381CB46D08F143051DF /* LanPairing.swift in Sources */,
+				AB0092CAC27C129B5DB55E68 /* MetalVideoView.swift in Sources */,
+				6AFFDC165F594C52404703FB /* NativeCoreBridge.swift in Sources */,
+				B1F57822942B66EFFAC7C5FC /* NetworkBridge.swift in Sources */,
+				6B8A0503D926B434F20D3AEF /* PairingSheet.swift in Sources */,
+				E525870CC72E7C22637645EF /* ProtocolConstants.swift in Sources */,
+				318FCD3D192CBDFC68FD3064 /* RemoteProtocol.swift in Sources */,
+				4B74D094E3CF9107F7C97BC9 /* RemoteSessionController.swift in Sources */,
+				219F6C58B3E8D2597421CFCC /* RemoteViewerView.swift in Sources */,
+				BD57A6DD99DAF42DCFCE215F /* RtpVideoAssembler.swift in Sources */,
+				C1A3C0A9831C2ED523CD5593 /* SessionOverlays.swift in Sources */,
+				59557FFE1CB8CECC659B0F47 /* SettingsView.swift in Sources */,
+				FEBADDE4029B9262CE687867 /* VideoDecoder.swift in Sources */,
+				D74A3924528357EFAF237ED8 /* WwmmComponents.swift in Sources */,
+				9F429F3107FE540B36AE7687 /* WwmmRemoteApp.swift in Sources */,
+				E08A17FAA06125F445C6B666 /* WwmmTheme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FCFC86E3558DB74FF0FD85BA /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2081C103DF96987FCA50E172 /* NativeCoreTests.swift in Sources */,
+				405DFA5DEDD9A3A4B7182159 /* NetworkAndRepositoryTests.swift in Sources */,
+				43BB06ECB5FCA0D6D7A53B40 /* ProtocolTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		29C9B2ECA3204F93EB988D1F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 50991C0D9000BB86024F3A6C /* WwmmRemote */;
+			targetProxy = C8C316432296DB928DC5A889 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1B66E477E3CAB429E81866E1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wwmm.remote.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/WwmmRemote.app/WwmmRemote";
+			};
+			name = Debug;
+		};
+		22E170F1D5F7106DE76935E0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 30404;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 3.4.4;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		681F0D4C44BF87FC997F6683 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wwmm.remote.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/WwmmRemote.app/WwmmRemote";
+			};
+			name = Release;
+		};
+		6857E08307FA9539CB5DCD99 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 30404;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 3.4.4;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		BC4EB56E3CC223D0DAE5553F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WwmmRemote/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"-lc++",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wwmm.remote.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		EDB7CB3522E52B29CA8496C6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WwmmRemote/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"-lc++",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wwmm.remote.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		01EB314C78953199DCC8CA1F /* Build configuration list for PBXNativeTarget "WwmmRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EDB7CB3522E52B29CA8496C6 /* Debug */,
+				BC4EB56E3CC223D0DAE5553F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6FF7A9A3B6B0A90A289B9FFE /* Build configuration list for PBXNativeTarget "WwmmRemoteTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1B66E477E3CAB429E81866E1 /* Debug */,
+				681F0D4C44BF87FC997F6683 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AD5AE80F59C340CEC81B1580 /* Build configuration list for PBXProject "WwmmRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				22E170F1D5F7106DE76935E0 /* Debug */,
+				6857E08307FA9539CB5DCD99 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 28C370488E854DD619668742 /* Project object */;
+}
