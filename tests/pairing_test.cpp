@@ -2414,11 +2414,16 @@ class PairTest : public QObject
         hiDPI->trigger();
         QVERIFY(hiDPI->isChecked() && virtualDisplayHiDPI());
         QVERIFY(QSettings().value("desktop/virtualDisplayHiDPI").toBool());
-        for (const auto size : {QSize(1920, 1200), QSize(2560, 1440)}) {
+        QVERIFY(selectSize({1920, 1200}));
+        QCOMPARE(virtualDisplayPreferredSize(), QSize(1920, 1200));
+        QVERIFY(hiDPI->isEnabled() && hiDPI->isChecked());
+        QCOMPARE(hiDPI->toolTip(), QStringLiteral("当前将创建 3840 × 2400 (2×) Retina 虚拟屏"));
+        QCOMPARE(hint->text(), hiDPI->toolTip());
+        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400)}) {
             QVERIFY(selectSize(size));
             QCOMPARE(virtualDisplayPreferredSize(), size);
             QVERIFY(hiDPI->isVisible() && !hiDPI->isEnabled() && hiDPI->isChecked());
-            QCOMPARE(hiDPI->toolTip(), QStringLiteral("仅支持 ≤ 1920 × 1080 的分辨率（当前自动使用 1×）"));
+            QCOMPARE(hiDPI->toolTip(), QStringLiteral("仅支持 ≤ 1920 × 1200 的分辨率（当前自动使用 1×）"));
             QCOMPARE(hint->text(), hiDPI->toolTip());
             QVERIFY(virtualDisplayHiDPI());
         }
@@ -3240,12 +3245,32 @@ class PairTest : public QObject
         QTRY_VERIFY(offButton->isChecked());
 
         auto *resolution = dialog->findChild<QComboBox *>("settingsVirtualDisplayResolution");
-        QVERIFY(resolution && resolution->count() >= 6);
-        const int customIndex = resolution->findData(QSize(2560, 1440));
-        QVERIFY(customIndex >= 0);
-        resolution->setCurrentIndex(customIndex);
-        emit resolution->activated(customIndex);
-        QTRY_COMPARE(virtualDisplayPreferredSize(), QSize(2560, 1440));
+        QVERIFY(resolution && resolution->count() >= 8);
+        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400)}) {
+            const int customIndex = resolution->findData(size);
+            QVERIFY(customIndex >= 0);
+            resolution->setCurrentIndex(customIndex);
+            emit resolution->activated(customIndex);
+            QTRY_COMPARE(virtualDisplayPreferredSize(), size);
+        }
+#ifdef Q_OS_MACOS
+        const bool oldHiDPI = virtualDisplayHiDPI();
+        auto *hiDPIHint = dialog->findChild<QLabel *>("settingsVirtualDisplayHiDPIHint");
+        auto *hiDPISwitch = dialog->findChild<QCheckBox *>("settingsVirtualDisplayHiDPISwitch");
+        QVERIFY(hiDPIHint && hiDPISwitch);
+        const int idx1920x1200 = resolution->findData(QSize(1920, 1200));
+        const int idx3840x2400 = resolution->findData(QSize(3840, 2400));
+        QVERIFY(idx1920x1200 >= 0 && idx3840x2400 >= 0);
+        resolution->setCurrentIndex(idx1920x1200);
+        emit resolution->activated(idx1920x1200);
+        QTRY_VERIFY(hiDPISwitch->isEnabled());
+        QTRY_COMPARE(hiDPIHint->text(), QStringLiteral("当前将创建 3840 × 2400 (2×) Retina 虚拟屏"));
+        resolution->setCurrentIndex(idx3840x2400);
+        emit resolution->activated(idx3840x2400);
+        QTRY_VERIFY(!hiDPISwitch->isEnabled());
+        QTRY_COMPARE(hiDPIHint->text(), QStringLiteral("仅支持 ≤ 1920 × 1200 的分辨率（当前自动使用 1×）"));
+        setVirtualDisplayHiDPI(oldHiDPI);
+#endif
         auto *resolutionMenu = panel.settingsMenu()->findChild<QMenu *>("virtualDisplayResolutionMenu");
         QVERIFY(resolutionMenu);
         for (auto *action : resolutionMenu->actions()) {

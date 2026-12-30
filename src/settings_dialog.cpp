@@ -863,7 +863,7 @@ QWidget *SettingsDialog::buildDisplayPage()
     virtualDisplayResolution_->setAccessibleName(tr("虚拟屏分辨率"));
     virtualDisplayResolution_->setProperty("settingsCombo", true);
     virtualDisplayResolution_->setFixedHeight(32);
-    virtualDisplayResolution_->setMinimumWidth(150);
+    virtualDisplayResolution_->setMinimumWidth(185);
     resolutionLabel->setBuddy(virtualDisplayResolution_);
     resolutionRow->addWidget(virtualDisplayResolution_, 1, Qt::AlignVCenter);
     virtualLayout->addLayout(resolutionRow);
@@ -871,6 +871,9 @@ QWidget *SettingsDialog::buildDisplayPage()
         if (syncing_)
             return;
         const auto size = virtualDisplayResolution_->currentData().toSize();
+        // 忽略分隔线或空项触发的索引变化。
+        if (!size.isValid())
+            return;
         if (auto *menu = virtualDisplayMenu()) {
             for (auto *action : menu->actions()) {
                 auto *resolutionMenu = action->menu();
@@ -893,6 +896,11 @@ QWidget *SettingsDialog::buildDisplayPage()
     virtualDisplayHiDPISwitch_ = new ToggleSwitch(virtualCard, tr("启用 HiDPI（Retina 清晰文字）"),
                                                   "settingsVirtualDisplayHiDPISwitch");
     virtualLayout->addWidget(virtualDisplayHiDPISwitch_);
+    // 与 Penpot 原型保持一致，在开关下方实时展示 HiDPI 实际像素尺寸或禁用原因。
+    virtualDisplayHiDPIHint_ = Dialog::makeLabel(virtualCard, {}, Text::Secondary);
+    virtualDisplayHiDPIHint_->setObjectName("settingsVirtualDisplayHiDPIHint");
+    virtualDisplayHiDPIHint_->setWordWrap(true);
+    virtualLayout->addWidget(virtualDisplayHiDPIHint_);
     connect(virtualDisplayHiDPISwitch_, &QCheckBox::toggled, this, [this](bool checked) {
         if (syncing_)
             return;
@@ -1058,19 +1066,28 @@ void SettingsDialog::syncVirtualDisplay()
                     if (!resolutionMenu || action->text() != tr("虚拟屏分辨率"))
                         continue;
                     for (auto *sizeAction : resolutionMenu->actions()) {
+                        if (sizeAction->isSeparator()) {
+                            virtualDisplayResolution_->insertSeparator(virtualDisplayResolution_->count());
+                            continue;
+                        }
                         if (!sizeAction->isCheckable())
                             continue;
                         const auto itemSize = sizeAction->data().toSize();
-                        virtualDisplayResolution_->addItem(
-                            QStringLiteral("%1 × %2").arg(itemSize.width()).arg(itemSize.height()), itemSize);
+                        virtualDisplayResolution_->addItem(sizeAction->text(), itemSize);
                     }
                 }
             }
             if (virtualDisplayResolution_->count() == 0) {
-                for (const auto itemSize : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900),
-                                            QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)}) {
+                for (const auto itemSize : {QSize(1920, 1080), QSize(2560, 1440), QSize(3840, 2160),
+                                            QSize(1600, 900)}) {
                     virtualDisplayResolution_->addItem(
-                        QStringLiteral("%1 × %2").arg(itemSize.width()).arg(itemSize.height()), itemSize);
+                        QStringLiteral("%1 × %2 (16:9)").arg(itemSize.width()).arg(itemSize.height()), itemSize);
+                }
+                virtualDisplayResolution_->insertSeparator(virtualDisplayResolution_->count());
+                for (const auto itemSize : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200),
+                                            QSize(3840, 2400)}) {
+                    virtualDisplayResolution_->addItem(
+                        QStringLiteral("%1 × %2 (16:10)").arg(itemSize.width()).arg(itemSize.height()), itemSize);
                 }
             }
         }
@@ -1081,15 +1098,26 @@ void SettingsDialog::syncVirtualDisplay()
 #ifdef Q_OS_MACOS
     if (virtualDisplayHiDPISwitch_) {
         auto *action = findAction("virtualDisplayHiDPI");
-        const bool supported = virtualDisplaySupportsHiDPI(virtualDisplayPreferredSize());
-        virtualDisplayHiDPISwitch_->setVisible(action ? action->isVisible() : true);
-        virtualDisplayHiDPISwitch_->setEnabled(action ? action->isEnabled() : supported);
+        const auto size = virtualDisplayPreferredSize();
+        const bool supported = virtualDisplaySupportsHiDPI(size);
+        const bool visible = action ? action->isVisible() : true;
+        const bool enabled = action ? action->isEnabled() : supported;
+        virtualDisplayHiDPISwitch_->setVisible(visible);
+        virtualDisplayHiDPISwitch_->setEnabled(enabled);
         {
             const QSignalBlocker block(virtualDisplayHiDPISwitch_);
             virtualDisplayHiDPISwitch_->setChecked(virtualDisplayHiDPI());
         }
-        if (action)
-            virtualDisplayHiDPISwitch_->setToolTip(action->toolTip());
+        const auto hint = action && !action->toolTip().isEmpty()
+            ? action->toolTip()
+            : (supported ? tr("当前将创建 %1 × %2 (2×) Retina 虚拟屏").arg(size.width() * 2).arg(size.height() * 2)
+                         : tr("仅支持 ≤ 1920 × 1200 的分辨率（当前自动使用 1×）"));
+        virtualDisplayHiDPISwitch_->setToolTip(hint);
+        if (virtualDisplayHiDPIHint_) {
+            virtualDisplayHiDPIHint_->setVisible(visible);
+            virtualDisplayHiDPIHint_->setEnabled(enabled);
+            virtualDisplayHiDPIHint_->setText(hint);
+        }
     }
 #endif
     if (clamshellSwitch_) {

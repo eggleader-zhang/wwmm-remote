@@ -126,17 +126,19 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
     resolution->setObjectName("virtualDisplayResolutionMenu");
     resolution->menuAction()->setMenuRole(QAction::NoRole);
     auto *sizes = new QActionGroup(resolution);
-    const auto addSize = [resolution, sizes](QSize size) {
-        auto *action = addMenuAction(resolution, QStringLiteral("%1 × %2").arg(size.width()).arg(size.height()));
+    const auto addSize = [resolution, sizes](QSize size, const QString &aspect) {
+        auto *action = addMenuAction(resolution,
+                                     QStringLiteral("%1 × %2 (%3)").arg(size.width()).arg(size.height()).arg(aspect));
         action->setCheckable(true);
         action->setData(size);
         sizes->addAction(action);
     };
-    for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(1600, 900)})
-        addSize(size);
+    // 16:9 组与 16:10 组均提供 4K 分辨率选项，顺序与 Penpot 原型保持一致。
+    for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(3840, 2160), QSize(1600, 900)})
+        addSize(size, QStringLiteral("16:9"));
     resolution->addSeparator()->setMenuRole(QAction::NoRole);
-    for (const auto size : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)})
-        addSize(size);
+    for (const auto size : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200), QSize(3840, 2400)})
+        addSize(size, QStringLiteral("16:10"));
     QObject::connect(sizes, &QActionGroup::triggered, resolution,
                      [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
 
@@ -156,7 +158,7 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
         hiDPI->setEnabled(supported);
         const auto hint = supported
             ? QObject::tr("当前将创建 %1 × %2 (2×) Retina 虚拟屏").arg(size.width() * 2).arg(size.height() * 2)
-            : QObject::tr("仅支持 ≤ 1920 × 1080 的分辨率（当前自动使用 1×）");
+            : QObject::tr("仅支持 ≤ 1920 × 1200 的分辨率（当前自动使用 1×）");
         hiDPI->setToolTip(hint);
         hiDPIInfo->setText(hint);
     };

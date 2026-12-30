@@ -12,7 +12,8 @@ constexpr QSize defaultSize(defaults.width, defaults.height);
 
 QSize preferredSizeOrDefault(QSize size)
 {
-    if (size.width() < 1280 || size.width() > 3840 || size.height() < 720 || size.height() > 2160)
+    // 支持横屏 16:9（3840×2160）与 16:10（3840×2400）4K 虚拟屏分辨率。
+    if (size.width() < 1280 || size.width() > 3840 || size.height() < 720 || size.height() > 2400)
         return defaultSize;
     return size;
 }
@@ -115,7 +116,8 @@ void setVirtualDisplayPreferredSize(QSize size)
 
 bool virtualDisplaySupportsHiDPI(QSize size)
 {
-    return !size.isEmpty() && size.width() <= 3840 / 2 && size.height() <= 2160 / 2;
+    // 2× HiDPI 物理像素上限对应 3840×2400，覆盖 1920×1080 与 1920×1200 Retina 虚拟屏。
+    return !size.isEmpty() && size.width() <= 3840 / 2 && size.height() <= 2400 / 2;
 }
 
 bool virtualDisplayHiDPI()

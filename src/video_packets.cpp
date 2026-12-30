@@ -79,7 +79,8 @@ VideoQuality AdaptiveResolution::observe(VideoQuality current, VideoQuality limi
 
 static bool supportedPicture(quint32 w, quint32 h)
 {
-    return qMin(w, h) >= 2 && qMax(w, h) <= 3840 && qMin(w, h) <= 2160;
+    // 放宽短边上限至 2400，允许横屏 3840×2400（16:10 4K）与竖屏 2400×3840 帧通过校验。
+    return qMin(w, h) >= 2 && qMax(w, h) <= 3840 && qMin(w, h) <= 2400;
 }
 
 QSize desktopSize(QSize source, VideoQuality quality)
@@ -87,7 +88,8 @@ QSize desktopSize(QSize source, VideoQuality quality)
     if (source.width() < 2 || source.height() < 2)
         return {};
     const bool landscape = source.width() >= source.height();
-    QSize limit = quality == VideoQuality::UHD   ? QSize(3840, 2160)
+    // 各画质档位横屏统一兼容 16:10 比例上限，竖屏保持既有 16:9 上限。
+    QSize limit = quality == VideoQuality::UHD   ? QSize(3840, landscape ? 2400 : 2160)
                   : quality == VideoQuality::QHD ? QSize(2560, landscape ? 1600 : 1440)
                   : quality == VideoQuality::HD  ? QSize(1280, landscape ? 800 : 720)
                                                  : QSize(1920, landscape ? 1200 : 1080);

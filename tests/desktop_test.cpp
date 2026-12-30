@@ -1410,7 +1410,8 @@ class DesktopTest final : public QObject
         settings.remove("desktop/virtualDisplayMode");
 
         for (const auto size : {QSize(1280, 720), QSize(2560, 1440), QSize(3840, 2160),
-                                QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200)}) {
+                                QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200),
+                                QSize(3840, 2400)}) {
             setVirtualDisplayPreferredSize(size);
             settings.sync();
             QCOMPARE(virtualDisplayPreferredSize(), size);
@@ -1428,9 +1429,11 @@ class DesktopTest final : public QObject
         QTest::newRow("1440x900") << QSize(1440, 900) << true;
         QTest::newRow("1680x1050") << QSize(1680, 1050) << true;
         QTest::newRow("qhd") << QSize(2560, 1440) << false;
-        QTest::newRow("1920x1200") << QSize(1920, 1200) << false;
+        QTest::newRow("1920x1200") << QSize(1920, 1200) << true;
+        QTest::newRow("4k-16x9") << QSize(3840, 2160) << false;
+        QTest::newRow("4k-16x10") << QSize(3840, 2400) << false;
         QTest::newRow("over-wide") << QSize(1921, 1080) << false;
-        QTest::newRow("over-tall") << QSize(1920, 1081) << false;
+        QTest::newRow("over-tall") << QSize(1920, 1201) << false;
         QTest::newRow("zero-width") << QSize(0, 1080) << false;
         QTest::newRow("zero-height") << QSize(1920, 0) << false;
         QTest::newRow("negative") << QSize(1920, -1) << false;
@@ -1453,7 +1456,7 @@ class DesktopTest final : public QObject
         QTest::newRow("small-width") << QSize(1279, 1080);
         QTest::newRow("small-height") << QSize(1920, 719);
         QTest::newRow("large-width") << QSize(3841, 2160);
-        QTest::newRow("large-height") << QSize(3840, 2161);
+        QTest::newRow("large-height") << QSize(3840, 2401);
         QTest::newRow("negative") << QSize(-1920, 1080);
         QTest::newRow("invalid") << QSize();
     }
@@ -3523,7 +3526,9 @@ class DesktopTest final : public QObject
         QCOMPARE(desktopSize({2560, 1600}, VideoQuality::QHD), QSize(2560, 1600));
         QCOMPARE(desktopSize({3840, 2160}, VideoQuality::QHD), QSize(2560, 1440));
         QCOMPARE(desktopSize({2160, 3840}, VideoQuality::QHD), QSize(1440, 2560));
-        QCOMPARE(desktopSize({3840, 2400}, VideoQuality::UHD), QSize(3456, 2160));
+        QCOMPARE(desktopSize({3840, 2160}, VideoQuality::UHD), QSize(3840, 2160));
+        QCOMPARE(desktopSize({3840, 2400}, VideoQuality::UHD), QSize(3840, 2400));
+        QCOMPARE(desktopSize({3840, 2880}, VideoQuality::UHD), QSize(3200, 2400));
         QCOMPARE(desktopSize({2160, 3840}, VideoQuality::UHD), QSize(2160, 3840));
         QCOMPARE(desktopSize({1919, 1199}, VideoQuality::FullHD), QSize(1918, 1198));
         QVERIFY(desktopSize({0, 1200}, VideoQuality::FullHD).isEmpty());

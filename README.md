@@ -200,6 +200,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 ## 版本记录
 
+- [v3.4.5](docs/releases/v3.4.5.md) 虚拟显示器新增 16:9（3840×2160）与 16:10（3840×2400）4K 分辨率，放开 4K 16:10 原画串流与 macOS 1920×1200 HiDPI，并同步 iOS 设备标识与账号永久注销支持。
 - [v3.4.4](docs/releases/v3.4.4.md) 修复 Windows 控制 macOS 时精密触摸板双指滚动方向反转的问题。
 - [v3.4.3](docs/releases/v3.4.3.md) 新增桌面与 Android「按照自然滚动方向」开关，并支持在目标设备已被连接时提示确认强制接管。
 - [v3.4.2](docs/releases/v3.4.2.md) 新增 Windows 单文件便携版，支持免安装运行、独立保存配对和原地更新。原安装版继续提供。

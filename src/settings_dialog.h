@@ -113,6 +113,7 @@ private:
     SegmentedControl *virtualDisplayModes_ = nullptr;
     QComboBox *virtualDisplayResolution_ = nullptr;
     ToggleSwitch *virtualDisplayHiDPISwitch_ = nullptr;
+    QLabel *virtualDisplayHiDPIHint_ = nullptr;
     ToggleSwitch *clamshellSwitch_ = nullptr;
     QWidget *keyboardPrefsHost_ = nullptr;
 
