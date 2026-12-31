@@ -88,11 +88,12 @@ QSize desktopSize(QSize source, VideoQuality quality)
     if (source.width() < 2 || source.height() < 2)
         return {};
     const bool landscape = source.width() >= source.height();
-    // 各画质档位横屏统一兼容 16:10 比例上限，竖屏保持既有 16:9 上限。
+    // 各画质档位横屏统一适配 16:9、16:10 与 4:3 上限盒，竖屏保持既有上限。
+    // 4K 档位短边上限为 2400，4:3 最高支持 3200×2400（覆盖 13 寸 iPad Pro 2752×2064）。
     QSize limit = quality == VideoQuality::UHD   ? QSize(3840, landscape ? 2400 : 2160)
-                  : quality == VideoQuality::QHD ? QSize(2560, landscape ? 1600 : 1440)
-                  : quality == VideoQuality::HD  ? QSize(1280, landscape ? 800 : 720)
-                                                 : QSize(1920, landscape ? 1200 : 1080);
+                  : quality == VideoQuality::QHD ? QSize(2560, landscape ? 1920 : 1440)
+                  : quality == VideoQuality::HD  ? QSize(1280, landscape ? 960 : 720)
+                                                 : QSize(1920, landscape ? 1440 : 1080);
     if (quality > VideoQuality::FullHD && !landscape)
         limit.transpose();
     if (source.width() > limit.width() || source.height() > limit.height())

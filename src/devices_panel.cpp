@@ -133,12 +133,15 @@ void addVirtualDisplayMenu(QMenu *settings, QWidget *owner)
         action->setData(size);
         sizes->addAction(action);
     };
-    // 16:9 组与 16:10 组均提供 4K 分辨率选项，顺序与 Penpot 原型保持一致。
+    // 16:9、16:10 与 4:3 三组顺序及文案与 Penpot 原型保持一致（4:3 适配 iPad Pro）。
     for (const auto size : {QSize(1920, 1080), QSize(2560, 1440), QSize(3840, 2160), QSize(1600, 900)})
         addSize(size, QStringLiteral("16:9"));
     resolution->addSeparator()->setMenuRole(QAction::NoRole);
     for (const auto size : {QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200), QSize(3840, 2400)})
         addSize(size, QStringLiteral("16:10"));
+    resolution->addSeparator()->setMenuRole(QAction::NoRole);
+    for (const auto size : {QSize(1600, 1200), QSize(2048, 1536), QSize(2752, 2064), QSize(3200, 2400)})
+        addSize(size, QStringLiteral("4:3"));
     QObject::connect(sizes, &QActionGroup::triggered, resolution,
                      [](const QAction *action) { setVirtualDisplayPreferredSize(action->data().toSize()); });
 

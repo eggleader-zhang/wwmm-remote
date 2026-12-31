@@ -2419,7 +2419,13 @@ class PairTest : public QObject
         QVERIFY(hiDPI->isEnabled() && hiDPI->isChecked());
         QCOMPARE(hiDPI->toolTip(), QStringLiteral("当前将创建 3840 × 2400 (2×) Retina 虚拟屏"));
         QCOMPARE(hint->text(), hiDPI->toolTip());
-        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400)}) {
+        QVERIFY(selectSize({1600, 1200}));
+        QCOMPARE(virtualDisplayPreferredSize(), QSize(1600, 1200));
+        QVERIFY(hiDPI->isEnabled() && hiDPI->isChecked());
+        QCOMPARE(hiDPI->toolTip(), QStringLiteral("当前将创建 3200 × 2400 (2×) Retina 虚拟屏"));
+        QCOMPARE(hint->text(), hiDPI->toolTip());
+        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400),
+                                QSize(2048, 1536), QSize(2752, 2064), QSize(3200, 2400)}) {
             QVERIFY(selectSize(size));
             QCOMPARE(virtualDisplayPreferredSize(), size);
             QVERIFY(hiDPI->isVisible() && !hiDPI->isEnabled() && hiDPI->isChecked());
@@ -3245,8 +3251,9 @@ class PairTest : public QObject
         QTRY_VERIFY(offButton->isChecked());
 
         auto *resolution = dialog->findChild<QComboBox *>("settingsVirtualDisplayResolution");
-        QVERIFY(resolution && resolution->count() >= 8);
-        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400)}) {
+        QVERIFY(resolution && resolution->count() >= 12);
+        for (const auto size : {QSize(2560, 1440), QSize(3840, 2160), QSize(3840, 2400),
+                                QSize(1600, 1200), QSize(2752, 2064), QSize(3200, 2400)}) {
             const int customIndex = resolution->findData(size);
             QVERIFY(customIndex >= 0);
             resolution->setCurrentIndex(customIndex);
@@ -3259,12 +3266,17 @@ class PairTest : public QObject
         auto *hiDPISwitch = dialog->findChild<QCheckBox *>("settingsVirtualDisplayHiDPISwitch");
         QVERIFY(hiDPIHint && hiDPISwitch);
         const int idx1920x1200 = resolution->findData(QSize(1920, 1200));
+        const int idx1600x1200 = resolution->findData(QSize(1600, 1200));
         const int idx3840x2400 = resolution->findData(QSize(3840, 2400));
-        QVERIFY(idx1920x1200 >= 0 && idx3840x2400 >= 0);
+        QVERIFY(idx1920x1200 >= 0 && idx1600x1200 >= 0 && idx3840x2400 >= 0);
         resolution->setCurrentIndex(idx1920x1200);
         emit resolution->activated(idx1920x1200);
         QTRY_VERIFY(hiDPISwitch->isEnabled());
         QTRY_COMPARE(hiDPIHint->text(), QStringLiteral("当前将创建 3840 × 2400 (2×) Retina 虚拟屏"));
+        resolution->setCurrentIndex(idx1600x1200);
+        emit resolution->activated(idx1600x1200);
+        QTRY_VERIFY(hiDPISwitch->isEnabled());
+        QTRY_COMPARE(hiDPIHint->text(), QStringLiteral("当前将创建 3200 × 2400 (2×) Retina 虚拟屏"));
         resolution->setCurrentIndex(idx3840x2400);
         emit resolution->activated(idx3840x2400);
         QTRY_VERIFY(!hiDPISwitch->isEnabled());
@@ -3707,7 +3719,7 @@ class PairTest : public QObject
         monitors->actions().last()->trigger();
         QCOMPARE(displayRequest.last().first().toULongLong(), quint64(20));
         dialog.showQuality(VideoQuality::QHD, VideoQuality::FullHD);
-        QVERIFY(quality->actions().at(1)->text().contains("1080p"));
+        QVERIFY(quality->actions().at(1)->text().contains("1080P"));
         QSignalSpy soundRequest(&dialog, &DesktopViewer::soundRequested);
         dialog.showSound(true, false);
         QVERIFY(sound->isChecked() && soundRequest.isEmpty());
@@ -3846,7 +3858,7 @@ class PairTest : public QObject
         const auto text = overlayText();
         for (const QString &value : {QStringLiteral("TLS 1.3 + SRTP/UDP · 局域网 IPv4"),
                                      QStringLiteral("192.168.1.42:52183"), stats.cipherSuite,
-                                     QStringLiteral("1.42 MB/s"), QStringLiteral("11.4 Mbps · 1440p"),
+                                     QStringLiteral("1.42 MB/s"), QStringLiteral("11.4 Mbps · 2K"),
                                      QStringLiteral("60 fps / 60 fps · 1920 × 1080"),
                                      QStringLiteral("2.3 ms / 38.0 ms / 0.25%"),
                                      QStringLiteral("H.264 硬编 (Media Foundation)"),
@@ -3860,7 +3872,7 @@ class PairTest : public QObject
         dialog.setConnectionStats(live);
         QVERIFY(overlayText().contains("延迟 / 抖动 / 丢包"));
         QVERIFY(overlayText().contains("125.4 ms / 38.0 ms / 0.25%"));
-        QVERIFY(overlayText().contains("11.4 Mbps · 1440p · 自适应降档"));
+        QVERIFY(overlayText().contains("11.4 Mbps · 2K · 自适应降档"));
         QVERIFY(networkSignal->toolTip().contains("125.4 ms"));
         QVERIFY(networkSignal->toolTip().contains("自适应降档"));
         QVERIFY(networkSignal->pixmap().toImage() != measuredIcon);
@@ -4054,7 +4066,7 @@ class PairTest : public QObject
         QVERIFY(quality->actions().at(2)->isChecked() && !fourK->isChecked());
         dialog.showQuality(VideoQuality::QHD, VideoQuality::HD);
         QVERIFY(adaptive->isVisible());
-        QCOMPARE(adaptive->text(), QStringLiteral("当前自适应 720p"));
+        QCOMPARE(adaptive->text(), QStringLiteral("当前自适应 720P"));
 
         original->trigger();
         QVERIFY(originalButton->isChecked() && !fitButton->isChecked());

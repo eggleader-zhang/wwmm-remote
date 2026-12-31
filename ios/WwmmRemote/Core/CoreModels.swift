@@ -71,9 +71,9 @@ enum VideoQuality: Int8, Codable, CaseIterable, Comparable, Identifiable {
     var id: Int8 { rawValue }
     var label: String {
         switch self {
-        case .hd: return "720p"
-        case .fullHD: return "1080p"
-        case .qhd: return "1440p"
+        case .hd: return "720P"
+        case .fullHD: return "1080P"
+        case .qhd: return "2K"
         case .uhd: return "4K"
         }
     }

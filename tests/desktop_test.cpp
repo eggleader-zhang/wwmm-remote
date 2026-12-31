@@ -1420,7 +1420,8 @@ class DesktopTest final : public QObject
 
         for (const auto size : {QSize(1280, 720), QSize(2560, 1440), QSize(3840, 2160),
                                 QSize(1440, 900), QSize(1680, 1050), QSize(1920, 1200),
-                                QSize(3840, 2400)}) {
+                                QSize(3840, 2400), QSize(1600, 1200), QSize(2048, 1536),
+                                QSize(2752, 2064), QSize(3200, 2400)}) {
             setVirtualDisplayPreferredSize(size);
             settings.sync();
             QCOMPARE(virtualDisplayPreferredSize(), size);
@@ -1441,6 +1442,10 @@ class DesktopTest final : public QObject
         QTest::newRow("1920x1200") << QSize(1920, 1200) << true;
         QTest::newRow("4k-16x9") << QSize(3840, 2160) << false;
         QTest::newRow("4k-16x10") << QSize(3840, 2400) << false;
+        QTest::newRow("1600x1200") << QSize(1600, 1200) << true;
+        QTest::newRow("2048x1536") << QSize(2048, 1536) << false;
+        QTest::newRow("2752x2064") << QSize(2752, 2064) << false;
+        QTest::newRow("3200x2400") << QSize(3200, 2400) << false;
         QTest::newRow("over-wide") << QSize(1921, 1080) << false;
         QTest::newRow("over-tall") << QSize(1920, 1201) << false;
         QTest::newRow("zero-width") << QSize(0, 1080) << false;
@@ -3538,6 +3543,12 @@ class DesktopTest final : public QObject
         QCOMPARE(desktopSize({3840, 2160}, VideoQuality::UHD), QSize(3840, 2160));
         QCOMPARE(desktopSize({3840, 2400}, VideoQuality::UHD), QSize(3840, 2400));
         QCOMPARE(desktopSize({3840, 2880}, VideoQuality::UHD), QSize(3200, 2400));
+        QCOMPARE(desktopSize({3200, 2400}, VideoQuality::HD), QSize(1280, 960));
+        QCOMPARE(desktopSize({3200, 2400}, VideoQuality::FullHD), QSize(1920, 1440));
+        QCOMPARE(desktopSize({3200, 2400}, VideoQuality::QHD), QSize(2560, 1920));
+        QCOMPARE(desktopSize({3200, 2400}, VideoQuality::UHD), QSize(3200, 2400));
+        QCOMPARE(desktopSize({2752, 2064}, VideoQuality::UHD), QSize(2752, 2064));
+        QCOMPARE(desktopSize({2752, 2064}, VideoQuality::QHD), QSize(2560, 1920));
         QCOMPARE(desktopSize({2160, 3840}, VideoQuality::UHD), QSize(2160, 3840));
         QCOMPARE(desktopSize({1919, 1199}, VideoQuality::FullHD), QSize(1918, 1198));
         QVERIFY(desktopSize({0, 1200}, VideoQuality::FullHD).isEmpty());

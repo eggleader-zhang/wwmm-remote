@@ -107,9 +107,9 @@ enum class SettingsSection(
 
 /** 将画质枚举映射为导航摘要使用的清晰度文案。 */
 private fun VideoQuality.summaryLabel(): String = when (this) {
-    VideoQuality.HD -> "720p"
-    VideoQuality.FULL_HD -> "1080p"
-    VideoQuality.QHD -> "1440p"
+    VideoQuality.HD -> "720P"
+    VideoQuality.FULL_HD -> "1080P"
+    VideoQuality.QHD -> "2K"
     VideoQuality.UHD -> "4K"
 }
 
@@ -718,7 +718,7 @@ fun SettingsSectionDetail(
             SettingsSection.REMOTE_PREFS -> {
                 val pictureOptions: @Composable () -> Unit = {
                     Column {
-                        val qualityOptions = listOf("720p", "1080p", "1440p", "4K")
+                        val qualityOptions = listOf("720P", "1080P", "2K", "4K")
                         val qualityIndex = when (prefs.preferredQuality) {
                             VideoQuality.HD -> 0
                             VideoQuality.FULL_HD -> 1

@@ -410,7 +410,7 @@ fun RemoteControlCenterContent(
         }
         ControlSection("画质") {
             SegmentedOptions(
-                options = listOf("720p", "1080p", "1440p", "4K"),
+                options = listOf("720P", "1080P", "2K", "4K"),
                 selectedIndex = selectedQualityIndex,
                 onSelect = { index ->
                     val quality = when (index) {

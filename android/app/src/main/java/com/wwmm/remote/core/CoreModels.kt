@@ -67,9 +67,9 @@ enum class VideoQuality(val wireValue: Byte) {
 
     val label: String
         get() = when (this) {
-            HD -> "720p"
-            FULL_HD -> "1080p"
-            QHD -> "1440p"
+            HD -> "720P"
+            FULL_HD -> "1080P"
+            QHD -> "2K"
             UHD -> "4K"
         }
 

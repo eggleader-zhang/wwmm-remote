@@ -251,9 +251,9 @@ QFont numericFont()
 QString resolutionText(VideoQuality quality)
 {
     switch (quality) {
-    case VideoQuality::HD: return QStringLiteral("720p");
-    case VideoQuality::FullHD: return QStringLiteral("1080p");
-    case VideoQuality::QHD: return QStringLiteral("1440p");
+    case VideoQuality::HD: return QStringLiteral("720P");
+    case VideoQuality::FullHD: return QStringLiteral("1080P");
+    case VideoQuality::QHD: return QStringLiteral("2K");
     case VideoQuality::UHD: return QStringLiteral("4K");
     }
     return QStringLiteral("—");
@@ -261,7 +261,7 @@ QString resolutionText(VideoQuality quality)
 
 QString qualityText(VideoQuality quality)
 {
-    return quality == VideoQuality::HD ? DesktopViewer::tr("720p 自适应") : resolutionText(quality);
+    return quality == VideoQuality::HD ? DesktopViewer::tr("720P 自适应") : resolutionText(quality);
 }
 
 struct VideoFormatOption {
@@ -2853,7 +2853,7 @@ void DesktopViewer::showQuality(VideoQuality limit, VideoQuality active)
     for (auto *action : quality_->actions()) {
         const auto quality = VideoQuality(action->data().toInt());
         const bool chosen = quality == limit;
-        const auto title = quality == VideoQuality::FullHD ? tr("1080p · 办公")
+        const auto title = quality == VideoQuality::FullHD ? tr("1080P · 办公")
                           : quality == VideoQuality::HD ? resolutionText(quality)
                                                          : qualityText(quality);
         action->setText(chosen && active != limit ? tr("%1（当前 %2）").arg(title, qualityText(active)) : title);

@@ -1022,7 +1022,7 @@ private fun DeviceDetailPanel(
                 )
                 Spacer(Modifier.height(6.dp))
                 SegmentedOptions(
-                    options = listOf("720p", "1080p", "1440p", "4K"),
+                    options = listOf("720P", "1080P", "2K", "4K"),
                     selectedIndex = when (prefs.preferredQuality) {
                         VideoQuality.HD -> 0
                         VideoQuality.FULL_HD -> 1

@@ -1089,6 +1089,12 @@ void SettingsDialog::syncVirtualDisplay()
                     virtualDisplayResolution_->addItem(
                         QStringLiteral("%1 × %2 (16:10)").arg(itemSize.width()).arg(itemSize.height()), itemSize);
                 }
+                virtualDisplayResolution_->insertSeparator(virtualDisplayResolution_->count());
+                for (const auto itemSize : {QSize(1600, 1200), QSize(2048, 1536), QSize(2752, 2064),
+                                            QSize(3200, 2400)}) {
+                    virtualDisplayResolution_->addItem(
+                        QStringLiteral("%1 × %2 (4:3)").arg(itemSize.width()).arg(itemSize.height()), itemSize);
+                }
             }
         }
         const int index = virtualDisplayResolution_->findData(size);

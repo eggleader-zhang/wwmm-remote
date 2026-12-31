@@ -115,6 +115,9 @@ class ProtocolTypesTest {
         assertEquals(DesktopOs.WINDOWS, DesktopOs.fromName("Windows"))
         assertEquals("", DesktopOs.name(0))
         assertEquals(0, DesktopOs.fromName("Unknown"))
-        assertEquals("720p", VideoQuality.HD.label)
+        assertEquals("720P", VideoQuality.HD.label)
+        assertEquals("1080P", VideoQuality.FULL_HD.label)
+        assertEquals("2K", VideoQuality.QHD.label)
+        assertEquals("4K", VideoQuality.UHD.label)
     }
 }

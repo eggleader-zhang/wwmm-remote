@@ -141,7 +141,7 @@ class RemoteRouteStateTest {
         assertTrue(summary.contains("RTT 12 ms"))
         assertTrue(summary.contains("60 FPS"))
         assertTrue(summary.contains("12.5 Mbps"))
-        assertTrue(summary.contains("1440p"))
+        assertTrue(summary.contains("2K"))
         for (forbidden in listOf("relay.example.com", "443", "192.168.", "10.0.0.", "https://", "http://", "//", ":")) {
             if (forbidden == ":") {
                 // IPv6 或 host:port 泄露检查：指标文案中不应出现冒号。
