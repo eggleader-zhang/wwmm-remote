@@ -452,7 +452,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:/Users/eggleader/go/bin:/Users/eggleader/.gemini/antigravity/bin:/Users/eggleader/Library/Application Support/Antigravity/bin:/Users/eggleader/.local/bin:/Users/eggleader/Library/Android/sdk/platform-tools:/opt/homebrew/opt/node@24/bin:/Users/eggleader/.kimi-code/bin:/opt/homebrew/opt/openjdk@21/bin:/Users/eggleader/.local/bin:/Users/eggleader/.antigravity/antigravity/bin:/opt/homebrew/opt/mysql@8.0/bin:/Users/eggleader/.local/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/local/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/appleinternal/bin:/pkg/env/global/bin:/Library/Apple/usr/bin:/Applications/Wireshark.app/Contents/MacOS\"\ncd \"${PROJECT_DIR}/..\"\npython3 scripts/xcode_sync_ios_network.py\n";
+			shellScript = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:$HOME/go/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\npython3 scripts/xcode_sync_ios_network.py\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -709,7 +709,6 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = S775KR2VVR;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",
@@ -737,7 +736,6 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = S775KR2VVR;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",

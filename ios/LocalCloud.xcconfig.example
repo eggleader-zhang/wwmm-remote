@@ -14,3 +14,6 @@
 
 // 自签专属根 CA 证书 Base64 内容（与 WWMM_CLOUD_CA_FILE 二选一）
 // WWMM_CLOUD_CA_B64 = <base64-encoded-pem-or-der-ca-certificate>
+
+// 本地真机签名 Apple Developer Team ID（可选，也可直接在 Xcode Signing & Capabilities 中选择）
+// DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID

@@ -21,8 +21,8 @@ aggregateTargets:
       - name: "Sync WwmmNetwork Cloud Config"
         basedOnDependencyAnalysis: false
         script: |
-          export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:${HOME}/go/bin:${PATH}"
-          cd "${PROJECT_DIR}/.."
+          export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:$HOME/go/bin:$PATH"
+          cd "$PROJECT_DIR/.."
           python3 scripts/xcode_sync_ios_network.py
 targets:
   WwmmRemote:
