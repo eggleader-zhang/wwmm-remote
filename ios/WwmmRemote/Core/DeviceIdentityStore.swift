@@ -10,11 +10,28 @@ private struct NonSensitiveState: Codable {
     var preferences: UserPreferences = UserPreferences()
 }
 
+/// Keychain / 敏感存储读取结果：严格区分不存在与暂时不可用，避免覆盖本机私钥。
+enum SecretReadResult: Equatable {
+    case found(Data)
+    case notFound
+    case unavailable(OSStatus)
+}
+
 /// 敏感凭据存储抽象：生产环境使用 Keychain，单元测试使用内存实现。
 protocol SecretStorage: AnyObject {
     func read(key: String) -> Data?
+    func readResult(key: String) -> SecretReadResult
     func write(key: String, data: Data)
     func remove(key: String)
+}
+
+extension SecretStorage {
+    func readResult(key: String) -> SecretReadResult {
+        if let data = read(key: key) {
+            return .found(data)
+        }
+        return .notFound
+    }
 }
 
 /// 基于 iOS Keychain（AfterFirstUnlockThisDeviceOnly）的敏感凭据存储。
@@ -29,6 +46,13 @@ final class KeychainSecretStorage: SecretStorage {
     }
 
     func read(key: String) -> Data? {
+        if case .found(let data) = readResult(key: key) {
+            return data
+        }
+        return nil
+    }
+
+    func readResult(key: String) -> SecretReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -39,14 +63,21 @@ final class KeychainSecretStorage: SecretStorage {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecSuccess, let data = result as? Data {
-            return data
+            return .found(data)
+        }
+        if status == errSecItemNotFound {
+            return .notFound
         }
         if status == errSecMissingEntitlement {
             fallbackLock.lock()
             defer { fallbackLock.unlock() }
-            return memoryFallback[key]
+            if let data = memoryFallback[key] {
+                return .found(data)
+            }
+            return .notFound
         }
-        return nil
+        // 如设备首次解锁前触发 errSecInteractionNotAllowed，不可当作未创建覆盖身份。
+        return .unavailable(status)
     }
 
     func write(key: String, data: Data) {
@@ -120,6 +151,7 @@ final class DeviceIdentityStore: ObservableObject {
         var publicKeyHex: String
         var account: AccountProfile?
         var pairedPeers: [String: PairedPeer]
+        var deviceKeyTofu: [String: String]
         var preferences: UserPreferences
         var hasAccount: Bool { account != nil }
     }
@@ -148,18 +180,39 @@ final class DeviceIdentityStore: ObservableObject {
         self.secrets = secrets
         self.defaults = defaults
 
-        // 读取或生成设备 Ed25519 身份种子。
-        if let existing = secrets.read(key: Keys.seed),
-           existing.count == ProtocolConstants.ed25519SeedBytes,
-           let pub = Ed25519.publicKey(fromSeed: existing) {
-            seedBytes = existing
-            publicKeyBytes = pub
-        } else {
-            let newSeed = Ed25519.generateSeed() ?? Data(repeating: 0, count: 32)
-            let newPub = Ed25519.publicKey(fromSeed: newSeed) ?? Data(repeating: 0, count: 32)
-            secrets.write(key: Keys.seed, data: newSeed)
-            seedBytes = newSeed
-            publicKeyBytes = newPub
+        // 读取或生成设备 Ed25519 身份种子；Keychain 暂时不可用时绝不覆盖已有身份。
+        switch secrets.readResult(key: Keys.seed) {
+        case .found(let existing) where existing.count == ProtocolConstants.ed25519SeedBytes:
+            if let pub = Ed25519.publicKey(fromSeed: existing) {
+                seedBytes = existing
+                publicKeyBytes = pub
+            } else {
+                seedBytes = Data()
+                publicKeyBytes = Data()
+            }
+        case .found, .notFound:
+            var generated = Ed25519.generateSeed()
+            if generated == nil {
+                var random = [UInt8](repeating: 0, count: ProtocolConstants.ed25519SeedBytes)
+                if SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess {
+                    generated = Data(random)
+                }
+            }
+            if let newSeed = generated,
+               newSeed.count == ProtocolConstants.ed25519SeedBytes,
+               let newPub = Ed25519.publicKey(fromSeed: newSeed) {
+                secrets.write(key: Keys.seed, data: newSeed)
+                seedBytes = newSeed
+                publicKeyBytes = newPub
+            } else {
+                // 生成失败绝不将全零私钥写入 Keychain。
+                seedBytes = Data()
+                publicKeyBytes = Data()
+            }
+        case .unavailable:
+            // Keychain 暂不可读时仅保留空运行态，避免覆盖真实已保存的身份种子。
+            seedBytes = Data()
+            publicKeyBytes = Data()
         }
 
         // 读取账号资料。
@@ -186,6 +239,7 @@ final class DeviceIdentityStore: ObservableObject {
             publicKeyHex: publicKeyBytes.hexLower,
             account: accountProfile,
             pairedPeers: state.pairedPeers,
+            deviceKeyTofu: state.tofuKeys,
             preferences: state.preferences
         )
     }
@@ -195,8 +249,11 @@ final class DeviceIdentityStore: ObservableObject {
     }
 
     private static func defaultDeviceName() -> String {
-        let model = UIDevice.current.name
-        return sanitizeDeviceName(model.isEmpty ? "iPhone" : model, fallback: "iPhone")
+        if Thread.isMainThread {
+            let model = UIDevice.current.name
+            return sanitizeDeviceName(model.isEmpty ? "iPhone" : model, fallback: "iPhone")
+        }
+        return "iPhone"
     }
 
     func snapshot() -> Snapshot {
@@ -206,6 +263,7 @@ final class DeviceIdentityStore: ObservableObject {
             publicKeyHex: publicKeyBytes.hexLower,
             account: accountProfile,
             pairedPeers: state.pairedPeers,
+            deviceKeyTofu: state.tofuKeys,
             preferences: state.preferences
         )
     }
@@ -284,8 +342,23 @@ final class DeviceIdentityStore: ObservableObject {
 
     // ============================ TOFU 公钥校验 ============================
 
+    /// 仅清理 TOFU 公钥表（跨账号切换时调用，防止旧账号设备公钥污染新账号）。
+    func clearTofu() {
+        lock.lock()
+        guard !state.tofuKeys.isEmpty else {
+            lock.unlock()
+            return
+        }
+        state.tofuKeys.removeAll()
+        persistStateLocked()
+        let next = makeSnapshotLocked()
+        lock.unlock()
+        publish(next)
+    }
+
     /// 校验同账号设备公钥是否发生变更；首次记录返回 true，变更返回 false。
     func checkAndRecordTofu(deviceId: String, publicKeyHex: String) -> Bool {
+        guard !deviceId.isEmpty, isValidPublicKeyHex(publicKeyHex) else { return false }
         lock.lock()
         defer { lock.unlock() }
         if let saved = state.tofuKeys[deviceId] {
@@ -307,8 +380,31 @@ final class DeviceIdentityStore: ObservableObject {
 
     func savePairedPeer(_ publicKeyHex: String, peer: PairedPeer) {
         guard isValidPublicKeyHex(publicKeyHex) else { return }
+        var sanitized = peer
+        sanitized.name = sanitizeDeviceName(peer.name, fallback: "电脑")
         lock.lock()
-        state.pairedPeers[publicKeyHex] = peer
+        state.pairedPeers[publicKeyHex] = sanitized
+        persistStateLocked()
+        let next = makeSnapshotLocked()
+        lock.unlock()
+        publish(next)
+    }
+
+    /// 局域网直连成功后更新已保存的主机地址与端口。
+    func updatePairedEndpoint(_ publicKeyHex: String, host: String, port: Int) {
+        guard isValidPublicKeyHex(publicKeyHex), isValidNumericIp(host), (1...65535).contains(port) else { return }
+        lock.lock()
+        guard var existing = state.pairedPeers[publicKeyHex] else {
+            lock.unlock()
+            return
+        }
+        guard existing.savedHost != host || existing.savedPort != port else {
+            lock.unlock()
+            return
+        }
+        existing.savedHost = host
+        existing.savedPort = port
+        state.pairedPeers[publicKeyHex] = existing
         persistStateLocked()
         let next = makeSnapshotLocked()
         lock.unlock()
@@ -334,11 +430,17 @@ final class DeviceIdentityStore: ObservableObject {
     // ============================ 固定密码记忆 ============================
 
     func savedPassword(for publicKeyHex: String) -> String? {
+        guard isValidPublicKeyHex(publicKeyHex) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         guard let data = secrets.read(key: Keys.savedPasswordPrefix + publicKeyHex) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     func savePassword(_ password: String, for publicKeyHex: String) {
+        guard isValidPublicKeyHex(publicKeyHex) else { return }
+        lock.lock()
+        defer { lock.unlock() }
         if password.isEmpty {
             secrets.remove(key: Keys.savedPasswordPrefix + publicKeyHex)
         } else if let data = password.data(using: .utf8) {
@@ -367,6 +469,7 @@ final class DeviceIdentityStore: ObservableObject {
             publicKeyHex: publicKeyBytes.hexLower,
             account: accountProfile,
             pairedPeers: state.pairedPeers,
+            deviceKeyTofu: state.tofuKeys,
             preferences: state.preferences
         )
     }
@@ -375,8 +478,10 @@ final class DeviceIdentityStore: ObservableObject {
         if Thread.isMainThread {
             snapshotState = next
         } else {
+            // 在主线程重新拉取最新快照，避免后台旧快照晚到达覆盖主线程的新状态。
             DispatchQueue.main.async { [weak self] in
-                self?.snapshotState = next
+                guard let self = self else { return }
+                self.snapshotState = self.snapshot()
             }
         }
     }

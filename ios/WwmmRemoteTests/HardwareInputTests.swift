@@ -9,21 +9,38 @@ final class HardwareInputTests: XCTestCase {
         XCTAssertEqual(keyA?.hidUsage, HidKeys.keyA)
         XCTAssertEqual(keyA?.letter, "A")
         XCTAssertEqual(keyA?.mods, HidKeys.modLeftGui)
-        XCTAssertTrue(keyA?.macKeyboard == true)
+        // 统一使用 macKeyboard = false，防止连 Windows 被踢断连及 macOS 上 Cmd/Opt 互换
+        XCTAssertFalse(keyA?.macKeyboard ?? true)
 
         let enter = HardwareKeyboardMapper.map(usageCode: HidKeys.keyEnter, modifierFlags: [.control, .shift], peerOs: DesktopOs.windows)
         XCTAssertEqual(enter?.hidUsage, HidKeys.keyEnter)
         XCTAssertNil(enter?.letter)
         XCTAssertEqual(enter?.mods, HidKeys.modLeftCtrl | HidKeys.modLeftShift)
-        XCTAssertTrue(enter?.macKeyboard == true)
+        XCTAssertFalse(enter?.macKeyboard ?? true)
 
-        // 右修饰键本身按下时保留高位 bit
-        let rightGui = HardwareKeyboardMapper.map(usageCode: 0xE7, modifierFlags: [.command], peerOs: DesktopOs.macOS)
-        XCTAssertEqual(rightGui?.mods, HidKeys.modRightGui)
+        // 右修饰键按下置位、抬起清零自身掩码，杜绝松键卡键
+        let rightGuiDown = HardwareKeyboardMapper.map(usageCode: 0xE7, modifierFlags: [.command], peerOs: DesktopOs.macOS, down: true)
+        XCTAssertEqual(rightGuiDown?.mods, HidKeys.modRightGui)
+        let rightGuiUp = HardwareKeyboardMapper.map(usageCode: 0xE7, modifierFlags: [.command], peerOs: DesktopOs.macOS, down: false)
+        XCTAssertEqual(rightGuiUp?.mods, 0)
+
+        // ISO 键 0x32 不在桌面端键码表中，必须拒绝直传或映射为反斜杠
+        XCTAssertFalse(HardwareKeyboardMapper.isSupportedHidUsage(0x32))
+        XCTAssertEqual(HardwareKeyboardMapper.map(usageCode: 0x32, modifierFlags: [], peerOs: DesktopOs.macOS)?.hidUsage, HidKeys.keyBackslash)
+
+        // 苹果全尺寸扩展键码（如 F13=104）应受支持
+        XCTAssertTrue(HardwareKeyboardMapper.isSupportedHidUsage(104))
 
         // 越界 usage 必须被拒绝
         XCTAssertNil(HardwareKeyboardMapper.map(usageCode: 0x00, modifierFlags: [], peerOs: DesktopOs.macOS))
         XCTAssertNil(HardwareKeyboardMapper.map(usageCode: 0xFF, modifierFlags: [], peerOs: DesktopOs.macOS))
+    }
+
+    func testScrollDeltaNaturalAndTraditional() {
+        XCTAssertEqual(InputEncoder.resolveScrollDelta(rawDx: 3, rawDy: -5, naturalScroll: true).dx, 3)
+        XCTAssertEqual(InputEncoder.resolveScrollDelta(rawDx: 3, rawDy: -5, naturalScroll: true).dy, -5)
+        XCTAssertEqual(InputEncoder.resolveScrollDelta(rawDx: 3, rawDy: -5, naturalScroll: false).dx, -3)
+        XCTAssertEqual(InputEncoder.resolveScrollDelta(rawDx: 3, rawDy: -5, naturalScroll: false).dy, 5)
     }
 
     func testHardwareInputPolicyRules() {

@@ -109,16 +109,18 @@ final class TlsRpkSession {
         isServer: Bool
     ) -> TlsRpkSession? {
         guard seed.count == 32 else { return nil }
+        if let peer = expectedPeerKey, !peer.isEmpty, peer.count != 32 { return nil }
+        if let bind = binding, !bind.isEmpty, bind.count != 32 { return nil }
         let peerData = expectedPeerKey ?? Data()
         let bindData = binding ?? Data()
         let h: Int64 = seed.withUnsafeBytes { seedBuf in
             peerData.withUnsafeBytes { peerBuf in
                 bindData.withUnsafeBytes { bindBuf in
                     wwmm_tls_create(
-                        seedBuf.bindMemory(to: UInt8.self).baseAddress,
-                        peerData.isEmpty ? nil : peerBuf.bindMemory(to: UInt8.self).baseAddress,
+                        seedBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        peerData.isEmpty ? nil : peerBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
                         peerData.count,
-                        bindData.isEmpty ? nil : bindBuf.bindMemory(to: UInt8.self).baseAddress,
+                        bindData.isEmpty ? nil : bindBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
                         bindData.count,
                         isServer
                     )

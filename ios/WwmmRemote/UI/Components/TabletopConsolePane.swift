@@ -4,6 +4,7 @@ import SwiftUI
 struct TabletopConsolePane: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: RemoteSessionController
+    var naturalScroll: Bool = true
     @State private var activeTab: TabletopConsoleTab = .trackpad
 
     private var palette: WwmmPalette { .resolve(colorScheme) }
@@ -25,10 +26,12 @@ struct TabletopConsolePane: View {
                         } label: {
                             Image(systemName: controller.uiState.stats.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
                                 .font(.system(size: 14))
-                                .foregroundColor(controller.uiState.stats.audioEnabled ? palette.accent : palette.secondary)
-                                .frame(width: 34, height: 32)
+                                .foregroundStyle(controller.uiState.stats.audioEnabled ? palette.accent : palette.secondary)
+                                .frame(width: 36, height: 36)
                                 .glassEffect(.regular.interactive(), in: .circle)
                         }
+                        .disabled(!controller.uiState.audioSupported)
+                        .opacity(controller.uiState.audioSupported ? 1.0 : 0.45)
                         .accessibilityLabel(controller.uiState.stats.audioEnabled ? "关闭系统声音" : "开启系统声音")
 
                         Button {
@@ -36,8 +39,8 @@ struct TabletopConsolePane: View {
                         } label: {
                             Image(systemName: "lock.display")
                                 .font(.system(size: 14))
-                                .foregroundColor(palette.secondary)
-                                .frame(width: 34, height: 32)
+                                .foregroundStyle(palette.secondary)
+                                .frame(width: 36, height: 36)
                                 .glassEffect(.regular.interactive(), in: .circle)
                         }
                         .accessibilityLabel("锁定远端屏幕")
@@ -47,8 +50,8 @@ struct TabletopConsolePane: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 34, height: 32)
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
                                 .glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .circle)
                         }
                         .accessibilityLabel("断开连接")
@@ -60,7 +63,7 @@ struct TabletopConsolePane: View {
 
             Group {
                 if activeTab == .trackpad {
-                    TabletopTrackpadConsole(controller: controller)
+                    TabletopTrackpadConsole(controller: controller, naturalScroll: naturalScroll)
                 } else {
                     FullDesktopKeyboardPanel(controller: controller)
                 }

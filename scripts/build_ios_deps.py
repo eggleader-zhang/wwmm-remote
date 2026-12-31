@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,11 +76,26 @@ def build_go_ldflags() -> str:
     if ca_b64_input:
         ca_b64 = re.sub(r"[ \t\r\n]+", "", ca_b64_input)
     elif ca_file:
-        path = Path(ca_file)
+        path = Path(ca_file).expanduser()
         if not path.is_absolute():
             path = ROOT / path
-        if path.is_file():
-            ca_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        if not path.is_file():
+            raise FileNotFoundError(f"WWMM_CLOUD_CA_FILE 指定的证书文件不存在：{path}")
+        ca_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+
+    if endpoint:
+        if re.search(r"[\s\"'\\]", endpoint):
+            raise ValueError("WWMM_CLOUD_ENDPOINT 包含非法空白、引号或反斜杠字符，已拒绝注入 Go -ldflags。")
+        parsed = urlsplit(endpoint)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError("WWMM_CLOUD_ENDPOINT 必须是合法的 http/https 地址。")
+    if ca_b64:
+        try:
+            decoded = base64.b64decode(ca_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"WWMM_CLOUD_CA_B64 不是合法的 Base64 内容：{exc}") from exc
+        if len(decoded) == 0 or len(decoded) > 512 * 1024:
+            raise ValueError("WWMM_CLOUD_CA_B64 解码后大小异常（应为 1B~512KB）。")
 
     flags = ["-s", "-w"]
     pkg = "github.com/eggleader-zhang/wwmm-remote/network/internal/agent"
@@ -164,23 +180,47 @@ def build_core_xcframework(dev_dir: str, build_root: Path, output_dir: Path, min
     write_module_headers(sim_headers, header_src, "WwmmCore", extra_links=("c++",))
 
     xcfw = output_dir / "WwmmCore.xcframework"
-    if xcfw.exists():
-        shutil.rmtree(xcfw)
     output_dir.mkdir(parents=True, exist_ok=True)
-    run(
-        [
-            "xcodebuild", "-create-xcframework",
-            "-library", device_lib, "-headers", device_headers,
-            "-library", sim_lib, "-headers", sim_headers,
-            "-output", xcfw,
-        ],
-        env={"DEVELOPER_DIR": dev_dir},
-    )
+    tmp_xcfw = output_dir / f".WwmmCore.xcframework.tmp-{os.getpid()}"
+    if tmp_xcfw.exists():
+        shutil.rmtree(tmp_xcfw)
+    try:
+        run(
+            [
+                "xcodebuild", "-create-xcframework",
+                "-library", device_lib, "-headers", device_headers,
+                "-library", sim_lib, "-headers", sim_headers,
+                "-output", tmp_xcfw,
+            ],
+            env={"DEVELOPER_DIR": dev_dir},
+        )
+        if xcfw.exists():
+            backup = output_dir / f".{xcfw.name}.bak-{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.rename(xcfw, backup)
+            try:
+                os.rename(tmp_xcfw, xcfw)
+            except OSError:
+                os.rename(backup, xcfw)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.rename(tmp_xcfw, xcfw)
+    finally:
+        if tmp_xcfw.exists():
+            shutil.rmtree(tmp_xcfw)
 
 
 def ensure_simulator_platform_tag(dev_dir: str, archive_path: Path, min_ios: str, sdk_version: str):
     """检查 Go c-archive 模拟器切片内的 Mach-O 对象；若被标为 IOS 则用 vtool 修正为 IOSSIMULATOR。"""
     env = {"DEVELOPER_DIR": dev_dir}
+    members = subprocess.check_output(["xcrun", "ar", "t", str(archive_path)], env=env, text=True).splitlines()
+    if any("/" in m or "\\" in m or ".." in m or m.startswith("-") for m in members):
+        raise RuntimeError(f"{archive_path} 包含非法路径或前缀的归档成员，拒绝不安全解包。")
+    obj_members = [m for m in members if m.endswith(".o")]
+    if len(obj_members) != len(set(obj_members)):
+        raise RuntimeError(f"{archive_path} 包含重名 .o 成员，拒绝不安全解包覆盖。")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         run(["xcrun", "ar", "x", archive_path], cwd=tmp_dir, env=env)
@@ -209,9 +249,13 @@ def ensure_simulator_platform_tag(dev_dir: str, archive_path: Path, min_ios: str
                 modified += 1
         if modified > 0:
             print(f"[修正] 已将 {archive_path.name} 中 {modified} 个对象文件的平台标记改为 IOSSIMULATOR", flush=True)
-            repacked = tmp_dir / archive_path.name
-            run(["xcrun", "libtool", "-static", "-o", repacked, *objs], env=env)
-            shutil.move(str(repacked), str(archive_path))
+            repacked = archive_path.parent / f".{archive_path.name}.tmp-{os.getpid()}"
+            try:
+                run(["xcrun", "libtool", "-static", "-o", repacked, *objs], env=env)
+                os.replace(repacked, archive_path)
+            finally:
+                if repacked.exists():
+                    repacked.unlink()
 
     # 二次校验确保所有对象均标记为 IOSSIMULATOR。
     with tempfile.TemporaryDirectory() as tmp:
@@ -285,18 +329,36 @@ def build_network_xcframework(dev_dir: str, build_root: Path, output_dir: Path, 
     write_module_headers(sim_headers, header_src, "WwmmNetwork")
 
     xcfw = output_dir / "WwmmNetwork.xcframework"
-    if xcfw.exists():
-        shutil.rmtree(xcfw)
     output_dir.mkdir(parents=True, exist_ok=True)
-    run(
-        [
-            "xcodebuild", "-create-xcframework",
-            "-library", device_lib, "-headers", device_headers,
-            "-library", sim_lib, "-headers", sim_headers,
-            "-output", xcfw,
-        ],
-        env={"DEVELOPER_DIR": dev_dir},
-    )
+    tmp_xcfw = output_dir / f".WwmmNetwork.xcframework.tmp-{os.getpid()}"
+    if tmp_xcfw.exists():
+        shutil.rmtree(tmp_xcfw)
+    try:
+        run(
+            [
+                "xcodebuild", "-create-xcframework",
+                "-library", device_lib, "-headers", device_headers,
+                "-library", sim_lib, "-headers", sim_headers,
+                "-output", tmp_xcfw,
+            ],
+            env={"DEVELOPER_DIR": dev_dir},
+        )
+        if xcfw.exists():
+            backup = output_dir / f".{xcfw.name}.bak-{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.rename(xcfw, backup)
+            try:
+                os.rename(tmp_xcfw, xcfw)
+            except OSError:
+                os.rename(backup, xcfw)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.rename(tmp_xcfw, xcfw)
+    finally:
+        if tmp_xcfw.exists():
+            shutil.rmtree(tmp_xcfw)
 
 
 def verify_xcframeworks(dev_dir: str, output_dir: Path, min_ios: str):
@@ -368,6 +430,7 @@ struct SmokeMain {
                 "-lWwmmCore",
                 "-lWwmmNetwork",
                 "-lc++",
+                "-lresolv",
                 "-framework", "Security",
                 "-framework", "CoreFoundation",
                 "-framework", "SystemConfiguration",

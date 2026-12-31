@@ -59,6 +59,7 @@ struct FoldableHomeView: View {
                     trailingPane
                         .background(WwmmAmbientBackdrop(palette: palette))
                 }
+                .id(selection)
                 .frame(width: cols.trailing, height: geo.size.height)
             }
             .background(WwmmAmbientBackdrop(palette: palette))
@@ -70,14 +71,14 @@ struct FoldableHomeView: View {
             HStack(spacing: 10) {
                 Image(systemName: "rectangle.split.2x1")
                     .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(palette.accent)
+                    .foregroundStyle(palette.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("WWMM Remote")
                         .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(palette.text)
+                        .foregroundStyle(palette.text)
                     Text("Duo 展开模式")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(palette.iosBadgeFg)
+                        .foregroundStyle(palette.iosBadgeFg)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .wwmmGlassCapsule(tint: palette.iosBadgeBg.opacity(0.7), interactive: false)
@@ -102,7 +103,7 @@ struct FoldableHomeView: View {
                                     .font(.system(size: 15, weight: active ? .semibold : .regular))
                                 Spacer()
                             }
-                            .foregroundColor(active ? palette.accent : palette.text)
+                            .foregroundStyle(active ? palette.accent : palette.text)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -135,11 +136,11 @@ struct FoldableHomeView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(profile.nickname.isEmpty ? profile.email : profile.nickname)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                             .lineLimit(1)
                         Text(networkBridge.accountState.phase == .online ? "已连接远程服务" : "等待重连")
                             .font(.system(size: 11))
-                            .foregroundColor(palette.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                 }
             }
@@ -148,7 +149,7 @@ struct FoldableHomeView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("仅局域网模式")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(palette.text)
+                        .foregroundStyle(palette.text)
                     Button("登录账号") { onOpenAuth() }
                         .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
                 }
@@ -167,10 +168,10 @@ struct FoldableHomeView: View {
                             VStack(spacing: 10) {
                                 Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
                                     .font(.system(size: 32))
-                                    .foregroundColor(palette.muted)
+                                    .foregroundStyle(palette.muted)
                                 Text("暂无可连接的电脑")
                                     .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(palette.text)
+                                    .foregroundStyle(palette.text)
                                 Button("按地址配对") { onOpenPairing(.byAddress) }
                                     .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
                             }
@@ -190,13 +191,30 @@ struct FoldableHomeView: View {
         case .discovery:
             ScrollView {
                 VStack(spacing: 12) {
-                    if lanDiscovery.devices.isEmpty {
+                    if let status = lanDiscovery.statusMessage, !status.isEmpty {
+                        WwmmCard(palette: palette, borderColor: palette.dangerSoftBorder) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "network.slash")
+                                    .foregroundStyle(palette.danger)
+                                Text(status)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(palette.secondary)
+                                Spacer()
+                                Button("系统设置") {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                            }
+                        }
+                    } else if lanDiscovery.devices.isEmpty {
                         WwmmCard(palette: palette) {
                             HStack(spacing: 10) {
                                 ProgressView()
                                 Text("正在扫描局域网电脑…")
                                     .font(.system(size: 13))
-                                    .foregroundColor(palette.secondary)
+                                    .foregroundStyle(palette.secondary)
                             }
                         }
                     } else {
@@ -207,14 +225,19 @@ struct FoldableHomeView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(lan.name)
                                             .font(.system(size: 15, weight: .semibold))
-                                            .foregroundColor(palette.text)
+                                            .foregroundStyle(palette.text)
                                         Text("\(lan.os) · 局域网已发现")
                                             .font(.system(size: 12))
-                                            .foregroundColor(palette.secondary)
+                                            .foregroundStyle(palette.secondary)
                                     }
                                     Spacer()
-                                    Button("配对") { onOpenPairing(.discover) }
-                                        .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                                    let alreadyPaired = identityStore.isPaired(lan.publicKeyHex)
+                                    if alreadyPaired {
+                                        WwmmBadge(text: "已配对", background: palette.selected, foreground: palette.accent)
+                                    } else {
+                                        Button("配对") { onOpenPairing(.discover(preselectedId: lan.id)) }
+                                            .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                                    }
                                 }
                             }
                         }
@@ -231,10 +254,10 @@ struct FoldableHomeView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "icloud")
                         .font(.system(size: 36))
-                        .foregroundColor(palette.muted)
+                        .foregroundStyle(palette.muted)
                     Text("尚未登录账号")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(palette.text)
+                        .foregroundStyle(palette.text)
                     Button("登录或注册") { onOpenAuth() }
                         .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette))
                 }
@@ -262,16 +285,29 @@ struct FoldableHomeView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(device.name)
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             StatusDot(online: device.isOnline, palette: palette)
                             Text(device.pathSummary)
                                 .font(.system(size: 12))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                         }
                     }
                     Spacer()
+                    if device.isPaired {
+                        Menu {
+                            Button(role: .destructive) {
+                                identityStore.removePairedPeer(device.publicKeyHex)
+                            } label: {
+                                Label("移除配对记录", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .foregroundStyle(palette.muted)
+                                .padding(8)
+                        }
+                    }
                 }
                 HStack(spacing: 10) {
                     Button("远程控制") { onConnect(device, false) }

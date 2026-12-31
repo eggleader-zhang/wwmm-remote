@@ -7,15 +7,15 @@ struct SettingsContentView: View {
     @ObservedObject var identityStore: DeviceIdentityStore
     @ObservedObject var networkBridge: NetworkBridge
     @ObservedObject var hardwareInputMonitor: HardwareInputMonitor
-    var onDismissParent: (() -> Void)? = nil
     let onOpenAuth: () -> Void
 
     @State private var copiedKey = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     private var palette: WwmmPalette { .resolve(colorScheme) }
 
     private var appVersion: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.4"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.5"
         return "v\(short)"
     }
 
@@ -29,23 +29,22 @@ struct SettingsContentView: View {
                         HStack(spacing: 12) {
                             Image(systemName: "person.crop.circle.fill")
                                 .font(.system(size: 24))
-                                .foregroundColor(palette.accent)
+                                .foregroundStyle(palette.accent)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(profile.nickname.isEmpty ? "已登录账号" : profile.nickname)
                                     .font(.system(size: 15, weight: .semibold))
                                 Text(profile.email)
                                     .font(.system(size: 12))
-                                    .foregroundColor(.secondary)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                 } else {
                     Button {
-                        onDismissParent?()
                         onOpenAuth()
                     } label: {
                         Label("登录或注册账号", systemImage: "person.badge.plus")
-                            .foregroundColor(palette.accent)
+                            .foregroundStyle(palette.accent)
                     }
                 }
 
@@ -85,6 +84,15 @@ struct SettingsContentView: View {
                     }
                 }
 
+                Picker("默认码率上限", selection: Binding(
+                    get: { identityStore.snapshotState.preferences.preferredBitrateMbps },
+                    set: { value in identityStore.updatePreferences { $0.preferredBitrateMbps = value } }
+                )) {
+                    ForEach(supportedBitrateLimitsMbps, id: \.self) { mbps in
+                        Text(bitrateLimitLabel(mbps)).tag(mbps)
+                    }
+                }
+
                 Picker("默认触控模式", selection: Binding(
                     get: { identityStore.snapshotState.preferences.defaultTouchMode },
                     set: { value in identityStore.updatePreferences { $0.defaultTouchMode = value } }
@@ -94,9 +102,14 @@ struct SettingsContentView: View {
                     }
                 }
 
-                Toggle("自动同步剪贴板", isOn: Binding(
-                    get: { identityStore.snapshotState.preferences.autoClipboard },
-                    set: { value in identityStore.updatePreferences { $0.autoClipboard = value } }
+                Toggle("按照自然滚动方向", isOn: Binding(
+                    get: { identityStore.snapshotState.preferences.naturalScroll },
+                    set: { value in identityStore.updatePreferences { $0.naturalScroll = value } }
+                ))
+
+                Toggle("连接时自动开启系统声音", isOn: Binding(
+                    get: { identityStore.snapshotState.preferences.autoAudio },
+                    set: { value in identityStore.updatePreferences { $0.autoAudio = value } }
                 ))
             }
 
@@ -115,13 +128,13 @@ struct SettingsContentView: View {
                     Text("实体键盘")
                     Spacer()
                     Text(hardwareInputMonitor.hasHardwareKeyboard ? "已连接" : "未连接")
-                        .foregroundColor(hardwareInputMonitor.hasHardwareKeyboard ? palette.online : .secondary)
+                        .foregroundStyle(hardwareInputMonitor.hasHardwareKeyboard ? palette.online : .secondary)
                 }
                 HStack {
                     Text("外接指针")
                     Spacer()
                     Text(hardwareInputMonitor.hasHardwarePointer ? "已连接" : "未连接")
-                        .foregroundColor(hardwareInputMonitor.hasHardwarePointer ? palette.online : .secondary)
+                        .foregroundStyle(hardwareInputMonitor.hasHardwarePointer ? palette.online : .secondary)
                 }
             }
 
@@ -130,7 +143,7 @@ struct SettingsContentView: View {
                     Text("设备名称")
                     Spacer()
                     Text(identityStore.localDeviceName())
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
                 HStack {
                     Text("设备平台")
@@ -140,26 +153,36 @@ struct SettingsContentView: View {
                 Button {
                     UIPasteboard.general.string = identityStore.publicKeyHex()
                     copiedKey = true
+                    copyResetTask?.cancel()
+                    copyResetTask = Task {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        copiedKey = false
+                    }
                 } label: {
                     HStack {
                         Text("公钥指纹")
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                         Spacer()
                         Text(copiedKey ? "已复制" : String(identityStore.publicKeyHex().prefix(16)) + "…")
                             .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 HStack {
                     Text("版本")
                     Spacer()
                     Text(appVersion)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
         .scrollContentBackground(.hidden)
         .background(palette.window)
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
     }
 }
 
@@ -170,6 +193,7 @@ struct SettingsView: View {
     @ObservedObject var networkBridge: NetworkBridge
     @ObservedObject var hardwareInputMonitor: HardwareInputMonitor
     let onOpenAuth: () -> Void
+    var onDismissParent: (() -> Void)? = nil
 
     var body: some View {
         NavigationStack {
@@ -177,14 +201,19 @@ struct SettingsView: View {
                 identityStore: identityStore,
                 networkBridge: networkBridge,
                 hardwareInputMonitor: hardwareInputMonitor,
-                onDismissParent: { dismiss() },
                 onOpenAuth: onOpenAuth
             )
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
+                    Button("完成") {
+                        if let onDismissParent {
+                            onDismissParent()
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
             }
         }

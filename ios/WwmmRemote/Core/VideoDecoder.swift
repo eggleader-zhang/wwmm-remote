@@ -4,21 +4,34 @@ import Foundation
 import VideoToolbox
 
 /// 基于 VideoToolbox 的低延迟 H.264 / HEVC 硬件解码器。
+/// - 支持会话代数隔离（防止旧异步回调串帧）；
+/// - 切后台/解码器失效（kVTInvalidSessionErr）时自动重建并上报错误回调触发关键帧请求或编码降级；
+/// - 仅在成功重建会话后提交新参数集（SPS/PPS/VPS）。
 final class VideoDecoder {
-    typealias FrameHandler = (CVPixelBuffer, Int, Int) -> Void
+    typealias FrameHandler = (CVPixelBuffer, Int, Int, UInt32, Bool) -> Void
+    typealias ErrorHandler = (VideoCodec, Bool) -> Void
 
     private let lock = NSLock()
     private var codec: VideoCodec
     private var formatDescription: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
+    private var sessionGeneration: UInt64 = 0
     private var sps: Data?
     private var pps: Data?
     private var vps: Data?
+    private var needsKeyframe = true
     private var closed = false
+    private var consecutiveFailures = 0
     private let onFrame: FrameHandler
+    private let onError: ErrorHandler?
 
-    init(codec: VideoCodec, onFrame: @escaping FrameHandler) {
+    init(
+        codec: VideoCodec,
+        onError: ErrorHandler? = nil,
+        onFrame: @escaping FrameHandler
+    ) {
         self.codec = codec
+        self.onError = onError
         self.onFrame = onFrame
     }
 
@@ -30,44 +43,75 @@ final class VideoDecoder {
     }
 
     func switchCodec(_ next: VideoCodec) {
+        var oldSession: VTDecompressionSession?
         lock.lock()
         guard codec != next else {
             lock.unlock()
             return
         }
         codec = next
-        resetSessionLocked()
+        consecutiveFailures = 0
+        oldSession = detachSessionLocked()
         lock.unlock()
+        invalidateOutsideLock(oldSession)
     }
 
     func reset() {
+        var oldSession: VTDecompressionSession?
         lock.lock()
-        resetSessionLocked()
+        consecutiveFailures = 0
+        oldSession = detachSessionLocked()
         lock.unlock()
+        invalidateOutsideLock(oldSession)
     }
 
     func close() {
+        var oldSession: VTDecompressionSession?
         lock.lock()
         closed = true
-        resetSessionLocked()
+        oldSession = detachSessionLocked()
         lock.unlock()
+        invalidateOutsideLock(oldSession)
     }
 
     /// 解码一帧 Annex-B 访问单元；返回是否成功送入解码器。
     @discardableResult
     func decode(_ frame: AssembledVideoFrame) -> Bool {
+        var sessionsToInvalidate: [VTDecompressionSession] = []
+        var notifyError: (VideoCodec, Bool)?
+
         lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return false }
+        guard !closed else {
+            lock.unlock()
+            return false
+        }
         if frame.codec != codec {
             codec = frame.codec
-            resetSessionLocked()
+            consecutiveFailures = 0
+            if let old = detachSessionLocked() {
+                sessionsToInvalidate.append(old)
+            }
+        }
+
+        // 重置或刚失效后丢弃首个关键帧之前的 P 帧，避免花屏或反复报解码错误。
+        if needsKeyframe && !frame.keyframe {
+            lock.unlock()
+            invalidateSessionsOutsideLock(sessionsToInvalidate)
+            return false
         }
 
         let nals = AnnexB.split(frame.annexB)
-        guard !nals.isEmpty else { return false }
+        guard !nals.isEmpty else {
+            lock.unlock()
+            invalidateSessionsOutsideLock(sessionsToInvalidate)
+            return false
+        }
 
+        var nextVps = vps
+        var nextSps = sps
+        var nextPps = pps
         var sampleData = Data()
+        sampleData.reserveCapacity(frame.annexB.count)
         var paramsChanged = false
 
         for nal in nals {
@@ -75,24 +119,25 @@ final class VideoDecoder {
             if codec == .h264 {
                 let type = nal[nal.startIndex] & 0x1F
                 if type == 7 {
-                    if sps != nal { sps = nal; paramsChanged = true }
+                    if nextSps != nal { nextSps = nal; paramsChanged = true }
                     continue
                 } else if type == 8 {
-                    if pps != nal { pps = nal; paramsChanged = true }
+                    if nextPps != nal { nextPps = nal; paramsChanged = true }
                     continue
                 } else if type == 9 {
                     continue
                 }
             } else {
+                guard nal.count >= 2 else { continue }
                 let type = (nal[nal.startIndex] >> 1) & 0x3F
                 if type == 32 {
-                    if vps != nal { vps = nal; paramsChanged = true }
+                    if nextVps != nal { nextVps = nal; paramsChanged = true }
                     continue
                 } else if type == 33 {
-                    if sps != nal { sps = nal; paramsChanged = true }
+                    if nextSps != nal { nextSps = nal; paramsChanged = true }
                     continue
                 } else if type == 34 {
-                    if pps != nal { pps = nal; paramsChanged = true }
+                    if nextPps != nal { nextPps = nal; paramsChanged = true }
                     continue
                 } else if type == 35 {
                     continue
@@ -104,16 +149,41 @@ final class VideoDecoder {
         }
 
         if paramsChanged || session == nil {
-            if !rebuildSessionLocked() {
+            let (ok, replaced) = rebuildSessionLocked(vps: nextVps, sps: nextSps, pps: nextPps)
+            if let replaced = replaced {
+                sessionsToInvalidate.append(replaced)
+            }
+            if !ok {
+                let activeCodec = codec
+                consecutiveFailures += 1
+                needsKeyframe = true
+                let fatalFallback = (activeCodec == .hevc && consecutiveFailures >= 3)
+                notifyError = (activeCodec, fatalFallback)
+                lock.unlock()
+                invalidateSessionsOutsideLock(sessionsToInvalidate)
+                if let err = notifyError { onError?(err.0, err.1) }
                 return false
             }
+            // 仅在会话重建成功后才正式提交新的参数集。
+            vps = nextVps
+            sps = nextSps
+            pps = nextPps
         }
 
         guard !sampleData.isEmpty,
               let fmt = formatDescription,
               let vt = session else {
+            lock.unlock()
+            invalidateSessionsOutsideLock(sessionsToInvalidate)
             return true
         }
+        let gen = sessionGeneration
+        let activeCodec = codec
+        let frameTs = frame.timestamp
+        let isKey = frame.keyframe
+        lock.unlock()
+        // 统一在解锁后销毁所有旧会话，彻底避免 AB-BA 死锁。
+        invalidateSessionsOutsideLock(sessionsToInvalidate)
 
         var blockBuffer: CMBlockBuffer?
         let copyStatus = sampleData.withUnsafeBytes { rawBuf -> OSStatus in
@@ -141,8 +211,8 @@ final class VideoDecoder {
 
         var sampleBuffer: CMSampleBuffer?
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 60),
-            presentationTimeStamp: CMTime(value: CMTimeValue(frame.timestamp), timescale: 90000),
+            duration: .invalid,
+            presentationTimeStamp: CMTime(value: CMTimeValue(frameTs), timescale: 90000),
             decodeTimeStamp: .invalid
         )
         var size = sampleData.count
@@ -160,30 +230,73 @@ final class VideoDecoder {
         guard sbStatus == noErr, let sb = sampleBuffer else { return false }
 
         var infoFlags = VTDecodeInfoFlags()
-        let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
+        let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression, ._1xRealTimePlayback]
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             vt,
             sampleBuffer: sb,
             flags: flags,
             infoFlagsOut: &infoFlags
-        ) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let pixelBuffer = imageBuffer, let self = self else { return }
+        ) { [weak self] status, outFlags, imageBuffer, _, _ in
+            guard let self = self else { return }
+            if outFlags.contains(.frameDropped) { return }
+            self.lock.lock()
+            let valid = (!self.closed && self.sessionGeneration == gen)
+            if status != noErr && valid {
+                self.consecutiveFailures += 1
+                self.needsKeyframe = true
+                let fatalFallback = (activeCodec == .hevc && self.consecutiveFailures >= 3)
+                let old = self.detachSessionLocked(keepParams: false)
+                self.lock.unlock()
+                // 绝不在 VT 异步完成回调线程内同步 WaitForAsynchronousFrames，防止自死锁。
+                if let old = old {
+                    DispatchQueue.global(qos: .utility).async {
+                        VTDecompressionSessionWaitForAsynchronousFrames(old)
+                        VTDecompressionSessionInvalidate(old)
+                    }
+                }
+                self.onError?(activeCodec, fatalFallback)
+                return
+            }
+            if valid && status == noErr {
+                self.consecutiveFailures = 0
+                self.needsKeyframe = false
+            }
+            self.lock.unlock()
+            guard valid, status == noErr, let pixelBuffer = imageBuffer else { return }
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
-            self.onFrame(pixelBuffer, width, height)
+            self.onFrame(pixelBuffer, width, height, frameTs, isKey)
         }
-        return decodeStatus == noErr
+
+        if decodeStatus != noErr {
+            var old: VTDecompressionSession?
+            var fallback = false
+            lock.lock()
+            if !closed && sessionGeneration == gen {
+                consecutiveFailures += 1
+                needsKeyframe = true
+                fallback = (activeCodec == .hevc && consecutiveFailures >= 3)
+                if decodeStatus == kVTInvalidSessionErr || decodeStatus == kVTVideoDecoderMalfunctionErr || fallback {
+                    old = detachSessionLocked(keepParams: false)
+                }
+            }
+            lock.unlock()
+            invalidateOutsideLock(old)
+            onError?(activeCodec, fallback)
+            return false
+        }
+        return true
     }
 
-    private func rebuildSessionLocked() -> Bool {
+    private func rebuildSessionLocked(vps: Data?, sps: Data?, pps: Data?) -> (Bool, VTDecompressionSession?) {
         var newFormat: CMVideoFormatDescription?
         let status: OSStatus
         if codec == .h264 {
-            guard let sps = sps, let pps = pps else { return false }
+            guard let sps = sps, let pps = pps else { return (false, nil) }
             status = sps.withUnsafeBytes { spsBuf in
                 pps.withUnsafeBytes { ppsBuf in
-                    guard let spsPtr = spsBuf.bindMemory(to: UInt8.self).baseAddress,
-                          let ppsPtr = ppsBuf.bindMemory(to: UInt8.self).baseAddress else {
+                    guard let spsPtr = spsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let ppsPtr = ppsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                         return kCMFormatDescriptionError_InvalidParameter
                     }
                     let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
@@ -199,13 +312,13 @@ final class VideoDecoder {
                 }
             }
         } else {
-            guard let vps = vps, let sps = sps, let pps = pps else { return false }
+            guard let vps = vps, let sps = sps, let pps = pps else { return (false, nil) }
             status = vps.withUnsafeBytes { vpsBuf in
                 sps.withUnsafeBytes { spsBuf in
                     pps.withUnsafeBytes { ppsBuf in
-                        guard let vpsPtr = vpsBuf.bindMemory(to: UInt8.self).baseAddress,
-                              let spsPtr = spsBuf.bindMemory(to: UInt8.self).baseAddress,
-                              let ppsPtr = ppsBuf.bindMemory(to: UInt8.self).baseAddress else {
+                        guard let vpsPtr = vpsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let spsPtr = spsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let ppsPtr = ppsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                             return kCMFormatDescriptionError_InvalidParameter
                         }
                         let pointers: [UnsafePointer<UInt8>] = [vpsPtr, spsPtr, ppsPtr]
@@ -223,14 +336,11 @@ final class VideoDecoder {
                 }
             }
         }
-        guard status == noErr, let fmt = newFormat else { return false }
-        if let old = session {
-            VTDecompressionSessionInvalidate(old)
-            session = nil
-        }
+        guard status == noErr, let fmt = newFormat else { return (false, nil) }
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            kCVPixelBufferMetalCompatibilityKey: true
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]
         ]
         var newSession: VTDecompressionSession?
         let createStatus = VTDecompressionSessionCreate(
@@ -241,21 +351,39 @@ final class VideoDecoder {
             outputCallback: nil,
             decompressionSessionOut: &newSession
         )
-        guard createStatus == noErr, let vt = newSession else { return false }
+        guard createStatus == noErr, let vt = newSession else { return (false, nil) }
         VTSessionSetProperty(vt, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        formatDescription = fmt
+        let old = session
         session = vt
-        return true
+        formatDescription = fmt
+        sessionGeneration &+= 1
+        return (true, old)
     }
 
-    private func resetSessionLocked() {
-        if let old = session {
-            VTDecompressionSessionInvalidate(old)
-            session = nil
-        }
+    private func detachSessionLocked(keepParams: Bool = false) -> VTDecompressionSession? {
+        let old = session
+        session = nil
         formatDescription = nil
-        sps = nil
-        pps = nil
-        vps = nil
+        sessionGeneration &+= 1
+        needsKeyframe = true
+        if !keepParams {
+            sps = nil
+            pps = nil
+            vps = nil
+        }
+        return old
+    }
+
+    private func invalidateSessionsOutsideLock(_ sessions: [VTDecompressionSession]) {
+        for old in sessions {
+            VTDecompressionSessionWaitForAsynchronousFrames(old)
+            VTDecompressionSessionInvalidate(old)
+        }
+    }
+
+    private func invalidateOutsideLock(_ session: VTDecompressionSession?) {
+        guard let old = session else { return }
+        VTDecompressionSessionWaitForAsynchronousFrames(old)
+        VTDecompressionSessionInvalidate(old)
     }
 }

@@ -71,11 +71,19 @@ final class NetworkBridge: ObservableObject {
     private static let refreshIntervalSeconds: TimeInterval = 30
 
     private let identityStore: DeviceIdentityStore
+    private let jsonSenderOverride: (([String: Any]) -> Bool)?
     private let workQueue = DispatchQueue(label: "com.wwmm.remote.ios.network", qos: .userInitiated)
+    // 专用于将 Go cgo 线程送来的媒体/控制通道密文异步切出，避免回调期间反向 stop() 死锁。
+    private let mediaDeliverQueue = DispatchQueue(label: "com.wwmm.remote.ios.network.deliver", qos: .userInteractive)
     private let stateLock = NSLock()
+    // 串行化账号凭据提交（登录/注册/刷新/登出/永久注销），防止并发 TOCTOU 覆盖新登录态。
+    private let accountSerialQueue = DispatchQueue(label: "com.wwmm.remote.ios.account.serial")
     private var handle: Int64 = 0
     private var started = false
     private var syncedRelayOnly: Bool?
+    private var cachedDevices: [AccountDevice] = []
+    // 每次 login/register/clearAccount 递增，refresh 不递增，避免登出/注销并发刷新时误跳过本地清理。
+    private var accountEpoch: UInt64 = 0
     private var requestCounter: UInt64 = 0
     private var pending: [String: (ApiResult<Any>) -> Void] = [:]
     private var pendingTimers: [String: DispatchWorkItem] = [:]
@@ -88,8 +96,9 @@ final class NetworkBridge: ObservableObject {
     @Published private(set) var cloudConfigured: Bool = false
     @Published private(set) var lastNotice: String?
 
-    init(identityStore: DeviceIdentityStore) {
+    init(identityStore: DeviceIdentityStore, jsonSender: (([String: Any]) -> Bool)? = nil) {
         self.identityStore = identityStore
+        self.jsonSenderOverride = jsonSender
     }
 
     deinit {
@@ -126,10 +135,14 @@ final class NetworkBridge: ObservableObject {
             stateLock.unlock()
             return
         }
-        started = true
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let h = wwmm_net_create(selfPtr, wwmmEventCallback, wwmmDeliverCallback)
+        guard h > 0 else {
+            stateLock.unlock()
+            return
+        }
         handle = h
+        started = true
         stateLock.unlock()
 
         startRefreshLoop()
@@ -141,7 +154,7 @@ final class NetworkBridge: ObservableObject {
                 if let profile = self.identityStore.snapshot().account,
                    !profile.accessToken.isEmpty,
                    isValidDeviceId(profile.deviceId) {
-                    self.startAccountSession(profile)
+                    self.startAccountSession(profile, disconnectFirst: false)
                 }
             }
         }
@@ -149,21 +162,28 @@ final class NetworkBridge: ObservableObject {
 
     /// 幂等停止网络实例并等待所有在途 C 回调退出。
     func stop() {
-        refreshTimer?.cancel()
-        refreshTimer = nil
-
         stateLock.lock()
+        let timer = refreshTimer
+        refreshTimer = nil
         let h = handle
         handle = 0
         started = false
+        syncedRelayOnly = nil
         let callbacks = pending
         pending.removeAll()
         let timers = pendingTimers
         pendingTimers.removeAll()
         stateLock.unlock()
 
+        timer?.cancel()
         timers.values.forEach { $0.cancel() }
         callbacks.values.forEach { $0(.failure(code: "closed", message: "网络连接已关闭")) }
+
+        stateLock.lock()
+        currentPhase = .loggedOut
+        cachedDevices = []
+        isRefreshing = false
+        stateLock.unlock()
 
         if h > 0 {
             wwmm_net_destroy(h)
@@ -179,7 +199,10 @@ final class NetworkBridge: ObservableObject {
     }
 
     fileprivate func enqueueChannelData(sid: String, channel: Int, data: Data) {
-        dispatchEvent(.channelData(sid: sid, channel: channel, data: data))
+        // 必须切出 Go cgo 线程再派发，防止监听器调用 stop() 与 Go 回调锁互锁死锁。
+        mediaDeliverQueue.async { [weak self] in
+            self?.dispatchEvent(.channelData(sid: sid, channel: channel, data: data))
+        }
     }
 
     private func dispatchEvent(_ event: NetworkEvent) {
@@ -189,6 +212,12 @@ final class NetworkBridge: ObservableObject {
         stateLock.unlock()
         for listener in active {
             listener.networkBridge(self, didReceive: event)
+        }
+    }
+
+    func clearLastNotice() {
+        DispatchQueue.main.async { [weak self] in
+            self?.lastNotice = nil
         }
     }
 
@@ -237,10 +266,19 @@ final class NetworkBridge: ObservableObject {
             guard let auth = Self.parseAuthData(raw) else {
                 return .failure(code: "server_error", message: "账号服务响应异常")
             }
-            let profile = auth.toProfile(relayOnly: false)
-            identityStore.updateAccount(profile)
-            startAccountSession(profile)
-            return .success(auth)
+            return accountSerialQueue.sync {
+                let previous = identityStore.snapshot().account
+                if let prev = previous, prev.userId != auth.userId {
+                    identityStore.clearTofu()
+                }
+                let profile = auth.toProfile(relayOnly: false)
+                stateLock.lock()
+                accountEpoch &+= 1
+                stateLock.unlock()
+                identityStore.updateAccount(profile)
+                startAccountSession(profile, disconnectFirst: true)
+                return .success(auth)
+            }
         }
     }
 
@@ -263,10 +301,19 @@ final class NetworkBridge: ObservableObject {
             guard let auth = Self.parseAuthData(raw) else {
                 return .failure(code: "server_error", message: "账号服务响应异常")
             }
-            let profile = auth.toProfile(relayOnly: identityStore.snapshot().account?.relayOnly ?? false)
-            identityStore.updateAccount(profile)
-            startAccountSession(profile)
-            return .success(auth)
+            return accountSerialQueue.sync {
+                let previous = identityStore.snapshot().account
+                if let prev = previous, prev.userId != auth.userId {
+                    identityStore.clearTofu()
+                }
+                let profile = auth.toProfile(relayOnly: previous?.relayOnly ?? false)
+                stateLock.lock()
+                accountEpoch &+= 1
+                stateLock.unlock()
+                identityStore.updateAccount(profile)
+                startAccountSession(profile, disconnectFirst: true)
+                return .success(auth)
+            }
         }
     }
 
@@ -304,39 +351,49 @@ final class NetworkBridge: ObservableObject {
         }
 
         let res = await request(op: "account.refresh", extra: ["RefreshToken": profile.refreshToken])
-        guard let current = identityStore.snapshot().account, current.refreshToken == profile.refreshToken else {
-            return .failure(code: "invalid_token", message: "账号登录已失效，请重新登录")
-        }
-        switch res {
-        case .failure(let code, let message):
-            if Self.isSessionInvalidCode(code) {
-                clearLocalAccountSession("账号登录已失效，请重新登录")
+        return accountSerialQueue.sync {
+            guard let current = identityStore.snapshot().account, current.refreshToken == profile.refreshToken else {
+                return .failure(code: "invalid_token", message: "账号登录已失效，请重新登录")
             }
-            return .failure(code: code, message: message)
-        case .success(let raw):
-            guard let auth = Self.parseAuthData(raw) else {
-                return .failure(code: "server_error", message: "账号服务响应异常")
+            switch res {
+            case .failure(let code, let message):
+                if Self.isSessionInvalidCode(code) {
+                    clearLocalAccountSessionLocked("账号登录已失效，请重新登录")
+                }
+                return .failure(code: code, message: message)
+            case .success(let raw):
+                guard let auth = Self.parseAuthData(raw) else {
+                    return .failure(code: "server_error", message: "账号服务响应异常")
+                }
+                identityStore.updateAccount(auth.toProfile(relayOnly: current.relayOnly))
+                let updated = sendJson([
+                    "Op": "token.update",
+                    "AccessToken": auth.accessToken
+                ])
+                if updated && accountPhaseSnapshot() == .online {
+                    sendSettings()
+                }
+                return .success(auth)
             }
-            identityStore.updateAccount(auth.toProfile(relayOnly: current.relayOnly))
-            _ = sendJson([
-                "Op": "token.update",
-                "AccessToken": auth.accessToken
-            ])
-            sendSettings()
-            return .success(auth)
         }
     }
 
     func logout() async -> ApiResult<Void> {
         let profile = identityStore.snapshot().account
+        stateLock.lock()
+        let startEpoch = accountEpoch
+        stateLock.unlock()
         var res: ApiResult<Void> = .success(())
         if let token = profile?.accessToken, !token.isEmpty {
             res = (await request(op: "account.logout", extra: ["AccessToken": token])).mapVoid()
         }
-        if let current = identityStore.snapshot().account, current.refreshToken != profile?.refreshToken {
-            return res
+        accountSerialQueue.sync {
+            stateLock.lock()
+            let sameSession = (accountEpoch == startEpoch)
+            stateLock.unlock()
+            guard sameSession else { return }
+            clearLocalAccountSessionLocked("账号已退出登录。")
         }
-        clearLocalAccountSession("账号已退出登录。")
         return res
     }
 
@@ -349,18 +406,25 @@ final class NetworkBridge: ObservableObject {
         guard let profile = identityStore.snapshot().account else {
             return .failure(code: "invalid_token", message: "请先登录账号")
         }
+        stateLock.lock()
+        let startEpoch = accountEpoch
+        stateLock.unlock()
         let res = (await request(op: "account.deleteAccount", extra: [
             "AccessToken": profile.accessToken,
             "Password": password
         ])).mapVoid()
-        switch res {
-        case .success:
-            if identityStore.snapshot().account?.refreshToken == profile.refreshToken {
-                clearLocalAccountSession("账号已永久注销。")
-            }
-        case .failure(let code, _):
-            if code == "session_revoked" && identityStore.snapshot().account?.refreshToken == profile.refreshToken {
-                clearLocalAccountSession("账号登录已失效，请重新登录")
+        accountSerialQueue.sync {
+            stateLock.lock()
+            let sameSession = (accountEpoch == startEpoch)
+            stateLock.unlock()
+            guard sameSession else { return }
+            switch res {
+            case .success:
+                clearLocalAccountSessionLocked("账号已永久注销。")
+            case .failure(let code, _):
+                if Self.isSessionInvalidCode(code) {
+                    clearLocalAccountSessionLocked("账号登录已失效，请重新登录")
+                }
             }
         }
         return res
@@ -402,35 +466,44 @@ final class NetworkBridge: ObservableObject {
             guard let dict = raw as? [String: Any] else {
                 return .failure(code: "server_error", message: "账号服务响应异常")
             }
-            let updated = Self.parseAccountDevice(dict)
-            if let dev = updated {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.accountDevices = self.accountDevices.map { $0.id == deviceId ? dev : $0 }
-                }
-                return .success(dev)
-            }
-            if let existing = accountDevices.first(where: { $0.id == deviceId }) {
-                let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let patched = AccountDevice(
+            let existing = existingDevice(id: deviceId)
+            let ownKey = identityStore.publicKey()
+            let updated: AccountDevice
+            if let existing = existing {
+                let rawName = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                updated = AccountDevice(
                     id: existing.id,
                     publicKey: existing.publicKey,
-                    name: (name?.isEmpty == false ? name! : existing.name),
+                    name: rawName.isEmpty ? existing.name : rawName,
                     os: existing.os,
                     online: (dict["online"] as? Bool) ?? existing.online,
                     receiving: (dict["receiving"] as? Bool) ?? existing.receiving,
-                    requirePassword: existing.requirePassword,
-                    accessMode: (dict["access_mode"] as? String) ?? existing.accessMode,
-                    lastSeen: existing.lastSeen,
-                    isSelf: existing.isSelf
+                    requirePassword: (dict["require_password"] as? Bool) ?? existing.requirePassword,
+                    accessMode: {
+                        let m = (dict["access_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return m.isEmpty ? existing.accessMode : m
+                    }(),
+                    lastSeen: (dict["last_seen"] as? NSNumber)?.int64Value ?? existing.lastSeen,
+                    isSelf: existing.isSelf || existing.publicKey == ownKey || existing.id == profile.deviceId
                 )
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.accountDevices = self.accountDevices.map { $0.id == deviceId ? patched : $0 }
-                }
-                return .success(patched)
+            } else if let dev = Self.parseAccountDevice(dict) {
+                updated = AccountDevice(
+                    id: dev.id,
+                    publicKey: dev.publicKey,
+                    name: dev.name,
+                    os: dev.os,
+                    online: dev.online,
+                    receiving: dev.receiving,
+                    requirePassword: dev.requirePassword,
+                    accessMode: dev.accessMode,
+                    lastSeen: dev.lastSeen,
+                    isSelf: dev.isSelf || dev.publicKey == ownKey || dev.id == profile.deviceId
+                )
+            } else {
+                return .failure(code: "server_error", message: "账号服务响应异常")
             }
-            return .failure(code: "server_error", message: "账号服务响应异常")
+            replaceCachedDevice(updated)
+            return .success(updated)
         }
     }
 
@@ -447,9 +520,9 @@ final class NetworkBridge: ObservableObject {
         ])).mapVoid()
         if case .success = res {
             identityStore.removeTofu(deviceId: deviceId)
-            DispatchQueue.main.async { [weak self] in
-                self?.accountDevices.removeAll { $0.id == deviceId }
-            }
+            removeCachedDevice(id: deviceId)
+            // 解绑后立即同步最新 Peers 公钥表到 Go 侧。
+            sendSettings()
         }
         return res
     }
@@ -457,7 +530,9 @@ final class NetworkBridge: ObservableObject {
     func setRelayOnly(_ relayOnly: Bool) {
         guard identityStore.snapshot().hasAccount else { return }
         identityStore.setRelayOnly(relayOnly)
-        sendSettings()
+        if accountPhaseSnapshot() == .online {
+            sendSettings()
+        }
     }
 
     // ============================ 呼叫与通道读写 ============================
@@ -467,14 +542,18 @@ final class NetworkBridge: ObservableObject {
         targetKey: Data,
         control: Bool,
         forceRelay: Bool = false,
-        forceTakeover: Bool = false
+        forceTakeover: Bool = false,
+        presetSid: String? = nil
     ) -> String? {
         guard isValidDeviceId(targetId), targetKey.count == 32,
               let relayOnly = identityStore.snapshot().account?.relayOnly else { return nil }
-        if syncedRelayOnly != relayOnly {
-            sendSettings()
+        stateLock.lock()
+        let needSync = (syncedRelayOnly != relayOnly)
+        stateLock.unlock()
+        if needSync && !sendSettings() {
+            return nil
         }
-        let sid = Self.randomSessionId()
+        let sid = presetSid.flatMap { isValidSessionId($0) ? $0 : nil } ?? Self.randomSessionId()
         var payload: [String: Any] = [
             "Op": "dial",
             "Kind": control ? "control" : "view",
@@ -492,7 +571,7 @@ final class NetworkBridge: ObservableObject {
         guard (Self.channelControl...Self.channelMedia).contains(channel),
               !data.isEmpty,
               data.count <= Self.maxChannelPayload,
-              sid.count == 32 else { return false }
+              isValidSessionId(sid) else { return false }
         stateLock.lock()
         let h = handle
         stateLock.unlock()
@@ -503,7 +582,7 @@ final class NetworkBridge: ObservableObject {
                     h,
                     cSid,
                     UInt8(channel),
-                    buf.bindMemory(to: UInt8.self).baseAddress,
+                    buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
                     Int32(data.count)
                 )
             }
@@ -522,58 +601,191 @@ final class NetworkBridge: ObservableObject {
 
     // ============================ 底层 JSON 收发 ============================
 
-    private func startAccountSession(_ profile: AccountProfile) {
-        let pub = identityStore.publicKey()
-        guard pub.count == 32 else { return }
-        syncedRelayOnly = profile.relayOnly
-        publishAccountState(AccountConnectionState(phase: .connecting, message: "正在连接账号服务…"))
-        _ = sendJson([
+    /// 为 Go 侧下发的 32 字节原始 SHA-256 摘要拼接 `"WWMM/wan/1/"` 域前缀后执行 Ed25519 签名。
+    /// 严格对齐 network/internal/protocol/wire.go、桌面端与 Android 端。
+    static func signChallengeDigest(_ digest: Data, using identityStore: DeviceIdentityStore) -> Data? {
+        guard digest.count == 32 else { return nil }
+        var payload = Data(ProtocolConstants.signDomain.utf8)
+        payload.append(digest)
+        guard let sig = identityStore.sign(payload),
+              sig.count == ProtocolConstants.ed25519SignatureBytes else { return nil }
+        return sig
+    }
+
+    /// 构造账号 WSS 长连 `Op: "start"` 命令载荷（包含必填 Hub 与平台号 iOS = 4）。
+    static func makeStartCommandPayload(profile: AccountProfile, publicKey: Data) -> [String: Any]? {
+        guard publicKey.count == ProtocolConstants.ed25519PublicKeyBytes,
+              !profile.deviceId.isEmpty,
+              !profile.hub.isEmpty,
+              !profile.accessToken.isEmpty else { return nil }
+        return [
             "Op": "start",
-            "AccessToken": profile.accessToken,
-            "DeviceID": profile.deviceId,
             "ID": profile.deviceId,
-            "Key": pub.base64EncodedString(),
+            "Hub": profile.hub,
+            "Key": publicKey.base64EncodedString(),
             "Platform": iosAgentPlatform,
+            "AccessToken": profile.accessToken,
             "Receive": false,
             "Relay": profile.relayOnly
-        ])
+        ]
     }
 
-    private func sendSettings() {
-        guard let profile = identityStore.snapshot().account else { return }
-        syncedRelayOnly = profile.relayOnly
-        _ = sendJson([
+    /// 构造 Go 侧 `Op: "settings"` 命令载荷，附带通过 TOFU 校验的账号设备公钥表（deviceId -> base64(32B pubKey)）。
+    static func makeSettingsCommandPayload(profile: AccountProfile, tofuKeys: [String: String]) -> [String: Any] {
+        var peers: [String: String] = [:]
+        for (id, hex) in tofuKeys {
+            guard isValidDeviceId(id),
+                  isValidPublicKeyHex(hex),
+                  let key = Data(hexString: hex),
+                  key.count == ProtocolConstants.ed25519PublicKeyBytes else { continue }
+            peers[id] = key.base64EncodedString()
+        }
+        return [
             "Op": "settings",
+            "Peers": peers,
             "Receive": false,
             "Relay": profile.relayOnly
-        ])
+        ]
     }
 
-    private func clearLocalAccountSession(_ notice: String) {
-        _ = sendJson(["Op": "logout"])
-        identityStore.clearAccount()
+    private func startAccountSession(_ profile: AccountProfile, disconnectFirst: Bool) {
+        let pub = identityStore.publicKey()
+        guard let payload = Self.makeStartCommandPayload(profile: profile, publicKey: pub) else { return }
+        if disconnectFirst {
+            setCachedDevices([])
+            // 切换账号或重新登录前先断开旧的长连，避免 Go 侧 start 因已有配置而被忽略。
+            _ = sendJson(["Op": "disconnect"])
+        }
+        stateLock.lock()
         syncedRelayOnly = nil
+        stateLock.unlock()
+        publishAccountState(AccountConnectionState(phase: .connecting, message: "正在连接账号服务…"))
+        if !sendJson(payload) {
+            publishAccountState(AccountConnectionState(phase: .error, message: "无法连接账号服务，请检查网络"))
+        }
+    }
+
+    @discardableResult
+    private func sendSettings() -> Bool {
+        let snapshot = identityStore.snapshot()
+        guard let profile = snapshot.account else { return false }
+        let payload = Self.makeSettingsCommandPayload(profile: profile, tofuKeys: snapshot.deviceKeyTofu)
+        let sent = sendJson(payload)
+        stateLock.lock()
+        syncedRelayOnly = sent ? profile.relayOnly : nil
+        stateLock.unlock()
+        return sent
+    }
+
+    private func clearLocalAccountSessionLocked(_ notice: String) {
+        stateLock.lock()
+        accountEpoch &+= 1
+        syncedRelayOnly = nil
+        stateLock.unlock()
+        _ = sendJson(["Op": "disconnect"])
+        identityStore.clearAccount()
+        setCachedDevices([])
+        publishAccountState(AccountConnectionState(phase: .loggedOut, message: ""))
         DispatchQueue.main.async { [weak self] in
-            self?.accountDevices = []
-            self?.accountState = AccountConnectionState(phase: .loggedOut, message: "")
             self?.lastNotice = notice
         }
     }
 
+    private func setCachedDevices(_ list: [AccountDevice]) {
+        stateLock.lock()
+        cachedDevices = list
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.accountDevices = list
+        }
+    }
+
+    private func existingDevice(id: String) -> AccountDevice? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cachedDevices.first { $0.id == id }
+    }
+
+    private func replaceCachedDevice(_ device: AccountDevice) {
+        stateLock.lock()
+        let next = cachedDevices.map { $0.id == device.id ? device : $0 }
+        cachedDevices = next
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.accountDevices = next
+        }
+    }
+
+    private func removeCachedDevice(id: String) {
+        stateLock.lock()
+        let next = cachedDevices.filter { $0.id != id }
+        cachedDevices = next
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.accountDevices = next
+        }
+    }
+
+    private func updatePresence(deviceId: String, online: Bool) {
+        stateLock.lock()
+        var changed = false
+        let next = cachedDevices.map { dev -> AccountDevice in
+            if dev.id == deviceId && dev.online != online {
+                changed = true
+                return AccountDevice(
+                    id: dev.id,
+                    publicKey: dev.publicKey,
+                    name: dev.name,
+                    os: dev.os,
+                    online: online,
+                    receiving: dev.receiving,
+                    requirePassword: dev.requirePassword,
+                    accessMode: dev.accessMode,
+                    lastSeen: dev.lastSeen,
+                    isSelf: dev.isSelf
+                )
+            }
+            return dev
+        }
+        if changed {
+            cachedDevices = next
+        }
+        stateLock.unlock()
+        if changed {
+            DispatchQueue.main.async { [weak self] in
+                self?.accountDevices = next
+            }
+        }
+    }
+
+    private var currentPhase: AccountPhase = .loggedOut
+
+    private func accountPhaseSnapshot() -> AccountPhase {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentPhase
+    }
+
     private func publishAccountState(_ state: AccountConnectionState) {
+        stateLock.lock()
+        currentPhase = state.phase
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.accountState = state
         }
     }
 
     private func sendJson(_ dict: [String: Any]) -> Bool {
+        if let override = jsonSenderOverride {
+            return override(dict)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return false }
         stateLock.lock()
         let h = handle
         stateLock.unlock()
         guard h > 0 else { return false }
         let code = data.withUnsafeBytes { buf in
-            wwmm_net_submit_json(h, buf.bindMemory(to: UInt8.self).baseAddress, Int32(data.count))
+            wwmm_net_submit_json(h, buf.baseAddress?.assumingMemoryBound(to: UInt8.self), Int32(data.count))
         }
         return code == 0
     }
@@ -589,17 +801,25 @@ final class NetworkBridge: ObservableObject {
         payload["ReqID"] = reqId
 
         return await withCheckedContinuation { continuation in
+            // 使用局部独立锁保护 resumed，避免 self 释放期间 weak self == nil 触发双重 resume 崩溃。
+            let resumeLock = NSLock()
             var resumed = false
             let finish: (ApiResult<Any>) -> Void = { [weak self] result in
-                self?.stateLock.lock()
+                resumeLock.lock()
                 if resumed {
-                    self?.stateLock.unlock()
+                    resumeLock.unlock()
                     return
                 }
                 resumed = true
-                self?.pending.removeValue(forKey: reqId)
-                let timer = self?.pendingTimers.removeValue(forKey: reqId)
-                self?.stateLock.unlock()
+                resumeLock.unlock()
+
+                var timer: DispatchWorkItem?
+                if let self = self {
+                    self.stateLock.lock()
+                    self.pending.removeValue(forKey: reqId)
+                    timer = self.pendingTimers.removeValue(forKey: reqId)
+                    self.stateLock.unlock()
+                }
                 timer?.cancel()
                 continuation.resume(returning: result)
             }
@@ -621,12 +841,12 @@ final class NetworkBridge: ObservableObject {
         }
     }
 
-    private func handleRawEvent(_ data: Data) {
+    func handleRawEvent(_ data: Data) {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let op = obj["Op"] as? String else { return }
 
-        // 响应带 ReqID 的异步 REST 请求
-        if let reqId = obj["ReqID"] as? String, !reqId.isEmpty {
+        // 响应带 ReqID 的异步 REST 请求（严格限定 op == "response"）
+        if op == "response", let reqId = obj["ReqID"] as? String, !reqId.isEmpty {
             stateLock.lock()
             let cb = pending[reqId]
             stateLock.unlock()
@@ -636,8 +856,8 @@ final class NetworkBridge: ObservableObject {
                     let payload = obj["Data"] ?? NSNull()
                     cb(.success(payload))
                 } else {
-                    let code = (obj["Code"] as? String) ?? "error"
-                    let message = (obj["Message"] as? String) ?? "请求失败"
+                    let code = Self.sanitizeCloudToken((obj["Code"] as? String) ?? "", fallback: "server_error")
+                    let message = Self.sanitizeCloudMessage((obj["Message"] as? String) ?? "")
                     cb(.failure(code: code, message: message))
                 }
                 return
@@ -648,21 +868,35 @@ final class NetworkBridge: ObservableObject {
         case "sign":
             guard let digestB64 = obj["Digest"] as? String,
                   let digest = Data(base64Encoded: digestB64),
-                  digest.starts(with: Data(ProtocolConstants.signDomain.utf8)),
-                  let sig = identityStore.sign(digest) else { return }
+                  let sig = Self.signChallengeDigest(digest, using: identityStore) else { return }
             _ = sendJson([
                 "Op": "signed",
-                "Digest": digestB64,
+                "Digest": digest.base64EncodedString(),
                 "Signature": sig.base64EncodedString()
             ])
 
-        case "status", "online":
-            let online = (obj["Online"] as? Bool) ?? (op == "online")
+        case "online":
+            // Go agent.Event.Online bool 无 omitempty，JSON 恒含 "Online": false；不能读 obj["Online"] 判在线！
+            guard let profile = identityStore.snapshot().account else { return }
+            let id = (obj["ID"] as? String) ?? ""
+            let hub = (obj["Hub"] as? String) ?? profile.hub
+            guard id == profile.deviceId, hub == profile.hub else { return }
+            publishAccountState(AccountConnectionState(phase: .online, message: "已连接"))
+            sendSettings()
+
+        case "offline":
             if identityStore.snapshot().hasAccount {
+                let reason = (obj["Message"] as? String) ?? ""
                 publishAccountState(AccountConnectionState(
-                    phase: online ? .online : .offline,
-                    message: online ? "已连接" : "正在重连…"
+                    phase: .offline,
+                    message: Self.offlineText(reason)
                 ))
+            }
+
+        case "presence":
+            if let id = obj["ID"] as? String, !id.isEmpty {
+                let online = (obj["Online"] as? Bool) ?? false
+                updatePresence(deviceId: id, online: online)
             }
 
         case "devices":
@@ -671,15 +905,25 @@ final class NetworkBridge: ObservableObject {
             }
 
         case "error":
+            guard let profile = identityStore.snapshot().account else { return }
             let message = (obj["Message"] as? String) ?? ""
             if message == "revoked" {
-                Task { _ = await self.refreshTokenIfNeeded(force: true) }
-            } else if !message.isEmpty {
-                publishAccountState(AccountConnectionState(phase: .error, message: message))
+                if !profile.refreshToken.isEmpty {
+                    Task { _ = await self.refreshTokenIfNeeded(force: true) }
+                } else {
+                    accountSerialQueue.sync {
+                        if identityStore.snapshot().account?.deviceId == profile.deviceId {
+                            clearLocalAccountSessionLocked("账号登录已失效，请重新登录")
+                        }
+                    }
+                }
+            } else {
+                publishAccountState(AccountConnectionState(phase: .error, message: Self.offlineText(message)))
             }
 
         case "connected":
-            guard let sid = obj["SID"] as? String,
+            guard let sid = obj["SID"] as? String, !sid.isEmpty else { return }
+            guard isValidSessionId(sid),
                   let route = obj["Route"] as? String,
                   Self.isValidRoute(route),
                   let keyB64 = obj["Key"] as? String,
@@ -687,7 +931,11 @@ final class NetworkBridge: ObservableObject {
                   peerKey.count == 32,
                   let bindB64 = obj["Digest"] as? String,
                   let binding = Data(base64Encoded: bindB64),
-                  binding.count == 32 else { return }
+                  binding.count == 32 else {
+                // 非法 connected 载荷立即派发 ended，防止呼叫挂起至超时。
+                dispatchEvent(.ended(sid: sid, message: "identity", holder: ""))
+                return
+            }
             let call = ConnectedCall(
                 sid: sid,
                 route: route,
@@ -701,13 +949,13 @@ final class NetworkBridge: ObservableObject {
             dispatchEvent(.connected(call))
 
         case "ended":
-            let sid = (obj["SID"] as? String) ?? ""
+            guard let sid = obj["SID"] as? String, !sid.isEmpty else { return }
             let msg = (obj["Message"] as? String) ?? ""
             let holder = (obj["Holder"] as? String) ?? ""
             dispatchEvent(.ended(sid: sid, message: msg, holder: holder))
 
         case "dataLost":
-            let sid = (obj["SID"] as? String) ?? ""
+            guard let sid = obj["SID"] as? String, !sid.isEmpty else { return }
             dispatchEvent(.dataLost(sid: sid))
 
         default:
@@ -715,21 +963,42 @@ final class NetworkBridge: ObservableObject {
         }
     }
 
-    private func processDevices(_ rawList: [[String: Any]]) -> [AccountDevice] {
+    @discardableResult
+    func processDevices(_ rawList: [[String: Any]]) -> [AccountDevice] {
+        let profile = identityStore.snapshot().account
+        let ownKey = identityStore.publicKey()
         var result: [AccountDevice] = []
         for item in rawList {
-            guard let dev = Self.parseAccountDevice(item) else { continue }
-            if !dev.isSelf {
-                if !identityStore.checkAndRecordTofu(deviceId: dev.id, publicKeyHex: dev.publicKeyHex) {
-                    dispatchEvent(.securityAlert(message: "设备 \(dev.name) 的身份密钥发生变更，已阻止连接。"))
+            guard let parsed = Self.parseAccountDevice(item) else { continue }
+            let localKey = (parsed.publicKey == ownKey)
+            let localId = (profile != nil && parsed.id == profile!.deviceId)
+            if localId && !localKey {
+                dispatchEvent(.securityAlert(message: "本机设备公钥与账号记录不一致，已忽略该设备。"))
+                continue
+            }
+            let isSelf = parsed.isSelf || localKey || localId
+            if !isSelf {
+                if !identityStore.checkAndRecordTofu(deviceId: parsed.id, publicKeyHex: parsed.publicKeyHex) {
+                    dispatchEvent(.securityAlert(message: "设备 \(parsed.name) 的身份密钥发生变更，已阻止连接。"))
                     continue
                 }
             }
-            result.append(dev)
+            result.append(AccountDevice(
+                id: parsed.id,
+                publicKey: parsed.publicKey,
+                name: parsed.name,
+                os: parsed.os,
+                online: parsed.online,
+                receiving: parsed.receiving,
+                requirePassword: parsed.requirePassword,
+                accessMode: parsed.accessMode,
+                lastSeen: parsed.lastSeen,
+                isSelf: isSelf
+            ))
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.accountDevices = result
-        }
+        setCachedDevices(result)
+        // 更新完 TOFU 公钥表后立即同步 Peers 给 Go 侧，确保公网 dial 可用。
+        sendSettings()
         return result
     }
 
@@ -741,28 +1010,61 @@ final class NetworkBridge: ObservableObject {
             Task { _ = await self.refreshTokenIfNeeded(force: false) }
         }
         timer.resume()
+        stateLock.lock()
         refreshTimer = timer
+        stateLock.unlock()
     }
 
     private static func isSessionInvalidCode(_ code: String) -> Bool {
         code == "invalid_token" || code == "session_revoked" || code == "unauthorized"
     }
 
-    private static func parseAuthData(_ raw: Any) -> AuthData? {
-        guard let dict = raw as? [String: Any],
-              let hub = dict["hub"] as? String,
-              let userId = dict["user_id"] as? String,
-              let email = dict["email"] as? String,
-              let deviceId = dict["device_id"] as? String,
-              let accessToken = dict["access_token"] as? String,
-              let refreshToken = dict["refresh_token"] as? String else { return nil }
+    private static func offlineText(_ code: String) -> String {
+        switch code {
+        case "clock_skew": return "设备系统时间与服务器偏差过大，请同步本机系统时间后重试。"
+        case "certificate": return "无法验证服务器证书。请检查网络或联系管理员更新证书。"
+        case "enroll": return "无法接入服务器，请检查一次性接入码。"
+        case "revoked": return "服务器已撤销本机的接入权限。"
+        case "address": return "账号服务配置无效，请检查网络或更新应用。"
+        default: return "账号服务连接失败，请检查网络。"
+        }
+    }
+
+    private static func sanitizeCloudToken(_ text: String, fallback: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return fallback }
+        return trimmed.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" } ? trimmed : fallback
+    }
+
+    private static func sanitizeCloudMessage(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "账号服务请求失败" }
+        if trimmed.contains("://") || trimmed.contains("@") || SessionMetrics.containsEndpointLeak(trimmed) {
+            return "账号服务请求失败"
+        }
+        return String(trimmed.prefix(200))
+    }
+
+    /// 解析后端 `protocol.AuthResponse` 嵌套结构（顶层 hub/access_token/refresh_token，user 与 device 为嵌套对象）。
+    static func parseAuthData(_ raw: Any) -> AuthData? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        let user = dict["user"] as? [String: Any]
+        let device = dict["device"] as? [String: Any]
+        let hub = (dict["hub"] as? String) ?? ""
+        let accessToken = (dict["access_token"] as? String) ?? ""
+        let refreshToken = (dict["refresh_token"] as? String) ?? ""
+        let deviceId = (device?["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !hub.isEmpty,
+              !accessToken.isEmpty,
+              !refreshToken.isEmpty,
+              isValidDeviceId(deviceId) else { return nil }
         return AuthData(
             hub: hub,
-            userId: userId,
-            email: email,
-            nickname: (dict["nickname"] as? String) ?? "",
+            userId: (user?["id"] as? String) ?? "",
+            email: (user?["email"] as? String) ?? "",
+            nickname: (user?["nickname"] as? String) ?? "",
             deviceId: deviceId,
-            deviceName: (dict["device_name"] as? String) ?? "",
+            deviceName: (device?["name"] as? String) ?? "",
             accessToken: accessToken,
             accessExpires: (dict["access_expires"] as? NSNumber)?.int64Value ?? 0,
             refreshToken: refreshToken,
@@ -770,20 +1072,23 @@ final class NetworkBridge: ObservableObject {
         )
     }
 
-    private static func parseAccountDevice(_ dict: [String: Any]) -> AccountDevice? {
-        guard let id = dict["id"] as? String, isValidDeviceId(id),
-              let keyB64 = dict["public_key"] as? String,
-              let key = Data(base64Encoded: keyB64), key.count == 32 else { return nil }
+    /// 解析后端 `protocol.DeviceSummary` JSON（公钥字段为 Base64 编码的 `"pub"`）。
+    static func parseAccountDevice(_ dict: [String: Any]) -> AccountDevice? {
+        let id = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard isValidDeviceId(id),
+              let keyB64 = dict["pub"] as? String,
+              let key = Data(base64Encoded: keyB64), key.count == ProtocolConstants.ed25519PublicKeyBytes else { return nil }
         let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawMode = (dict["access_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return AccountDevice(
             id: id,
             publicKey: key,
             name: name.isEmpty ? "设备" : name,
             os: (dict["os"] as? NSNumber)?.intValue ?? 0,
             online: (dict["online"] as? Bool) ?? false,
-            receiving: (dict["receiving"] as? Bool) ?? false,
+            receiving: (dict["receiving"] as? Bool) ?? true,
             requirePassword: (dict["require_password"] as? Bool) ?? false,
-            accessMode: (dict["access_mode"] as? String) ?? AccessModes.direct,
+            accessMode: rawMode.isEmpty ? AccessModes.direct : rawMode,
             lastSeen: (dict["last_seen"] as? NSNumber)?.int64Value ?? 0,
             isSelf: (dict["self"] as? Bool) ?? false
         )

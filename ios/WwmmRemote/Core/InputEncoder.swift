@@ -108,6 +108,15 @@ enum InputEncoder {
     static func packSwitchApp() -> Data {
         Data([prefix, kindSwitchApp])
     }
+
+    /// 计算对齐桌面端与 Android v3.4.3+ 的滚轮方向增量（支持自然滚动开关）。
+    /// 当 `naturalScroll == false` 时，对水平和垂直滚动分量取反，保持与传统滚轮一致。
+    static func resolveScrollDelta(rawDx: Int, rawDy: Int, naturalScroll: Bool) -> (dx: Int, dy: Int) {
+        if naturalScroll {
+            return (rawDx, rawDy)
+        }
+        return (-rawDx, -rawDy)
+    }
 }
 
 /// 常用 USB HID Usage 与修饰键位图。
@@ -192,6 +201,10 @@ enum HidKeys {
     static let keyF10 = 67
     static let keyF11 = 68
     static let keyF12 = 69
+    static let keyPrintScreen = 70
+    static let keyScrollLock = 71
+    static let keyPause = 72
+    static let keyInsert = 73
     static let keyHome = 74
     static let keyPageUp = 75
     static let keyDelete = 76
@@ -206,6 +219,15 @@ enum HidKeys {
     static let usageLeftShift = 225
     static let usageLeftAlt = 226
     static let usageLeftGui = 227
+    static let usageRightCtrl = 228
+    static let usageRightShift = 229
+    static let usageRightAlt = 230
+    static let usageRightGui = 231
+
+    static func modifierBit(for usage: Int) -> Int? {
+        guard (usageLeftCtrl...usageRightGui).contains(usage) else { return nil }
+        return 1 << (usage - usageLeftCtrl)
+    }
 
     static func letterUsage(_ letter: Character) -> Int {
         guard let ascii = letter.uppercased().first?.asciiValue, ascii >= 65 && ascii <= 90 else {
@@ -236,9 +258,13 @@ enum DesktopShortcuts {
         "Enter": ShortcutKey(HidKeys.keyEnter),
         "Backspace": ShortcutKey(HidKeys.keyBackspace),
         "Delete": ShortcutKey(HidKeys.keyDelete),
+        "Insert": ShortcutKey(HidKeys.keyInsert),
+        "CapsLock": ShortcutKey(HidKeys.keyCapsLock),
         "Space": ShortcutKey(HidKeys.keySpace),
         "Home": ShortcutKey(HidKeys.keyHome),
         "End": ShortcutKey(HidKeys.keyEnd),
+        "PageUp": ShortcutKey(HidKeys.keyPageUp),
+        "PageDown": ShortcutKey(HidKeys.keyPageDown),
         "Left": ShortcutKey(HidKeys.keyLeft),
         "Right": ShortcutKey(HidKeys.keyRight),
         "Up": ShortcutKey(HidKeys.keyUp),
@@ -247,21 +273,40 @@ enum DesktopShortcuts {
         "Ctrl+V": ShortcutKey(HidKeys.keyV, mods: HidKeys.modLeftCtrl, letter: "V"),
         "Ctrl+X": ShortcutKey(HidKeys.keyX, mods: HidKeys.modLeftCtrl, letter: "X"),
         "Ctrl+Z": ShortcutKey(HidKeys.keyZ, mods: HidKeys.modLeftCtrl, letter: "Z"),
+        "Ctrl+Y": ShortcutKey(HidKeys.keyY, mods: HidKeys.modLeftCtrl, letter: "Y"),
+        "Ctrl+F": ShortcutKey(HidKeys.keyF, mods: HidKeys.modLeftCtrl, letter: "F"),
         "Ctrl+A": ShortcutKey(HidKeys.keyA, mods: HidKeys.modLeftCtrl, letter: "A"),
         "Ctrl+S": ShortcutKey(HidKeys.keyS, mods: HidKeys.modLeftCtrl, letter: "S"),
         "Cmd+C": ShortcutKey(HidKeys.keyC, mods: HidKeys.modLeftGui, letter: "C"),
         "Cmd+V": ShortcutKey(HidKeys.keyV, mods: HidKeys.modLeftGui, letter: "V"),
         "Cmd+X": ShortcutKey(HidKeys.keyX, mods: HidKeys.modLeftGui, letter: "X"),
         "Cmd+Z": ShortcutKey(HidKeys.keyZ, mods: HidKeys.modLeftGui, letter: "Z"),
+        "Cmd+F": ShortcutKey(HidKeys.keyF, mods: HidKeys.modLeftGui, letter: "F"),
         "Cmd+A": ShortcutKey(HidKeys.keyA, mods: HidKeys.modLeftGui, letter: "A"),
         "Cmd+S": ShortcutKey(HidKeys.keyS, mods: HidKeys.modLeftGui, letter: "S"),
         "Alt+Tab": ShortcutKey(HidKeys.keyTab, mods: HidKeys.modLeftAlt),
         "Alt+F4": ShortcutKey(HidKeys.keyF4, mods: HidKeys.modLeftAlt),
         "Cmd+Tab": ShortcutKey(HidKeys.keyTab, mods: HidKeys.modLeftGui),
-        "Cmd+Space": ShortcutKey(HidKeys.keySpace, mods: HidKeys.modLeftGui)
+        "Cmd+Space": ShortcutKey(HidKeys.keySpace, mods: HidKeys.modLeftGui),
+        "F1": ShortcutKey(HidKeys.keyF1),
+        "F2": ShortcutKey(HidKeys.keyF2),
+        "F3": ShortcutKey(HidKeys.keyF3),
+        "F4": ShortcutKey(HidKeys.keyF4),
+        "F5": ShortcutKey(HidKeys.keyF5),
+        "F6": ShortcutKey(HidKeys.keyF6),
+        "F7": ShortcutKey(HidKeys.keyF7),
+        "F8": ShortcutKey(HidKeys.keyF8),
+        "F9": ShortcutKey(HidKeys.keyF9),
+        "F10": ShortcutKey(HidKeys.keyF10),
+        "F11": ShortcutKey(HidKeys.keyF11),
+        "F12": ShortcutKey(HidKeys.keyF12)
     ]
 
+    private static let lowercasedIndex: [String: ShortcutKey] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.key.lowercased(), $0.value) }
+    )
+
     static func byName(_ name: String) -> ShortcutKey? {
-        all[name]
+        all[name] ?? lowercasedIndex[name.lowercased()]
     }
 }

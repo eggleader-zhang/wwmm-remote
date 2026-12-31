@@ -142,9 +142,11 @@ enum RemoteProtocol {
             return .ended(reason: reason.isEmpty ? "对方已结束本次桌面会话。" : reason)
         }
         let op = bytes[0]
-        let modern = op == UInt8(ascii: "v") || op == UInt8(ascii: "y") || op == UInt8(ascii: "c") || op == UInt8(ascii: "a")
-        let controlOffer = op == UInt8(ascii: "C") || op == UInt8(ascii: "A") || op == UInt8(ascii: "c") || op == UInt8(ascii: "a")
-        guard modern, interactive == controlOffer else { return nil }
+        // 严格限定主机回复操作码：仅接受 y/Y 或 a/A，不接受客户端请求码 v/V/c/C。
+        let replyOk = op == UInt8(ascii: "y") || op == UInt8(ascii: "Y") || op == UInt8(ascii: "a") || op == UInt8(ascii: "A")
+        let modern = op == UInt8(ascii: "y") || op == UInt8(ascii: "a")
+        let controlOffer = op == UInt8(ascii: "a") || op == UInt8(ascii: "A")
+        guard replyOk, interactive == controlOffer else { return nil }
 
         let osOffset = internet ? 1 : 3
         let baseSize = osOffset + (controlOffer ? 1 : 0)
@@ -155,6 +157,10 @@ enum RemoteProtocol {
         let initialMediaPrefsOffer = bytes.count == baseSize + 6
             && (bytes[baseSize] == 22 || bytes[baseSize] == 23)
         let stopReasonOffer = initialMediaPrefsOffer && bytes[baseSize] == 23
+        if internet && !stopReasonOffer {
+            // 公网路径严格要求 v23（含停机原因协商），对齐桌面端协议。
+            return nil
+        }
         let legacyCodecOffer = bytes.count == baseSize + 4 && (19...21).contains(bytes[baseSize])
         let codecOffer = (initialMediaPrefsOffer || legacyCodecOffer)
             && bytes[baseSize + 1] <= 1
@@ -235,7 +241,8 @@ enum RemoteProtocol {
     }
 
     static func buildFrameRateMessage(_ fps: Int) -> Data {
-        Data([UInt8(ascii: "G"), UInt8(fps & 0xFF)])
+        let clamped = supportedFrameRates.contains(fps) ? fps : 60
+        return Data([UInt8(ascii: "G"), UInt8(clamped & 0xFF)])
     }
 
     static func buildCodecRequest(_ format: VideoFormat) -> Data {
@@ -247,7 +254,8 @@ enum RemoteProtocol {
     }
 
     static func buildBitrateLimitRequest(_ mbps: Int) -> Data {
-        Data([UInt8(ascii: "O"), UInt8(ascii: "M"), UInt8(mbps & 0xFF)])
+        let clamped = isValidBitrateLimitMbps(mbps) ? mbps : 0
+        return Data([UInt8(ascii: "O"), UInt8(ascii: "M"), UInt8(clamped & 0xFF)])
     }
 
     static func parseBitrateLimitAck(_ frame: Data) -> Int? {
@@ -282,6 +290,7 @@ enum RemoteProtocol {
         Data([UInt8(ascii: "k")]) + u32BE(token)
     }
 
+    /// 构造 28 字节 RTCP APP 实时指针包（严格对齐 src/video_link.cpp：头4B+SSRC4B+"WMI4"4B+move14B+尾填充2B）。
     static func buildPointerRtcp(_ moveFrame14: Data) -> Data? {
         guard moveFrame14.count == 14 else { return nil }
         var out = Data([0x80, 204])
@@ -289,6 +298,7 @@ enum RemoteProtocol {
         out.append(u32BE(ProtocolConstants.viewerSsrc))
         out.append(Data("WMI4".utf8))
         out.append(moveFrame14)
+        out.append(Data([0, 0]))
         return out
     }
 
@@ -307,6 +317,26 @@ enum RemoteProtocol {
         out.append(u32BE(ProtocolConstants.videoSsrc))
         out.append(u16BE(baseSequence))
         out.append(u16BE(mask))
+        return out
+    }
+
+    /// 构造标准 RTCP Receiver Report (PT=201)，供桌面端 AIMD 拥塞控制与自适应画质感知丢包和抖动。
+    static func buildReceiverReport(
+        fractionLost: UInt8,
+        cumulativeLost: UInt32,
+        highestSequence: UInt32,
+        jitter: UInt32
+    ) -> Data {
+        var out = Data([0x81, 201])
+        out.append(u16BE(7))
+        out.append(u32BE(ProtocolConstants.viewerSsrc))
+        out.append(u32BE(ProtocolConstants.videoSsrc))
+        let lostWord = (UInt32(fractionLost) << 24) | (cumulativeLost & 0x00FF_FFFF)
+        out.append(u32BE(lostWord))
+        out.append(u32BE(highestSequence))
+        out.append(u32BE(jitter))
+        out.append(u32BE(0)) // LSR
+        out.append(u32BE(0)) // DLSR
         return out
     }
 

@@ -21,6 +21,25 @@ struct HomeView: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         accountBanner
+                        if let status = lanDiscovery.statusMessage, !status.isEmpty {
+                            WwmmCard(palette: palette, borderColor: palette.dangerSoftBorder) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "network.slash")
+                                        .foregroundStyle(palette.danger)
+                                    Text(status)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(palette.secondary)
+                                    Spacer(minLength: 4)
+                                    Button("设置") {
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                }
+                            }
+                        }
                         if repository.devices.isEmpty {
                             emptyState
                         } else {
@@ -40,7 +59,7 @@ struct HomeView: View {
                         onOpenSettings()
                     } label: {
                         Image(systemName: "gearshape")
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                     }
                     .accessibilityLabel("设置")
                 }
@@ -62,7 +81,7 @@ struct HomeView: View {
                             Text("配对")
                         }
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(palette.accent)
+                        .foregroundStyle(palette.accent)
                     }
                 }
             }
@@ -90,12 +109,12 @@ struct HomeView: View {
                         StatusDot(online: onlineCount > 0, palette: palette)
                         Text(statusLabel)
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                             .lineLimit(1)
                         Spacer(minLength: 0)
-                        Image(systemName: "arrow.triangle.2.circlepath")
+                        Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(palette.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                     .padding(.horizontal, 16)
                     .frame(height: 46)
@@ -117,7 +136,7 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundStyle(.white)
                         .frame(width: 46, height: 46)
                         .glassEffect(.regular.tint(palette.primary).interactive(), in: .circle)
                 }
@@ -133,16 +152,16 @@ struct HomeView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "person.crop.circle.fill")
                         .font(.system(size: 28))
-                        .foregroundColor(palette.accent)
+                        .foregroundStyle(palette.accent)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(profile.nickname.isEmpty ? profile.email : profile.nickname)
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                         HStack(spacing: 6) {
                             StatusDot(online: networkBridge.accountState.phase == .online, palette: palette)
                             Text(accountStatusText)
                                 .font(.system(size: 12))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                         }
                     }
                     Spacer()
@@ -155,14 +174,14 @@ struct HomeView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "icloud")
                         .font(.system(size: 24))
-                        .foregroundColor(palette.muted)
+                        .foregroundStyle(palette.muted)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("仅局域网模式")
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                         Text("登录账号即可跨网远程连接电脑")
                             .font(.system(size: 12))
-                            .foregroundColor(palette.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                     Spacer()
                     Button("登录") { onOpenAuth() }
@@ -187,13 +206,13 @@ struct HomeView: View {
             VStack(spacing: 12) {
                 Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
                     .font(.system(size: 36))
-                    .foregroundColor(palette.muted)
+                    .foregroundStyle(palette.muted)
                 Text("暂无可连接的电脑")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(palette.text)
+                    .foregroundStyle(palette.text)
                 Text("请确保电脑端 WWMM Remote 已开启接收，并在同一局域网下配对，或登录同一个账号。")
                     .font(.system(size: 13))
-                    .foregroundColor(palette.secondary)
+                    .foregroundStyle(palette.secondary)
                     .multilineTextAlignment(.center)
                 HStack(spacing: 10) {
                     Button("配对设备") { onOpenPairing(.discover) }
@@ -217,17 +236,17 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.name)
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             StatusDot(online: device.isOnline, palette: palette)
                             Text(device.pathSummary)
                                 .font(.system(size: 12))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                             if !device.os.isEmpty {
                                 Text("· \(device.os)")
                                     .font(.system(size: 12))
-                                    .foregroundColor(palette.muted)
+                                    .foregroundStyle(palette.muted)
                             }
                         }
                     }
@@ -241,7 +260,7 @@ struct HomeView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .foregroundColor(palette.muted)
+                                .foregroundStyle(palette.muted)
                                 .padding(8)
                         }
                     }

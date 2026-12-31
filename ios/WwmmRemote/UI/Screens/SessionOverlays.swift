@@ -11,8 +11,10 @@ struct SessionOverlayView: View {
 
     var body: some View {
         ZStack {
-            WwmmAmbientBackdrop(palette: palette)
-                .opacity(0.92)
+            if controller.uiState.phase != .idle {
+                WwmmAmbientBackdrop(palette: palette)
+                    .opacity(0.92)
+            }
             switch controller.uiState.phase {
             case .connecting:
                 statusCard(
@@ -36,13 +38,13 @@ struct SessionOverlayView: View {
                 VStack(spacing: 14) {
                     Image(systemName: "person.2.fill")
                         .font(.system(size: 32))
-                        .foregroundColor(palette.accent)
+                        .foregroundStyle(palette.accent)
                     Text("\(deviceName) 当前正被控制")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(palette.text)
+                        .foregroundStyle(palette.text)
                     Text(holderName.isEmpty ? "另一台设备正在连接，是否强制接管？" : "当前持有者：\(holderName)。是否强制接管？")
                         .font(.system(size: 13))
-                        .foregroundColor(palette.secondary)
+                        .foregroundStyle(palette.secondary)
                         .multilineTextAlignment(.center)
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
@@ -87,15 +89,15 @@ struct SessionOverlayView: View {
             } else {
                 Image(systemName: "wifi.exclamationmark")
                     .font(.system(size: 32))
-                    .foregroundColor(palette.danger)
+                    .foregroundStyle(palette.danger)
             }
             Text(title)
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(palette.text)
+                .foregroundStyle(palette.text)
                 .multilineTextAlignment(.center)
             Text(subtitle)
                 .font(.system(size: 13))
-                .foregroundColor(palette.secondary)
+                .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
@@ -120,14 +122,19 @@ struct SessionOverlayView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(mode == AccessModes.oneTimePassword ? "输入一次性访问密码" : "输入固定访问密码")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(palette.text)
+                .foregroundStyle(palette.text)
             if retry {
                 Text("密码不正确，请重试。")
                     .font(.system(size: 13))
-                    .foregroundColor(palette.danger)
+                    .foregroundStyle(palette.danger)
             }
             SecureField("访问密码", text: $password)
                 .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    guard !password.isEmpty else { return }
+                    controller.submitAccessPassword(password, remember: remember)
+                    password = ""
+                }
             if mode == AccessModes.fixedPassword {
                 Toggle("记住此电脑的访问密码", isOn: $remember)
                     .font(.system(size: 13))

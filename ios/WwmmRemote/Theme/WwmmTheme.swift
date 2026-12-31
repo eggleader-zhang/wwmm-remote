@@ -22,6 +22,7 @@ struct WwmmPalette {
     let iosBadgeBg: Color
     let iosBadgeFg: Color
     let online: Color
+    let isDark: Bool
 
     static let light = WwmmPalette(
         window: Color(hex: 0xEFF3F9),
@@ -43,7 +44,8 @@ struct WwmmPalette {
         selectedBorder: Color(hex: 0x79A5F3),
         iosBadgeBg: Color(hex: 0xE7F0FF),
         iosBadgeFg: Color(hex: 0x205BCD),
-        online: Color(hex: 0x1F8A5B)
+        online: Color(hex: 0x0B8766),
+        isDark: false
     )
 
     static let dark = WwmmPalette(
@@ -66,7 +68,8 @@ struct WwmmPalette {
         selectedBorder: Color(hex: 0x578BD8),
         iosBadgeBg: Color(hex: 0x223E64),
         iosBadgeFg: Color(hex: 0x96C4FF),
-        online: Color(hex: 0x4BD092)
+        online: Color(hex: 0x63E0B4),
+        isDark: true
     )
 
     static func resolve(_ scheme: ColorScheme) -> WwmmPalette {
@@ -101,38 +104,57 @@ struct WwmmButtonStyle: ButtonStyle {
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .font(.system(size: compact ? 13 : 15, weight: .semibold))
-            .foregroundColor(foreground)
-            .padding(.horizontal, compact ? 14 : 18)
-            .padding(.vertical, compact ? 8 : 11)
-            .contentShape(Capsule())
-
-        Group {
-            switch kind {
-            case .primary:
-                base.glassEffect(.regular.tint(palette.primary).interactive(), in: .capsule)
-            case .secondary:
-                base.glassEffect(.regular.interactive(), in: .capsule)
-            case .danger:
-                base.glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .capsule)
-            case .dangerSoft:
-                base.glassEffect(.regular.tint(palette.dangerFill).interactive(), in: .capsule)
-            case .ghost:
-                base
-                    .background(configuration.isPressed ? palette.pressed.opacity(0.45) : .clear)
-                    .clipShape(Capsule())
-            }
-        }
-        .opacity(configuration.isPressed ? 0.92 : 1.0)
+        WwmmButtonBody(kind: kind, palette: palette, compact: compact, configuration: configuration)
     }
 
-    private var foreground: Color {
-        switch kind {
-        case .primary, .danger: return .white
-        case .secondary: return palette.text
-        case .ghost: return palette.accent
-        case .dangerSoft: return palette.danger
+    private struct WwmmButtonBody: View {
+        @Environment(\.isEnabled) private var isEnabled
+        let kind: Kind
+        let palette: WwmmPalette
+        let compact: Bool
+        let configuration: Configuration
+
+        var body: some View {
+            let base = configuration.label
+                .font(.system(size: compact ? 13 : 15, weight: .semibold))
+                .foregroundStyle(isEnabled ? foreground : palette.muted)
+                .padding(.horizontal, compact ? 14 : 18)
+                .padding(.vertical, compact ? 8 : 11)
+                .contentShape(Capsule())
+
+            Group {
+                if !isEnabled {
+                    base
+                        .background(palette.button.opacity(0.65))
+                        .overlay(Capsule().strokeBorder(palette.border.opacity(0.65), lineWidth: 1))
+                        .clipShape(Capsule())
+                } else {
+                    switch kind {
+                    case .primary:
+                        base.glassEffect(.regular.tint(palette.primary).interactive(), in: .capsule)
+                    case .secondary:
+                        base.glassEffect(.regular.interactive(), in: .capsule)
+                    case .danger:
+                        base.glassEffect(.regular.tint(palette.dangerSolid).interactive(), in: .capsule)
+                    case .dangerSoft:
+                        base.glassEffect(.regular.tint(palette.dangerFill).interactive(), in: .capsule)
+                    case .ghost:
+                        base
+                            .background(configuration.isPressed ? palette.pressed.opacity(0.45) : .clear)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+            .opacity(isEnabled ? (configuration.isPressed ? 0.92 : 1.0) : 0.6)
+        }
+
+        private var foreground: Color {
+            switch kind {
+            case .primary, .danger: return .white
+            case .secondary: return palette.text
+            case .ghost: return palette.accent
+            case .dangerSoft: return palette.danger
+            }
         }
     }
 }

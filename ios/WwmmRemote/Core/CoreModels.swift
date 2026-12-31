@@ -192,6 +192,8 @@ struct LanDevice: Identifiable, Equatable {
     var desk = ""
     var input = ""
     var linkHint: String?
+    /// mDNS 解析出的网卡索引，用于 `fe80::` 链路本地 IPv6 连接设置 sin6_scope_id。
+    var interfaceIndex: UInt32 = 0
     var lastSeen: Int64 = 0
 
     var id: String { publicKeyHex }
@@ -296,7 +298,9 @@ struct PairedPeer: Codable, Equatable {
 struct UserPreferences: Codable, Equatable {
     var preferredQuality: VideoQuality = .fullHD
     var preferredFps: Int = 60
-    var preferredCodec: VideoCodec = .h264
+    var preferredCodec: VideoCodec = .hevc
+    var preferredBitrateMbps: Int = 0
+    var autoAudio: Bool = false
     var defaultTouchMode: TouchMode = .trackpad
     var autoClipboard: Bool = true
     var deviceName: String = ""
@@ -304,16 +308,21 @@ struct UserPreferences: Codable, Equatable {
     var autoHideVirtualControlsWithHardwareInput: Bool = true
     /// 外接鼠标/触控板接入时在远控会话中默认启用指针锁定相对模式。
     var preferPointerLock: Bool = true
+    /// 按照自然滚动方向映射触控板与滚轮滚动（对齐桌面端与 Android v3.4.3+）。
+    var naturalScroll: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case preferredQuality
         case preferredFps
         case preferredCodec
+        case preferredBitrateMbps
+        case autoAudio
         case defaultTouchMode
         case autoClipboard
         case deviceName
         case autoHideVirtualControlsWithHardwareInput
         case preferPointerLock
+        case naturalScroll
     }
 
     init() {}
@@ -322,13 +331,16 @@ struct UserPreferences: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         preferredQuality = try c.decodeIfPresent(VideoQuality.self, forKey: .preferredQuality) ?? .fullHD
         preferredFps = try c.decodeIfPresent(Int.self, forKey: .preferredFps) ?? 60
-        preferredCodec = try c.decodeIfPresent(VideoCodec.self, forKey: .preferredCodec) ?? .h264
+        preferredCodec = try c.decodeIfPresent(VideoCodec.self, forKey: .preferredCodec) ?? .hevc
+        preferredBitrateMbps = try c.decodeIfPresent(Int.self, forKey: .preferredBitrateMbps) ?? 0
+        autoAudio = try c.decodeIfPresent(Bool.self, forKey: .autoAudio) ?? false
         defaultTouchMode = try c.decodeIfPresent(TouchMode.self, forKey: .defaultTouchMode) ?? .trackpad
         autoClipboard = try c.decodeIfPresent(Bool.self, forKey: .autoClipboard) ?? true
         deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
         autoHideVirtualControlsWithHardwareInput =
             try c.decodeIfPresent(Bool.self, forKey: .autoHideVirtualControlsWithHardwareInput) ?? true
         preferPointerLock = try c.decodeIfPresent(Bool.self, forKey: .preferPointerLock) ?? true
+        naturalScroll = try c.decodeIfPresent(Bool.self, forKey: .naturalScroll) ?? true
     }
 }
 
@@ -351,17 +363,18 @@ struct MergedDevice: Identifiable, Equatable {
     }
     var isOnline: Bool { isLanAvailable || isAccountOnline }
     var canControl: Bool {
-        if let lan = lanDevice, lan.canRequestDesktop(withInput: true) { return true }
+        if let lan = lanDevice, isPaired, lan.canRequestDesktop(withInput: true) { return true }
         return isAccountOnline
     }
     var canViewOnly: Bool {
-        if let lan = lanDevice, lan.canRequestDesktop(withInput: false) { return true }
+        if let lan = lanDevice, isPaired, lan.canRequestDesktop(withInput: false) { return true }
         return isAccountOnline
     }
     var pathSummary: String {
-        if isLanAvailable && isAccountOnline { return "局域网 · 公网" }
-        if isLanAvailable { return "局域网直连" }
+        if isLanAvailable && isPaired && isAccountOnline { return "局域网 · 公网" }
+        if isLanAvailable && isPaired { return "局域网直连" }
         if isAccountOnline { return "账号在线" }
+        if isLanAvailable { return "局域网可配对" }
         if accountDevice != nil { return "离线" }
         if pairedPeer != nil { return "已配对（离线）" }
         return "未配对"
@@ -461,8 +474,7 @@ struct SessionMetrics: Equatable {
         #"(?i)\b(?:https?|wss?|stun|turn)://"#,
         #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#,
         #"(?i)(?:\[[0-9a-f:]+\]|\b[0-9a-f]{1,4}:[0-9a-f:]{2,}\b)"#,
-        #"(?i)\b[a-z0-9][a-z0-9.-]*:\d{2,5}\b"#,
-        #"(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b"#
+        #"(?i)\b[a-z0-9][a-z0-9.-]*:\d{2,5}\b"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     static func containsEndpointLeak(_ text: String) -> Bool {
@@ -485,6 +497,9 @@ struct RemoteSessionUiState: Equatable {
     var hevcSupported: Bool = false
     var bitrateLimitMbps: Int = 0
     var bitrateControlSupported: Bool = false
+    var frameRateSupported: Bool = false
+    var audioSupported: Bool = false
+    var remoteCapsLock: Bool?
     var remoteDisplays: [RemoteDisplay] = []
     var deviceName: String = ""
     var peerOs: Int = 0
@@ -504,23 +519,31 @@ func isValidPublicKeyHex(_ hex: String) -> Bool {
     }
 }
 
+func isValidSessionId(_ sid: String) -> Bool {
+    sid.count == 32 && sid.allSatisfy { ch in
+        (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f")
+    }
+}
+
 func isValidDeviceName(_ name: String) -> Bool {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return false }
-    let utf8Count = trimmed.utf8.count
+    let utf8Count = name.utf8.count
     guard utf8Count >= 1 && utf8Count <= 63 else { return false }
-    return !trimmed.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    return !name.unicodeScalars.contains { s in
+        s.value < 0x20 || s.value == 0x7F || (0x80...0x9F).contains(s.value)
+    }
 }
 
 func sanitizeDeviceName(_ raw: String, fallback: String = "iPhone") -> String {
     let filtered = raw.unicodeScalars
-        .filter { $0.value >= 0x20 && $0.value != 0x7F }
+        .filter { $0.value >= 0x20 && $0.value != 0x7F && !(0x80...0x9F).contains($0.value) }
         .map(Character.init)
     let cleaned = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
     let base = cleaned.isEmpty ? fallback : cleaned
     var out = ""
     for ch in base {
-        if (out + String(ch)).utf8.count > 60 { break }
+        if (out + String(ch)).utf8.count > 63 { break }
         out.append(ch)
     }
     return out.isEmpty ? fallback : out

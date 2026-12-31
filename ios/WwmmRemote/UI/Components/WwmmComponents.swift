@@ -11,24 +11,23 @@ struct WwmmCard<Content: View>: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(palette.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(borderColor ?? palette.border, lineWidth: 1)
+                    .strokeBorder(borderColor ?? palette.border, lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
 /// 柔光环境背景层：为顶栏/底栏/悬浮按钮的 iOS 26 液态玻璃折射提供细腻色彩层次。
 struct WwmmAmbientBackdrop: View {
-    @Environment(\.colorScheme) private var colorScheme
     let palette: WwmmPalette
 
     var body: some View {
         ZStack {
             palette.window
             GeometryReader { geo in
-                let isDark = (colorScheme == .dark)
+                let isDark = palette.isDark
                 Circle()
                     .fill(
                         RadialGradient(
@@ -74,7 +73,7 @@ struct WwmmBadge: View {
     var body: some View {
         Text(text)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(foreground)
+            .foregroundStyle(foreground)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(background)
@@ -90,7 +89,7 @@ struct PlatformIcon: View {
     var body: some View {
         Image(systemName: symbolName)
             .font(.system(size: 18, weight: .medium))
-            .foregroundColor(color)
+            .foregroundStyle(color)
             .frame(width: 36, height: 36)
             .background(color.opacity(0.12))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

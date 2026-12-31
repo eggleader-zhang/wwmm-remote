@@ -364,6 +364,8 @@ final class RtpVideoAssembler {
     private func assembleH264(_ payloads: [Data]) -> Data? {
         guard !payloads.isEmpty, payloads.count <= maxFragments else { return nil }
         var out = Data()
+        let estimated = payloads.reduce(0) { $0 + $1.count + 4 }
+        out.reserveCapacity(min(estimated, maxAccessUnit))
         var fuHeader = -1
         for p in payloads {
             guard !p.isEmpty else { return nil }
@@ -424,6 +426,8 @@ final class RtpVideoAssembler {
     private func assembleHevc(_ payloads: [Data]) -> Data? {
         guard !payloads.isEmpty, payloads.count <= maxFragments else { return nil }
         var out = Data()
+        let estimated = payloads.reduce(0) { $0 + $1.count + 4 }
+        out.reserveCapacity(min(estimated, maxAccessUnit))
         var fragment = -1
         for p in payloads {
             let type = hevcType(p)
@@ -454,6 +458,10 @@ final class RtpVideoAssembler {
             } else if fragment >= 0 {
                 return nil
             } else if type == 48 {
+                let apLayer = ((Int(p[p.startIndex]) & 0x01) << 5) | (Int(p[p.startIndex + 1]) >> 3)
+                let apTemporal = Int(p[p.startIndex + 1]) & 0x07
+                var minLayer = Int.max
+                var minTemporal = Int.max
                 var pos = 2
                 var count = 0
                 while pos < p.count {
@@ -463,12 +471,16 @@ final class RtpVideoAssembler {
                     guard len >= 2, len <= p.count - pos, out.count + 4 + len <= maxAccessUnit else { return nil }
                     let unit = p.subdata(in: (p.startIndex + pos)..<(p.startIndex + pos + len))
                     guard validHevcNal(unit) else { return nil }
+                    let layer = ((Int(unit[unit.startIndex]) & 0x01) << 5) | (Int(unit[unit.startIndex + 1]) >> 3)
+                    let temporal = Int(unit[unit.startIndex + 1]) & 0x07
+                    minLayer = min(minLayer, layer)
+                    minTemporal = min(minTemporal, temporal)
                     out.append(Self.startCode)
                     out.append(unit)
                     pos += len
                     count += 1
                 }
-                guard count >= 2 else { return nil }
+                guard count >= 2, minLayer == apLayer, minTemporal == apTemporal else { return nil }
             } else {
                 guard validHevcNal(p), out.count + 4 + p.count <= maxAccessUnit else { return nil }
                 out.append(Self.startCode)
@@ -502,49 +514,71 @@ final class RtpVideoAssembler {
     }
 
     private func scanKeyframe(_ annexB: Data, codec: VideoCodec) -> Bool {
+        var hasVcl = false
+        var hasKey = false
+        var hasVps = false
+        var hasSps = false
+        var hasPps = false
         for nal in AnnexB.split(annexB) {
             if codec == .hevc {
                 let t = hevcType(nal)
-                if (19...21).contains(t) { return true }
-            } else if let b = nal.first, (b & 0x1F) == 5 {
-                return true
+                if t == 32 { hasVps = true }
+                else if t == 33 { hasSps = true }
+                else if t == 34 { hasPps = true }
+                else if (0...31).contains(t) {
+                    hasVcl = true
+                    if (19...21).contains(t) { hasKey = true }
+                }
+            } else if let b = nal.first {
+                let t = Int(b & 0x1F)
+                if t == 7 { hasSps = true }
+                else if t == 8 { hasPps = true }
+                else if (1...5).contains(t) {
+                    hasVcl = true
+                    if t == 5 { hasKey = true }
+                }
             }
         }
-        return false
+        guard hasVcl, hasKey else { return false }
+        return codec == .hevc ? (hasVps && hasSps && hasPps) : (hasSps && hasPps)
     }
 }
 
-/// Annex-B 起始码拆分工具。
+/// Annex-B 起始码拆分工具（基于 UnsafeRawBufferPointer 扫描降低临时数组分配）。
 enum AnnexB {
     static func split(_ annexB: Data) -> [Data] {
-        let bytes = Array(annexB)
-        guard bytes.count >= 4 else { return [] }
-        var starts: [(offset: Int, codeLen: Int)] = []
-        var i = 0
-        while i + 3 <= bytes.count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 {
-                    starts.append((i, 3))
-                    i += 3
-                    continue
+        guard annexB.count >= 4 else { return [] }
+        return annexB.withUnsafeBytes { raw in
+            let count = raw.count
+            var starts: [(offset: Int, codeLen: Int)] = []
+            var i = 0
+            while i + 3 <= count {
+                if raw[i] == 0 && raw[i + 1] == 0 {
+                    if raw[i + 2] == 1 {
+                        starts.append((i, 3))
+                        i += 3
+                        continue
+                    }
+                    if i + 3 < count && raw[i + 2] == 0 && raw[i + 3] == 1 {
+                        starts.append((i, 4))
+                        i += 4
+                        continue
+                    }
                 }
-                if i + 3 < bytes.count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    starts.append((i, 4))
-                    i += 4
-                    continue
+                i += 1
+            }
+            guard !starts.isEmpty else { return [] }
+            var units: [Data] = []
+            units.reserveCapacity(starts.count)
+            let base = annexB.startIndex
+            for idx in starts.indices {
+                let begin = base + starts[idx].offset + starts[idx].codeLen
+                let end = idx + 1 < starts.count ? (base + starts[idx + 1].offset) : annexB.endIndex
+                if end > begin {
+                    units.append(annexB[begin..<end])
                 }
             }
-            i += 1
+            return units
         }
-        guard !starts.isEmpty else { return [] }
-        var units: [Data] = []
-        for idx in starts.indices {
-            let begin = starts[idx].offset + starts[idx].codeLen
-            let end = idx + 1 < starts.count ? starts[idx + 1].offset : bytes.count
-            if end > begin {
-                units.append(Data(bytes[begin..<end]))
-            }
-        }
-        return units
     }
 }

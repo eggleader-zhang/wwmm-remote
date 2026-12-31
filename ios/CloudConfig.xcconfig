@@ -1,0 +1,2 @@
+// 本地账号服务配置入口：真实配置请填写在同目录的 LocalCloud.xcconfig（已被 .gitignore 忽略，绝不提交到 Git）。
+#include? "LocalCloud.xcconfig"

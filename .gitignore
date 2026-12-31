@@ -6,5 +6,6 @@
 __pycache__/
 /scripts/macos-export-ci-secrets.sh
 /ios/Frameworks/
+/ios/LocalCloud.xcconfig
 xcuserdata/
 *.xcworkspace/xcuserdata/

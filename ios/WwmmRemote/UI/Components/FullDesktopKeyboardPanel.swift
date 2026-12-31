@@ -77,9 +77,10 @@ struct DesktopKeyCap: Identifiable, Equatable {
 /// 全尺寸 5 行桌面键盘布局（严格对应 Penpot `iPhone Duo · 10`）。
 enum FullDesktopKeyboardLayout {
     static let rows: [[DesktopKeyCap]] = [
-        // 第 1 行：Esc + 数字行 + 退格
+        // 第 1 行：Esc + `~ + 数字行 + 退格
         [
-            DesktopKeyCap("Esc", usage: HidKeys.keyEsc, weight: 1.2),
+            DesktopKeyCap("Esc", usage: HidKeys.keyEsc, weight: 1.15),
+            DesktopKeyCap("`", usage: HidKeys.keyGrave, weight: 0.9),
             DesktopKeyCap("1", usage: HidKeys.key1),
             DesktopKeyCap("2", usage: HidKeys.key2),
             DesktopKeyCap("3", usage: HidKeys.key3),
@@ -92,7 +93,7 @@ enum FullDesktopKeyboardLayout {
             DesktopKeyCap("0", usage: HidKeys.key0),
             DesktopKeyCap("-", usage: HidKeys.keyMinus),
             DesktopKeyCap("=", usage: HidKeys.keyEqual),
-            DesktopKeyCap("⌫", usage: HidKeys.keyBackspace, weight: 1.5)
+            DesktopKeyCap("⌫", usage: HidKeys.keyBackspace, weight: 1.45)
         ],
         // 第 2 行：Tab + Q..P + 符号
         [
@@ -184,18 +185,27 @@ struct FullDesktopKeyboardPanel: View {
         .padding(.bottom, 12)
     }
 
+    private func displayLabel(for cap: DesktopKeyCap) -> String {
+        let isMac = controller.uiState.peerOs != DesktopOs.windows
+        if cap.modifierBit == HidKeys.modLeftAlt { return isMac ? "Opt" : "Alt" }
+        if cap.modifierBit == HidKeys.modLeftGui { return isMac ? "Cmd" : "Win" }
+        return cap.label
+    }
+
     private func keyButton(_ cap: DesktopKeyCap) -> some View {
-        let active = cap.modifierBit.map { modifiers.isActive($0) } ?? false
+        let isCaps = cap.usage == HidKeys.keyCapsLock
+        let capsActive = isCaps && (controller.uiState.remoteCapsLock == true)
+        let active = (cap.modifierBit.map { modifiers.isActive($0) } ?? false) || capsActive
         return Button {
             handleTap(cap)
         } label: {
-            Text(cap.label)
+            Text(displayLabel(for: cap))
                 .font(.system(size: cap.label.count > 2 ? 12 : 14, weight: .semibold))
-                .foregroundColor(active ? .white : palette.text)
+                .foregroundStyle(active ? .white : palette.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .modifier(KeyCapSurfaceModifier(active: active, isModifier: cap.modifierBit != nil, palette: palette))
+                .modifier(KeyCapSurfaceModifier(active: active, isModifier: cap.modifierBit != nil || isCaps, palette: palette))
         }
     }
 
@@ -211,20 +221,20 @@ struct FullDesktopKeyboardPanel: View {
             let mask = 1 << bit
             if (mods & mask) != 0 {
                 held |= mask
-                controller.sendKey(down: true, usage: 224 + bit, mods: held, macKeyboard: true)
+                controller.sendKey(down: true, usage: 224 + bit, mods: held, macKeyboard: false)
                 pressedBits.append(bit)
             }
         }
-        controller.sendKey(down: true, usage: cap.usage, letter: cap.letter, mods: mods, macKeyboard: true)
-        controller.sendKey(down: false, usage: cap.usage, letter: cap.letter, mods: mods, macKeyboard: true)
+        controller.sendKey(down: true, usage: cap.usage, letter: cap.letter, mods: mods, macKeyboard: false)
+        controller.sendKey(down: false, usage: cap.usage, letter: cap.letter, mods: mods, macKeyboard: false)
         for bit in pressedBits.reversed() {
             held &= ~(1 << bit)
-            controller.sendKey(down: false, usage: 224 + bit, mods: held, macKeyboard: true)
+            controller.sendKey(down: false, usage: 224 + bit, mods: held, macKeyboard: false)
         }
     }
 }
 
-/// 键盘键帽表面样式：普通键保持高对比不透明，激活态黏滞修饰键切换为着色液态玻璃。
+/// 键盘键帽表面样式：普通键保持高对比不透明，激活态使用深浅高对比主色 palette.primary 液态玻璃。
 private struct KeyCapSurfaceModifier: ViewModifier {
     let active: Bool
     let isModifier: Bool
@@ -233,12 +243,12 @@ private struct KeyCapSurfaceModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         if active {
-            content.glassEffect(.regular.tint(palette.accent).interactive(), in: shape)
+            content.glassEffect(.regular.tint(palette.primary).interactive(), in: shape)
         } else {
             content
                 .background(isModifier ? palette.button : palette.surface)
-                .overlay(shape.stroke(palette.border, lineWidth: 1))
                 .clipShape(shape)
+                .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
         }
     }
 }

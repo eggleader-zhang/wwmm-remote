@@ -1,7 +1,7 @@
 import CoreGraphics
 import SwiftUI
 
-/// 折叠屏设备物理形态模型（iOS 17+ 通用，无私有 API）。
+/// 折叠屏设备物理形态模型（iOS 26.0 通用，折痕/铰链传感器 API 需 iOS 27.1+，无私有 API）。
 enum FoldPosture: Equatable {
     /// 直板手机、无折痕 iPad 或完全闭合的外屏。
     case flat
@@ -36,12 +36,15 @@ enum FoldableLayoutPolicy {
     ) -> FoldPosture {
         guard containerSize.width > 0, containerSize.height > 0 else { return .flat }
         let containerRect = CGRect(origin: .zero, size: containerSize)
-        // 过滤无面积或越出容器边界的噪音区域。
-        let validFrames = divisionFrames.filter { frame in
+        // 裁剪至容器边界并过滤无面积或噪音区域，避免返回未裁剪的越界折痕。
+        let clippedFrames = divisionFrames.compactMap { frame -> CGRect? in
             let clipped = frame.intersection(containerRect)
-            return !clipped.isNull && (clipped.width > 0 || clipped.height > 0) && max(clipped.width, clipped.height) > 20
+            guard !clipped.isNull,
+                  (clipped.width > 0 || clipped.height > 0),
+                  max(clipped.width, clipped.height) > 20 else { return nil }
+            return clipped
         }
-        guard let division = validFrames.max(by: { max($0.width, $0.height) < max($1.width, $1.height) }) else {
+        guard let division = clippedFrames.max(by: { max($0.width, $0.height) < max($1.width, $1.height) }) else {
             return .flat
         }
 
@@ -67,7 +70,7 @@ enum FoldableLayoutPolicy {
         return .flat
     }
 
-    /// 计算展开态垂直折痕双栏的左栏、折痕隔离带与右栏宽度，确保极窄屏幕不出现负值或溢出。
+    /// 计算展开态垂直折痕双栏的左栏、折痕隔离带与右栏宽度，保持隔离带紧贴真实物理折痕不发生偏移。
     static func bookColumnsWidth(
         containerWidth: CGFloat,
         divisionFrame: CGRect
@@ -75,26 +78,13 @@ enum FoldableLayoutPolicy {
         let total = max(0, containerWidth)
         let crease = max(12, min(total, divisionFrame.width))
         let remaining = max(0, total - crease)
-        var leading = max(0, divisionFrame.minX)
-        var trailing = max(0, total - divisionFrame.maxX)
+        var leading = max(0, min(remaining, divisionFrame.minX))
+        var trailing = max(0, remaining - leading)
         let sum = leading + trailing
         if sum > 0 && abs(sum - remaining) > 0.5 {
             let ratio = leading / sum
             leading = remaining * ratio
             trailing = remaining - leading
-        } else if sum == 0 {
-            leading = remaining * 0.5
-            trailing = remaining - leading
-        }
-        if remaining >= 400 {
-            let minPane: CGFloat = 200
-            if leading < minPane {
-                leading = minPane
-                trailing = remaining - leading
-            } else if trailing < minPane {
-                trailing = minPane
-                leading = remaining - trailing
-            }
         }
         return (leading, crease, trailing)
     }
@@ -116,12 +106,14 @@ enum FoldableLayoutPolicy {
 }
 
 /// 在 SwiftUI 视图上订阅折叠屏折痕与铰链变化（低于 iOS 27.1 自动回退为 `.flat`）。
+/// 使用 @ViewBuilder 替代 AnyView，保证视图树 diff 稳定性。
 extension View {
+    @ViewBuilder
     func observeFoldPosture(_ posture: Binding<FoldPosture>) -> some View {
         if #available(iOS 27.1, *) {
-            return AnyView(modifier(FoldPostureObserverModifier(posture: posture)))
+            modifier(FoldPostureObserverModifier(posture: posture))
         } else {
-            return AnyView(self)
+            self
         }
     }
 }
@@ -130,10 +122,29 @@ extension View {
 private struct FoldPostureObserverModifier: ViewModifier {
     @Binding var posture: FoldPosture
 
-    @State private var hingePartiallyOpen = false
+    @State private var hingePartiallyOpen: Bool
     @State private var hingeAngleDegrees: Double?
     @State private var containerSize: CGSize = .zero
     @State private var divisionFrames: [CGRect] = []
+
+    init(posture: Binding<FoldPosture>) {
+        self._posture = posture
+        // 依据初始 posture 预填充铰链状态，防止悬停态打开查看器时 onAppear 立即冲回 .flat。
+        switch posture.wrappedValue {
+        case .tabletop(let frame, let angle):
+            self._hingePartiallyOpen = State(initialValue: true)
+            self._hingeAngleDegrees = State(initialValue: angle)
+            self._divisionFrames = State(initialValue: [frame])
+        case .bookSplit(let frame):
+            self._hingePartiallyOpen = State(initialValue: false)
+            self._hingeAngleDegrees = State(initialValue: nil)
+            self._divisionFrames = State(initialValue: [frame])
+        case .flat:
+            self._hingePartiallyOpen = State(initialValue: false)
+            self._hingeAngleDegrees = State(initialValue: nil)
+            self._divisionFrames = State(initialValue: [])
+        }
+    }
 
     func body(content: Content) -> some View {
         content
@@ -146,7 +157,7 @@ private struct FoldPostureObserverModifier: ViewModifier {
                         .onChange(of: proxy.size) { _, _ in
                             updateGeometry(from: proxy)
                         }
-                        .onChange(of: proxy.reservedRegions(kind: .division)) { _, _ in
+                        .onChange(of: proxy.reservedRegions(kind: .division, options: .includeInactive)) { _, _ in
                             updateGeometry(from: proxy)
                         }
                 }
@@ -169,7 +180,6 @@ private struct FoldPostureObserverModifier: ViewModifier {
         if !active.isEmpty {
             divisionFrames = active
         } else {
-            // 某些模拟器/系统过渡帧下 active 尚未切换，结合 hinge 状态兼容读取全部 division 区域。
             divisionFrames = proxy.reservedRegions(kind: .division, options: .includeInactive).map(\.frame)
         }
         recomputePosture()

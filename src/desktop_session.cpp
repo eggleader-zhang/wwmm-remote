@@ -618,7 +618,8 @@ void DesktopSession::acceptPending(QTcpSocket *socket, const LanAddress &link)
                 return reject();
             const bool control = data.front() == 'C' || data.front() == 'c';
             const int base = control ? 4 : 3;
-            if (control && (data.size() < base || quint8(data[3]) < 1 || quint8(data[3]) > 3))
+            // 允许 macOS(1) / Windows(2) / Android(3) / iOS(4) 全平台在并发占用与强制接管路径接入。
+            if (control && (data.size() < base || quint8(data[3]) < 1 || quint8(data[3]) > quint8(DesktopOS::ios)))
                 return reject();
             if (data.size() > base) {
                 const auto options = data.mid(base);

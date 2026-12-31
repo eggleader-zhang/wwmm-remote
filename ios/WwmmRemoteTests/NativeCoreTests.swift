@@ -54,6 +54,31 @@ final class NativeCoreTests: XCTestCase {
         XCTAssertEqual(cKey, sKey)
     }
 
+    func testTlsRpkRejectsWrongPeerKeyAndBinding() throws {
+        let cSeed = try XCTUnwrap(Ed25519.generateSeed())
+        let sSeed = try XCTUnwrap(Ed25519.generateSeed())
+        let wrongSeed = try XCTUnwrap(Ed25519.generateSeed())
+        let cPub = try XCTUnwrap(Ed25519.publicKey(fromSeed: cSeed))
+        let wrongPub = try XCTUnwrap(Ed25519.publicKey(fromSeed: wrongSeed))
+        let binding = Data((1...32).map { UInt8($0) })
+
+        let client = try XCTUnwrap(TlsRpkSession.create(seed: cSeed, expectedPeerKey: wrongPub, binding: binding, isServer: false))
+        let server = try XCTUnwrap(TlsRpkSession.create(seed: sSeed, expectedPeerKey: cPub, binding: binding, isServer: true))
+        defer { client.close(); server.close() }
+
+        var cStatus = client.feed(Data())
+        var sStatus = TlsRpkSession.feedContinue
+        for _ in 0..<24 {
+            let cOut = client.drainOutgoing()
+            if !cOut.isEmpty { sStatus = server.feed(cOut) }
+            let sOut = server.drainOutgoing()
+            if !sOut.isEmpty { cStatus = client.feed(sOut) }
+            if cStatus < 0 || sStatus < 0 { break }
+        }
+        XCTAssertLessThan(cStatus, 0)
+        XCTAssertNil(TlsRpkSession.create(seed: cSeed, expectedPeerKey: Data(repeating: 1, count: 16), binding: nil, isServer: false))
+    }
+
     func testSpake2PlusSuccessAndReject() {
         let sSeed = Ed25519.generateSeed()!
         let sPub = Ed25519.publicKey(fromSeed: sSeed)!

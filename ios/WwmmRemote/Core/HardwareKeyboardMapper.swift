@@ -11,9 +11,20 @@ struct MappedKeyEvent: Equatable {
 
 /// iPadOS Magic Keyboard 与外接蓝牙键盘的 USB HID 映射器。
 enum HardwareKeyboardMapper {
+    /// 桌面端 src/input_keys.cpp 明确支持的额外扩展 HID Usage（苹果全尺寸/日文键盘）。
+    private static let extraSupportedUsages: Set<Int> = [
+        103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+        133, 135, 136, 137, 138, 139, 145
+    ]
+
     /// 校验是否为桌面端输入协议支持的 HID Keyboard/Keypad Page Usage。
+    /// 明确剔除桌面端不支持的 `0x32`（50），避免按下触发被控端断开连接。
     static func isSupportedHidUsage(_ usage: Int) -> Bool {
-        (0x04...0x65).contains(usage) || (0xE0...0xE7).contains(usage)
+        if usage == 0x32 { return false }
+        if (0x04...0x65).contains(usage) || (0xE0...0xE7).contains(usage) {
+            return true
+        }
+        return extraSupportedUsages.contains(usage)
     }
 
     /// 字母键 A..Z（4..29）返回对应逻辑大写 ASCII 字母，其余返回 nil。
@@ -48,11 +59,19 @@ enum HardwareKeyboardMapper {
     }
 
     /// 将 UIKit `UIKey.keyCode` 与修饰键标志映射为协议按键事件。
-    /// Apple 硬件键盘保持 `macKeyboard = true` 语义，由被控端统一处理 Command/Control 差异。
-    static func map(usageCode: Int, modifierFlags: UIKeyModifierFlags, peerOs: Int) -> MappedKeyEvent? {
-        guard isSupportedHidUsage(usageCode) else { return nil }
-        let isRightMod = (0xE4...0xE7).contains(usageCode) ? usageCode : nil
-        let isSelfMod = (0xE0...0xE7).contains(usageCode)
+    /// - 统一使用 `macKeyboard = false`，避免连 Windows 被控端直接断连以及在 macOS 上互换 Cmd/Opt；
+    /// - 按 `down` 准确置位或清除当前修饰键自身位图，防止松键永久卡键。
+    static func map(
+        usageCode: Int,
+        modifierFlags: UIKeyModifierFlags,
+        peerOs: Int,
+        down: Bool = true
+    ) -> MappedKeyEvent? {
+        // ISO 键盘的 #/~ 键（0x32）桌面端键码表未收录，兼容映射到反斜杠键（0x31）。
+        let normalizedUsage = (usageCode == 0x32) ? HidKeys.keyBackslash : usageCode
+        guard isSupportedHidUsage(normalizedUsage) else { return nil }
+        let isRightMod = (0xE4...0xE7).contains(normalizedUsage) ? normalizedUsage : nil
+        let isSelfMod = (0xE0...0xE7).contains(normalizedUsage)
         var mods = modifierMask(
             control: modifierFlags.contains(.control),
             shift: modifierFlags.contains(.shift),
@@ -60,16 +79,20 @@ enum HardwareKeyboardMapper {
             command: modifierFlags.contains(.command),
             rightKeyUsage: isRightMod
         )
-        // 若当前按下的就是某个修饰键本身，确保其自身位图在按下事件中已置位。
         if isSelfMod {
-            mods |= 1 << (usageCode - 0xE0)
+            let bitMask = 1 << (normalizedUsage - 0xE0)
+            if down {
+                mods |= bitMask
+            } else {
+                mods &= ~bitMask
+            }
         }
         _ = peerOs
         return MappedKeyEvent(
-            hidUsage: usageCode,
-            letter: logicalLetter(for: usageCode),
+            hidUsage: normalizedUsage,
+            letter: logicalLetter(for: normalizedUsage),
             mods: mods,
-            macKeyboard: true
+            macKeyboard: false
         )
     }
 }

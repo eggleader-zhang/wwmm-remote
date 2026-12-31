@@ -40,6 +40,7 @@ struct IPadWorkbenchView: View {
             sidebar
         } detail: {
             detailContent
+                .id(selection ?? .allDevices)
                 .background(WwmmAmbientBackdrop(palette: palette))
         }
         .navigationSplitViewStyle(.balanced)
@@ -51,14 +52,14 @@ struct IPadWorkbenchView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "display.2")
                         .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(palette.accent)
+                        .foregroundStyle(palette.accent)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("WWMM Remote")
                             .font(.system(size: 16, weight: .bold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                         Text("iPad 工作台")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(palette.accent)
+                            .foregroundStyle(palette.accent)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .wwmmGlassCapsule(tint: palette.iosBadgeBg.opacity(0.65), interactive: false)
@@ -77,17 +78,17 @@ struct IPadWorkbenchView: View {
             SwiftUI.Section("外设状态") {
                 HStack {
                     Image(systemName: "keyboard")
-                        .foregroundColor(hardwareInputMonitor.hasHardwareKeyboard ? palette.online : palette.muted)
+                        .foregroundStyle(hardwareInputMonitor.hasHardwareKeyboard ? palette.online : palette.muted)
                     Text(hardwareInputMonitor.hasHardwareKeyboard ? "实体键盘已连接" : "未连接实体键盘")
                         .font(.system(size: 12))
-                        .foregroundColor(palette.secondary)
+                        .foregroundStyle(palette.secondary)
                 }
                 HStack {
                     Image(systemName: "computermouse")
-                        .foregroundColor(hardwareInputMonitor.hasHardwarePointer ? palette.online : palette.muted)
+                        .foregroundStyle(hardwareInputMonitor.hasHardwarePointer ? palette.online : palette.muted)
                     Text(hardwareInputMonitor.hasHardwarePointer ? "外接指针已连接" : "未连接外接指针")
                         .font(.system(size: 12))
-                        .foregroundColor(palette.secondary)
+                        .foregroundStyle(palette.secondary)
                 }
             }
         }
@@ -131,13 +132,13 @@ struct IPadWorkbenchView: View {
                 VStack(spacing: 14) {
                     Image(systemName: "icloud")
                         .font(.system(size: 40))
-                        .foregroundColor(palette.muted)
+                        .foregroundStyle(palette.muted)
                     Text("尚未登录账号")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(palette.text)
+                        .foregroundStyle(palette.text)
                     Text("登录账号后即可跨网络访问你的 macOS 与 Windows 电脑，或继续仅使用局域网直连。")
                         .font(.system(size: 13))
-                        .foregroundColor(palette.secondary)
+                        .foregroundStyle(palette.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 360)
                     Button("登录或注册") { onOpenAuth() }
@@ -165,13 +166,13 @@ struct IPadWorkbenchView: View {
                         VStack(spacing: 12) {
                             Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
                                 .font(.system(size: 38))
-                                .foregroundColor(palette.muted)
+                                .foregroundStyle(palette.muted)
                             Text("暂无可连接的电脑")
                                 .font(.system(size: 17, weight: .semibold))
-                                .foregroundColor(palette.text)
+                                .foregroundStyle(palette.text)
                             Text("请在同一局域网配对电脑，或登录同一账号以同步远程桌面。")
                                 .font(.system(size: 13))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                             HStack(spacing: 10) {
                                 Button("配对局域网设备") { onOpenPairing(.discover) }
                                     .buttonStyle(WwmmButtonStyle(kind: .primary, palette: palette, compact: true))
@@ -212,13 +213,30 @@ struct IPadWorkbenchView: View {
     private var discoveryGrid: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if lanDiscovery.devices.isEmpty {
+                if let status = lanDiscovery.statusMessage, !status.isEmpty {
+                    WwmmCard(palette: palette, borderColor: palette.dangerSoftBorder) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "network.slash")
+                                .foregroundStyle(palette.danger)
+                            Text(status)
+                                .font(.system(size: 14))
+                                .foregroundStyle(palette.secondary)
+                            Spacer()
+                            Button("系统设置") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                        }
+                    }
+                } else if lanDiscovery.devices.isEmpty {
                     WwmmCard(palette: palette) {
                         HStack(spacing: 12) {
                             ProgressView()
                             Text("正在通过 Bonjour 扫描局域网内的 WWMM Remote 电脑…")
                                 .font(.system(size: 14))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                         }
                         .padding(.vertical, 12)
                     }
@@ -231,14 +249,19 @@ struct IPadWorkbenchView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(lan.name)
                                             .font(.system(size: 15, weight: .semibold))
-                                            .foregroundColor(palette.text)
+                                            .foregroundStyle(palette.text)
                                         Text("\(lan.os) · 局域网已发现")
                                             .font(.system(size: 12))
-                                            .foregroundColor(palette.secondary)
+                                            .foregroundStyle(palette.secondary)
                                     }
                                     Spacer()
-                                    Button("配对") { onOpenPairing(.discover) }
-                                        .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                                    let alreadyPaired = identityStore.isPaired(lan.publicKeyHex)
+                                    if alreadyPaired {
+                                        WwmmBadge(text: "已配对", background: palette.selected, foreground: palette.accent)
+                                    } else {
+                                        Button("配对") { onOpenPairing(.discover(preselectedId: lan.id)) }
+                                            .buttonStyle(WwmmButtonStyle(kind: .secondary, palette: palette, compact: true))
+                                    }
                                 }
                             }
                         }
@@ -263,21 +286,34 @@ struct IPadWorkbenchView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.name)
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(palette.text)
+                            .foregroundStyle(palette.text)
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             StatusDot(online: device.isOnline, palette: palette)
                             Text(device.pathSummary)
                                 .font(.system(size: 12))
-                                .foregroundColor(palette.secondary)
+                                .foregroundStyle(palette.secondary)
                             if !device.os.isEmpty {
                                 Text("· \(device.os)")
                                     .font(.system(size: 12))
-                                    .foregroundColor(palette.muted)
+                                    .foregroundStyle(palette.muted)
                             }
                         }
                     }
                     Spacer()
+                    if device.isPaired {
+                        Menu {
+                            Button(role: .destructive) {
+                                identityStore.removePairedPeer(device.publicKeyHex)
+                            } label: {
+                                Label("移除配对记录", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .foregroundStyle(palette.muted)
+                                .padding(8)
+                        }
+                    }
                 }
                 HStack(spacing: 10) {
                     Button("远程控制") { onConnect(device, false) }

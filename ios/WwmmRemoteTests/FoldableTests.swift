@@ -62,14 +62,28 @@ final class FoldableTests: XCTestCase {
         XCTAssertEqual(cols.creaseGap, 20)
         XCTAssertEqual(cols.trailing, 410)
 
-        // 窄屏偏置折痕仍需保证不出现负值且总和等于容器宽度
+        // 窄屏偏置折痕保持隔离带紧贴物理折痕位置，不强行偏移掩盖折痕
         let narrow = FoldableLayoutPolicy.bookColumnsWidth(
             containerWidth: 500,
             divisionFrame: CGRect(x: 40, y: 0, width: 16, height: 900)
         )
-        XCTAssertGreaterThanOrEqual(narrow.leading, 200)
-        XCTAssertGreaterThanOrEqual(narrow.trailing, 0)
+        XCTAssertEqual(narrow.leading, 40)
+        XCTAssertEqual(narrow.creaseGap, 16)
+        XCTAssertEqual(narrow.trailing, 444)
         XCTAssertEqual(narrow.leading + narrow.creaseGap + narrow.trailing, 500, accuracy: 0.5)
+    }
+
+    func testFoldPostureBoundaries() {
+        let size = CGSize(width: 800, height: 1000)
+        // 垂直折痕过于靠边（< 25% 或 > 75%）不应误判为 bookSplit
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [CGRect(x: 10, y: 0, width: 20, height: 1000)], hingeIsPartiallyOpen: false, hingeAngleDegrees: nil), .flat)
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [CGRect(x: 750, y: 0, width: 20, height: 1000)], hingeIsPartiallyOpen: false, hingeAngleDegrees: nil), .flat)
+        // 水平折痕角度边界 44° / 45° / 155° / 156°
+        let hCrease = CGRect(x: 0, y: 490, width: 800, height: 20)
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [hCrease], hingeIsPartiallyOpen: false, hingeAngleDegrees: 44), .flat)
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [hCrease], hingeIsPartiallyOpen: false, hingeAngleDegrees: 45), .tabletop(divisionFrame: hCrease, angleDegrees: 45))
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [hCrease], hingeIsPartiallyOpen: false, hingeAngleDegrees: 155), .tabletop(divisionFrame: hCrease, angleDegrees: 155))
+        XCTAssertEqual(FoldableLayoutPolicy.classify(containerSize: size, divisionFrames: [hCrease], hingeIsPartiallyOpen: false, hingeAngleDegrees: 156), .flat)
     }
 
     func testShouldUseTabletopViewer() {

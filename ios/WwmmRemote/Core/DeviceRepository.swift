@@ -21,7 +21,8 @@ final class DeviceRepository: ObservableObject {
             Self.merge(
                 pairedPeers: snapshot.pairedPeers,
                 lanDevices: lanList,
-                accountDevices: accountList
+                accountDevices: accountList,
+                selfPublicKeyHex: snapshot.publicKeyHex
             )
         }
         .receive(on: DispatchQueue.main)
@@ -32,11 +33,19 @@ final class DeviceRepository: ObservableObject {
     static func merge(
         pairedPeers: [String: PairedPeer],
         lanDevices: [LanDevice],
-        accountDevices: [AccountDevice]
+        accountDevices: [AccountDevice],
+        selfPublicKeyHex: String? = nil
     ) -> [MergedDevice] {
         var lanByKey: [String: LanDevice] = [:]
         for lan in lanDevices {
-            lanByKey[lan.publicKeyHex] = lan
+            if let own = selfPublicKeyHex, lan.publicKeyHex == own { continue }
+            if let existing = lanByKey[lan.publicKeyHex] {
+                if preferLan(lan, over: existing) {
+                    lanByKey[lan.publicKeyHex] = lan
+                }
+            } else {
+                lanByKey[lan.publicKeyHex] = lan
+            }
         }
         var accountByKey: [String: AccountDevice] = [:]
         for dev in accountDevices {
@@ -44,7 +53,16 @@ final class DeviceRepository: ObservableObject {
             if dev.isSelf || DesktopOs.isControllerOnly(dev.os) {
                 continue
             }
-            accountByKey[dev.publicKeyHex] = dev
+            if let own = selfPublicKeyHex, dev.publicKeyHex == own {
+                continue
+            }
+            if let existing = accountByKey[dev.publicKeyHex] {
+                if preferAccount(dev, over: existing) {
+                    accountByKey[dev.publicKeyHex] = dev
+                }
+            } else {
+                accountByKey[dev.publicKeyHex] = dev
+            }
         }
 
         let allKeys = Set(pairedPeers.keys)
@@ -55,12 +73,16 @@ final class DeviceRepository: ObservableObject {
         merged.reserveCapacity(allKeys.count)
 
         for keyHex in allKeys {
+            if let own = selfPublicKeyHex, keyHex == own { continue }
             guard let pub = Data(hexString: keyHex), pub.count == 32 else { continue }
             let lan = lanByKey[keyHex]
             let paired = pairedPeers[keyHex]
             let account = accountByKey[keyHex]
 
-            let name = lan?.name ?? account?.name ?? paired?.name ?? "电脑"
+            let candidates = [lan?.name, account?.name, paired?.name]
+            let name = candidates
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "电脑"
             let os: String
             if let lanOs = lan?.os, !lanOs.isEmpty {
                 os = lanOs
@@ -81,8 +103,23 @@ final class DeviceRepository: ObservableObject {
 
         return merged.sorted { lhs, rhs in
             if lhs.isOnline != rhs.isOnline { return lhs.isOnline && !rhs.isOnline }
+            if lhs.isPaired != rhs.isPaired { return lhs.isPaired && !rhs.isPaired }
             if lhs.isLanAvailable != rhs.isLanAvailable { return lhs.isLanAvailable && !rhs.isLanAvailable }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    private static func preferLan(_ lhs: LanDevice, over rhs: LanDevice) -> Bool {
+        let lhsControl = lhs.canRequestDesktop(withInput: true) ? 1 : 0
+        let rhsControl = rhs.canRequestDesktop(withInput: true) ? 1 : 0
+        if lhsControl != rhsControl { return lhsControl > rhsControl }
+        if lhs.desktopVersion != rhs.desktopVersion { return lhs.desktopVersion > rhs.desktopVersion }
+        return lhs.lastSeen > rhs.lastSeen
+    }
+
+    private static func preferAccount(_ lhs: AccountDevice, over rhs: AccountDevice) -> Bool {
+        if lhs.online != rhs.online { return lhs.online && !rhs.online }
+        if lhs.receiving != rhs.receiving { return lhs.receiving && !rhs.receiving }
+        return lhs.lastSeen > rhs.lastSeen
     }
 }

@@ -6,6 +6,22 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXAggregateTarget section */
+		58A39595DB8A9FE05BDD94C2 /* SyncWwmmNetwork */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = 59C836CF5C8FE9D4AB2782C1 /* Build configuration list for PBXAggregateTarget "SyncWwmmNetwork" */;
+			buildPhases = (
+				511C9C522A0C64A389E79ABB /* Sync WwmmNetwork Cloud Config */,
+			);
+			dependencies = (
+			);
+			name = SyncWwmmNetwork;
+			packageProductDependencies = (
+			);
+			productName = SyncWwmmNetwork;
+		};
+/* End PBXAggregateTarget section */
+
 /* Begin PBXBuildFile section */
 		07D80ADC9FAB3D71F6C1D460 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */; };
 		1B1E094CBE085BC97A50D8DB /* HardwareKeyboardMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A4617D22A4AFCBD8B3B2DE7 /* HardwareKeyboardMapper.swift */; };
@@ -65,6 +81,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		2EB03751F0A9AFC8A7B5FF1D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 28C370488E854DD619668742 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 58A39595DB8A9FE05BDD94C2;
+			remoteInfo = SyncWwmmNetwork;
+		};
 		C8C316432296DB928DC5A889 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 28C370488E854DD619668742 /* Project object */;
@@ -79,15 +102,17 @@
 		05F426F7728E95052C3A54AF /* WwmmRemoteTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = WwmmRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		0CFE6A0012B01629960DB947 /* DeviceRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRepository.swift; sourceTree = "<group>"; };
 		11815BE17C045DDA76147739 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = CloudConfig.xcconfig; sourceTree = "<group>"; };
 		184A7DA4A926B2A10ECFE20C /* FoldableTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoldableTests.swift; sourceTree = "<group>"; };
 		1A4617D22A4AFCBD8B3B2DE7 /* HardwareKeyboardMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareKeyboardMapper.swift; sourceTree = "<group>"; };
 		22FD8F943C898168C55B6CC4 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		2E06A5AED00969201CD3D30B /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
-		31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		31F1CDE4BCCEC38291FC630F /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		4343209B5AB69519D8961C4E /* FoldablePosture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoldablePosture.swift; sourceTree = "<group>"; };
 		4887EB49B0126DB8B9DF7930 /* CoreModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreModels.swift; sourceTree = "<group>"; };
 		4971CEA10BD5F2C6DDC44F2D /* NativeCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeCoreBridge.swift; sourceTree = "<group>"; };
 		5544F83909E17F1DC42DBBB9 /* TabletopTrackpadConsole.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabletopTrackpadConsole.swift; sourceTree = "<group>"; };
+		5C52B9DB159C261D96387845 /* LocalCloud.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text; path = LocalCloud.xcconfig.example; sourceTree = "<group>"; };
 		5C96A85AE4BD647370870931 /* NetworkAndRepositoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkAndRepositoryTests.swift; sourceTree = "<group>"; };
 		5F476A5A7C6885C4BD6B9509 /* DeviceIdentityStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentityStore.swift; sourceTree = "<group>"; };
 		6008DF553F35CF31AAC4E069 /* HardwareInputMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareInputMonitor.swift; sourceTree = "<group>"; };
@@ -96,6 +121,7 @@
 		6C27CBDB985C8B8342FC4BC0 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
 		6DC30F4F53F5798F019B93D8 /* LanPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanPairing.swift; sourceTree = "<group>"; };
 		6F45A020AFE2CD0CDE1633B2 /* RemoteViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteViewerView.swift; sourceTree = "<group>"; };
+		78A4A846A91B5D050DDC8F9C /* LocalCloud.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = LocalCloud.xcconfig; sourceTree = "<group>"; };
 		7A2906BD4F1048AA585CD3A4 /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
 		7E296546090073968730BA17 /* PairingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSheet.swift; sourceTree = "<group>"; };
 		7F3D689E266CD24B4B562886 /* WwmmComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WwmmComponents.swift; sourceTree = "<group>"; };
@@ -131,7 +157,7 @@
 		F18949545AF7CA5AD3670854 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		F613F9FA8DFC621BB0265A84 /* FullDesktopKeyboardPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullDesktopKeyboardPanel.swift; sourceTree = "<group>"; };
 		F997431E8CD8687DA280282D /* WwmmTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WwmmTheme.swift; sourceTree = "<group>"; };
-		FFC5B4FD67054D59545CB380 /* WwmmRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = WwmmRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		FFC5B4FD67054D59545CB380 /* WwmmRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WwmmRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -181,6 +207,7 @@
 		3E7CDD140445DA1431564985 = {
 			isa = PBXGroup;
 			children = (
+				4EE89F833339E74A3E691C08 /* Config */,
 				9353AA7D6BA1DED4CAC67959 /* WwmmRemote */,
 				FA5D8D71CBEFDEF224A028FC /* WwmmRemoteTests */,
 				6ECC56F6E2A194C3C59FFBDD /* Frameworks */,
@@ -195,6 +222,16 @@
 				935C3289E531746A9923B2B9 /* WwmmRemoteApp.swift */,
 			);
 			path = App;
+			sourceTree = "<group>";
+		};
+		4EE89F833339E74A3E691C08 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */,
+				78A4A846A91B5D050DDC8F9C /* LocalCloud.xcconfig */,
+				5C52B9DB159C261D96387845 /* LocalCloud.xcconfig.example */,
+			);
+			name = Config;
 			sourceTree = "<group>";
 		};
 		503FA3276741C37177192C71 /* Core */ = {
@@ -323,6 +360,7 @@
 			buildRules = (
 			);
 			dependencies = (
+				8F0985B7F6D208B4F93E717A /* PBXTargetDependency */,
 			);
 			name = WwmmRemote;
 			packageProductDependencies = (
@@ -379,6 +417,7 @@
 			targets = (
 				50991C0D9000BB86024F3A6C /* WwmmRemote */,
 				DF7193CF66814AD7B6814269 /* WwmmRemoteTests */,
+				58A39595DB8A9FE05BDD94C2 /* SyncWwmmNetwork */,
 			);
 		};
 /* End PBXProject section */
@@ -394,6 +433,28 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		511C9C522A0C64A389E79ABB /* Sync WwmmNetwork Cloud Config */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sync WwmmNetwork Cloud Config";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:/Users/eggleader/go/bin:/Users/eggleader/.gemini/antigravity/bin:/Users/eggleader/Library/Application Support/Antigravity/bin:/Users/eggleader/.local/bin:/Users/eggleader/Library/Android/sdk/platform-tools:/opt/homebrew/opt/node@24/bin:/Users/eggleader/.kimi-code/bin:/opt/homebrew/opt/openjdk@21/bin:/Users/eggleader/.local/bin:/Users/eggleader/.antigravity/antigravity/bin:/opt/homebrew/opt/mysql@8.0/bin:/Users/eggleader/.local/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/local/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/appleinternal/bin:/pkg/env/global/bin:/Library/Apple/usr/bin:/Applications/Wireshark.app/Contents/MacOS\"\ncd \"${PROJECT_DIR}/..\"\npython3 scripts/xcode_sync_ios_network.py\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		839AB7E09686B98C286F1176 /* Sources */ = {
@@ -458,9 +519,28 @@
 			target = 50991C0D9000BB86024F3A6C /* WwmmRemote */;
 			targetProxy = C8C316432296DB928DC5A889 /* PBXContainerItemProxy */;
 		};
+		8F0985B7F6D208B4F93E717A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 58A39595DB8A9FE05BDD94C2 /* SyncWwmmNetwork */;
+			targetProxy = 2EB03751F0A9AFC8A7B5FF1D /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		0730E3705B0AA7FC75111663 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		0C82DBBAD3C0EA172621F9C7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
 		1B66E477E3CAB429E81866E1 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -513,7 +593,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 30404;
+				CURRENT_PROJECT_VERSION = 30405;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -533,7 +613,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 3.4.4;
+				MARKETING_VERSION = 3.4.5;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -597,7 +677,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 30404;
+				CURRENT_PROJECT_VERSION = 30405;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -611,7 +691,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 3.4.4;
+				MARKETING_VERSION = 3.4.5;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -624,10 +704,12 @@
 		};
 		BC4EB56E3CC223D0DAE5553F /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = S775KR2VVR;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",
@@ -650,10 +732,12 @@
 		};
 		EDB7CB3522E52B29CA8496C6 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1757C01375AF17BF08A2F5D0 /* CloudConfig.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = S775KR2VVR;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",
@@ -682,6 +766,15 @@
 			buildConfigurations = (
 				EDB7CB3522E52B29CA8496C6 /* Debug */,
 				BC4EB56E3CC223D0DAE5553F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		59C836CF5C8FE9D4AB2782C1 /* Build configuration list for PBXAggregateTarget "SyncWwmmNetwork" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0730E3705B0AA7FC75111663 /* Debug */,
+				0C82DBBAD3C0EA172621F9C7 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
