@@ -9,8 +9,14 @@ constexpr qint64 consoleConnectTimeoutMs = 9000;
 
 bool isTransientConsoleVerifyFailure(const QString &detail)
 {
-    return detail == QStringLiteral("pipe:invalid") || detail == QStringLiteral("pipe:233") ||
-           detail == QStringLiteral("pipe:232") || detail == QStringLiteral("open:87");
+    // 仅放行内核管道关闭、句柄失效与工作进程退出产生的瞬态错误，保留 owner:5 等真实权限拒绝。
+    return detail == QStringLiteral("pipe:invalid") || detail == QStringLiteral("pipe:6") ||
+           detail == QStringLiteral("pipe:109") || detail == QStringLiteral("pipe:232") ||
+           detail == QStringLiteral("pipe:233") || detail == QStringLiteral("owner:6") ||
+           detail == QStringLiteral("owner:109") || detail == QStringLiteral("owner:232") ||
+           detail == QStringLiteral("owner:233") || detail == QStringLiteral("open:87") ||
+           detail == QStringLiteral("image:6") || detail == QStringLiteral("image:31") ||
+           detail == QStringLiteral("image:299");
 }
 }
 
@@ -32,6 +38,14 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
     connect(&socket_, &QLocalSocket::connected, this, [this] {
         QString detail;
         if (!verify_(socket_.socketDescriptor(), &detail)) {
+#ifdef Q_OS_WIN
+            // 系统已解锁回普通桌面时不再记录锁屏校验错误，交由上层销毁锁屏桥接并恢复普通采集。
+            if (currentHostDesktop() == HostDesktop::User) {
+                socket_.abort();
+                if (changed_) changed_();
+                return;
+            }
+#endif
             if (isTransientConsoleVerifyFailure(detail) && started_.elapsed() <= consoleConnectTimeoutMs) {
                 socket_.abort();
                 return;

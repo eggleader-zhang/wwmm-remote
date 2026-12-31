@@ -15,7 +15,7 @@ struct SettingsContentView: View {
     private var palette: WwmmPalette { .resolve(colorScheme) }
 
     private var appVersion: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.5"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.6"
         return "v\(short)"
     }
 

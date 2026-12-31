@@ -48,6 +48,7 @@ class DesktopSession final : public QObject {
 
     State state() const { return state_; }
     void setHostScreenLocked(bool locked);
+    bool inScreenTransition() const;
     static qint64 heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition);
     bool authorizedForLockScreen() const
     {

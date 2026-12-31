@@ -277,10 +277,12 @@ DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::functio
     connect(this, &DesktopSession::displaySwitched, this, [this] {
         retryVideo_.stop();
         awaitFormatBoundary_ = false;
-        if (state_ == Viewing && codec() == VideoCodec::HEVC)
-            firstVideoFrame_.start();
-        else
+        if (state_ == Viewing && codec() == VideoCodec::HEVC) {
+            // 锁屏/解锁过渡期显卡与编码器重建较慢，放宽首帧等待避免误触发连续降级风暴。
+            firstVideoFrame_.start(inScreenTransition() ? 3500 : 900);
+        } else {
             firstVideoFrame_.stop();
+        }
     });
     connect(&firstVideoFrame_, &QTimer::timeout, this, [this] {
         if (state_ == Viewing && !received_)
@@ -1583,6 +1585,12 @@ void DesktopSession::refreshVideo()
         QMetaObject::invokeMethod(network_->link, &VideoLink::requestKeyframe, Qt::QueuedConnection);
 }
 
+bool DesktopSession::inScreenTransition() const
+{
+    return hostScreenLocked_ || signInDisplay_ ||
+           (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
+}
+
 qint64 DesktopSession::heartbeatTimeoutMs(bool interactive, NetworkScope scope, bool screenTransition)
 {
     return interactive && scope == NetworkScope::DirectLinkOnly && !screenTransition ? 4500 : 14000;
@@ -1611,8 +1619,7 @@ void DesktopSession::check()
         }
         return;
     }
-    const bool screenTransition = hostScreenLocked_ || signInDisplay_ ||
-                                  (screenTransition_.isValid() && screenTransition_.elapsed() < screenTransitionMs);
+    const bool screenTransition = inScreenTransition();
     const bool checkDirect = route_.isDirect() && !screenTransition &&
                              (state_ == Viewing || state_ == Sharing);
     if (lastSeen_.elapsed() > (checkDirect ? 3000 : heartbeatTimeoutMs(interactive_, probe_.scope(), screenTransition)))

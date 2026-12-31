@@ -819,7 +819,11 @@ class WinCapture final : public DesktopCapture
             ComPtr<IDXGIResource> resource;
             HRESULT hr;
             if (bitmap) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                // 分段休眠以便解锁切回普通桌面时 20ms 内退出锁屏位图采集线程。
+                for (int i = 0; i < 5 && !state.stopped.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (state.stopped.load(std::memory_order_acquire))
+                    return;
                 const auto active = state.callback(&State::lockScreenActive);
                 if (!active)
                     return;
@@ -936,7 +940,7 @@ class WinCapture final : public DesktopCapture
         state_->cursorUnavailable = {};
         state_->frameRateFallback = {};
         state_->lockScreenActive = {};
-        const bool finished = state_->doneCv.wait_for(lock, std::chrono::milliseconds(150),
+        const bool finished = state_->doneCv.wait_for(lock, std::chrono::milliseconds(1000),
                                                       [&] { return state_->finished; });
         lock.unlock();
         if (finished)
@@ -1423,6 +1427,7 @@ class WinPlayer final : public QObject, public DesktopPlayer
         QSize display;
         ComPtr<IDXGISwapChain1> swap;
         std::optional<quint64> softwareGeneration;
+        std::optional<quint64> hardwareRetriedGeneration;
         for (;;) {
             std::unique_lock lock(mutex_);
             if (stopped_)
@@ -1441,10 +1446,24 @@ class WinPlayer final : public QObject, public DesktopPlayer
                         decode(output, view_, pending, decoderFps, codec, generation);
                         continue;
                     } catch (const Failure &) {
+                        swap.Reset();
+                        // 解锁切屏瞬间可能引发瞬态 DXGI/D3D11 波动，同代先重建设备重试一次硬解再回退软解。
+                        if (hardwareRetriedGeneration != generation) {
+                            hardwareRetriedGeneration = generation;
+                            if (!gpu || FAILED(gpu->device->GetDeviceRemovedReason())) {
+                                try {
+                                    gpu.emplace(false);
+                                } catch (const Failure &error) {
+                                    gpu.reset();
+                                    gpuError = error.text;
+                                }
+                            }
+                            if (gpu)
+                                continue;
+                        }
                         if (!canUseSoftware)
                             throw;
                         softwareGeneration = generation;
-                        swap.Reset();
                     }
                 } else if (!canUseSoftware) {
                     throw Failure{gpuError};

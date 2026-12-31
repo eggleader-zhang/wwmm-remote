@@ -59,6 +59,18 @@ bool isPrivilegedSystemOwner(PSID owner)
     return owner != nullptr && (IsWellKnownSid(owner, WinLocalSystemSid) ||
                                 IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
 }
+
+bool userDesktopAcceptsInput()
+{
+    // 双重校验当前线程桌面处于输入态且当前活动输入桌面不是 Winlogon，避免锁屏时误判。
+    BOOL current = FALSE;
+    DWORD bytes = 0;
+    if (!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO,
+                                   &current, sizeof(current), &bytes) || !current)
+        return false;
+    const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS), CloseDesktop);
+    return input && !isWinlogonDesktop(input.get());
+}
 }
 
 WindowsSessionState sessionState(DWORD id)
@@ -77,14 +89,12 @@ HostDesktop currentHostDesktop()
     DWORD id = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &id))
         return HostDesktop::Wait;
-    auto route = hostDesktop(sessionState(id));
-    if (route == HostDesktop::Wait && id == WTSGetActiveConsoleSessionId()) {
-        BOOL current = FALSE;
-        DWORD bytes = 0;
-        if (GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO,
-                                      &current, sizeof(current), &bytes) && current)
-            return HostDesktop::User;
-    }
+    const auto state = sessionState(id);
+    const auto route = hostDesktop(state);
+    // Windows 10/11 解锁后 WTS 状态常滞后于实际桌面切换，此时以输入桌面双重校验为准。
+    if ((route == HostDesktop::Wait || state == WindowsSessionState::Locked) &&
+        id == WTSGetActiveConsoleSessionId() && userDesktopAcceptsInput())
+        return HostDesktop::User;
     return route;
 }
 
@@ -175,6 +185,9 @@ bool authenticConsoleWorker(qintptr pipe, QString *detail)
     };
     // 优先读取管道所有者，普通用户可能无权读取系统服务进程的所有者。
     DWORD result = queryOwner(pipeHandle);
+    if (result == ERROR_PIPE_NOT_CONNECTED || result == ERROR_NO_DATA ||
+        result == ERROR_BROKEN_PIPE || result == ERROR_INVALID_HANDLE)
+        return fail(QStringLiteral("pipe:%1").arg(result));
     if (result != ERROR_SUCCESS) {
         const ProcessHandle ownerProcess(OpenProcess(READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),
                                          CloseHandle);

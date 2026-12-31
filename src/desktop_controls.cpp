@@ -1048,6 +1048,14 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
         const bool windowsTaskView = session_.supportsRttProbe() && localOS() == DesktopOS::windows &&
                                      session_.peerOS() == DesktopOS::macOS;
         if (!applyRemoteInput(*input_, *inputSink_, event, windowsTaskView)) {
+#ifdef Q_OS_WIN
+            // 输入失败瞬间若已切往锁屏/安全桌面，改为触发拓扑切换而非直接终止会话。
+            if (QGuiApplication::platformName() != QStringLiteral("offscreen") &&
+                currentHostDesktop() != HostDesktop::User) {
+                topology_.start();
+                return;
+            }
+#endif
             session_.stop(tr("系统未能执行远程输入。请确认输入权限并返回普通桌面后重试。"));
             return;
         }
@@ -1161,7 +1169,9 @@ void DesktopControls::checkPresentation(qint64 stalledMs)
     if (exposed && !occluded && !count && outstanding) {
         session_.refreshVideo();
         if (session_.frameRate() > videoFps || session_.codecProtocol()) {
-            const int timeout = awaitingPicture && session_.codec() == VideoCodec::HEVC ? 900 : 6500;
+            const int timeout = awaitingPicture && session_.codec() == VideoCodec::HEVC
+                ? (session_.inScreenTransition() ? 3500 : 900)
+                : 6500;
             if (!gate->presentationStall.isValid())
                 gate->presentationStall.start();
             else if (stalledMs > timeout) {
@@ -1782,23 +1792,34 @@ void DesktopControls::updateHostDisplays()
             retainHeadless_ = virtualDisplayMode() == VirtualDisplayMode::AutoWhenEmpty;
             if (!startVirtualDisplay()) return session_.stop(virtualDisplayError_);
         }
-        if (!console_->error().isEmpty()) return session_.stop(console_->error());
-        QSize dimensions = console_->size();
-        if (dimensions.isEmpty()) {
-            const auto &displays = session_.displays();
-            const auto previous = std::find_if(displays.cbegin(), displays.cend(), [](const auto &screen) {
-                return screen.id == lockDisplayId && !screen.pixels.isEmpty();
-            });
-            dimensions = previous == displays.cend() ? QSize(1920, 1080) : previous->pixels;
+        if (!console_->error().isEmpty()) {
+            // 管道报错前若系统已解锁回到普通桌面，跳过报错并平滑恢复普通采集。
+            if (currentHostDesktop() != HostDesktop::User)
+                return session_.stop(console_->error());
+            console_.reset();
+            session_.setHostScreenLocked(false);
+            captureFailures_ = 0;
+            captureError_.reset();
         } else {
-            virtualDisplayWait_.stop();
+            QSize dimensions = console_->size();
+            if (dimensions.isEmpty()) {
+                const auto &displays = session_.displays();
+                const auto previous = std::find_if(displays.cbegin(), displays.cend(), [](const auto &screen) {
+                    return screen.id == lockDisplayId && !screen.pixels.isEmpty();
+                });
+                dimensions = previous == displays.cend() ? QSize(1920, 1080) : previous->pixels;
+            } else {
+                virtualDisplayWait_.stop();
+            }
+            session_.updateHostDisplays({{lockDisplayId, tr("Windows 锁屏"), dimensions, true, {}, DisplayOutput::SignIn}});
+            return;
         }
-        session_.updateHostDisplays({{lockDisplayId, tr("Windows 锁屏"), dimensions, true, {}, DisplayOutput::SignIn}});
-        return;
     }
     if (console_) {
         console_.reset();
         session_.setHostScreenLocked(false);
+        captureFailures_ = 0;
+        captureError_.reset();
     }
     auto available = desktopDisplays();
     if (GetSystemMetrics(SM_REMOTESESSION)) {

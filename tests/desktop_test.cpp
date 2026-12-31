@@ -415,6 +415,7 @@ struct DesktopTransportTest final : VideoLink {
     }
 
     static TrustedChannel *control(const DesktopSession &s) { return s.control_; }
+    static int firstVideoFrameInterval(const DesktopSession &s) { return s.firstVideoFrame_.interval(); }
     static bool stillFrameActive(const DesktopSession &s) { return s.stillFrame_.isActive(); }
     static bool displayReady(const DesktopSession &s) { return s.displayReady_; }
     static bool macKeyboardProtocol(const DesktopSession &s) { return s.macKeyboardProtocol_; }
@@ -1166,6 +1167,9 @@ class DesktopTest final : public QObject
         QTRY_COMPARE(viewer.session.displayId(), selected);
         QVERIFY(!DesktopTransportTest::signInDisplay(viewer.session));
         QVERIFY(viewerTransition.isValid());
+        QVERIFY(viewer.session.inScreenTransition());
+        QVERIFY(DesktopTransportTest::firstVideoFrameInterval(viewer.session) == 3500 ||
+                viewer.session.codec() != VideoCodec::HEVC);
         QVERIFY(std::any_of(controlFrames.cbegin(), controlFrames.cend(), [](const auto &args) {
             return args.first().toByteArray() == "K";
         }));
@@ -1307,9 +1311,14 @@ class DesktopTest final : public QObject
     {
         QTest::addColumn<QString>("detail");
         QTest::newRow("invalid-pipe") << QStringLiteral("pipe:invalid");
+        QTest::newRow("invalid-handle") << QStringLiteral("pipe:6");
+        QTest::newRow("broken-pipe") << QStringLiteral("pipe:109");
         QTest::newRow("not-connected") << QStringLiteral("pipe:233");
         QTest::newRow("no-data") << QStringLiteral("pipe:232");
+        QTest::newRow("owner-no-data") << QStringLiteral("owner:232");
+        QTest::newRow("owner-not-connected") << QStringLiteral("owner:233");
         QTest::newRow("worker-exited") << QStringLiteral("open:87");
+        QTest::newRow("image-partial-copy") << QStringLiteral("image:299");
     }
 
     void windowsConsolePipeRetriesTransientVerifyErrors()
