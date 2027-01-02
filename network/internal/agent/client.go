@@ -43,10 +43,12 @@ type Client struct {
 	commands                   chan Command
 	signals                    chan signal
 	results                    chan result
-	ws                         *websocket.Conn
-	wsCancel                   context.CancelFunc
-	current                    atomic.Pointer[call]
-	seen                       map[string]time.Time
+	ws       *websocket.Conn
+	wsCancel context.CancelFunc
+	current  atomic.Pointer[call]
+	callsMu  sync.RWMutex
+	calls    map[string]*call
+	seen     map[string]time.Time
 	pendingPresence            []string
 	presenceAt                 time.Time
 	retry, heartbeat, lastSeen time.Time
@@ -109,6 +111,7 @@ func New(h IO) *Client {
 		commands:      make(chan Command, 64),
 		signals:       make(chan signal, 64),
 		results:       make(chan result, 32),
+		calls:         map[string]*call{},
 		seen:          map[string]time.Time{},
 		accountPeers:  map[string][]byte{},
 	}
@@ -143,8 +146,107 @@ func (a *Client) Submit(c Command) bool {
 		return false
 	}
 }
+func (a *Client) syncCurrentLocked() {
+	var picked *call
+	for _, c := range a.calls {
+		if c.host || c.invite.Kind == "pair" {
+			picked = c
+			break
+		}
+		if picked == nil {
+			picked = c
+		}
+	}
+	a.current.Store(picked)
+}
+func (a *Client) addCall(c *call) {
+	a.callsMu.Lock()
+	if a.calls == nil {
+		a.calls = map[string]*call{}
+	}
+	a.calls[c.invite.SID] = c
+	a.syncCurrentLocked()
+	a.callsMu.Unlock()
+}
+func (a *Client) getCall(sid string) *call {
+	a.callsMu.RLock()
+	c := a.calls[sid]
+	a.callsMu.RUnlock()
+	return c
+}
+func (a *Client) hasCall(c *call) bool {
+	if c == nil {
+		return false
+	}
+	a.callsMu.RLock()
+	ok := a.calls[c.invite.SID] == c
+	a.callsMu.RUnlock()
+	return ok
+}
+func (a *Client) removeCall(sid string) *call {
+	a.callsMu.Lock()
+	c := a.calls[sid]
+	if c != nil {
+		delete(a.calls, sid)
+		a.syncCurrentLocked()
+	}
+	a.callsMu.Unlock()
+	return c
+}
+func (a *Client) callSnapshot() []*call {
+	a.callsMu.RLock()
+	list := make([]*call, 0, len(a.calls))
+	for _, c := range a.calls {
+		list = append(list, c)
+	}
+	a.callsMu.RUnlock()
+	return list
+}
+func (a *Client) hostOrPairCall() *call {
+	a.callsMu.RLock()
+	defer a.callsMu.RUnlock()
+	for _, c := range a.calls {
+		if c.host || c.invite.Kind == "pair" {
+			return c
+		}
+	}
+	return nil
+}
+func (a *Client) hasPairCall() bool {
+	a.callsMu.RLock()
+	defer a.callsMu.RUnlock()
+	for _, c := range a.calls {
+		if c.invite.Kind == "pair" {
+			return true
+		}
+	}
+	return false
+}
+func (a *Client) hasNegotiatingCall() bool {
+	a.callsMu.RLock()
+	defer a.callsMu.RUnlock()
+	for _, c := range a.calls {
+		if !c.active {
+			return true
+		}
+	}
+	return false
+}
+func (a *Client) hasOutboundPeer(id string) bool {
+	a.callsMu.RLock()
+	defer a.callsMu.RUnlock()
+	for _, c := range a.calls {
+		if !c.host && c.other == id {
+			return true
+		}
+	}
+	return false
+}
 func (a *Client) Write(sid string, k byte, data []byte) {
-	if c := a.current.Load(); c != nil && c.invite.SID == sid && k >= p.Control && k <= p.Media {
+	if k < p.Control || k > p.Media {
+		return
+	}
+	if c := a.getCall(sid); c != nil {
 		c.enqueue(k, data)
 	}
 }
@@ -153,7 +255,7 @@ func (a *Client) Run(ctx context.Context) {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	defer func() {
-		if c := a.current.Load(); c != nil {
+		for _, c := range a.callSnapshot() {
 			c.cancel()
 		}
 		if a.wsCancel != nil {
@@ -186,7 +288,7 @@ func (a *Client) Run(ctx context.Context) {
 			a.lastSeen = time.Now()
 			a.handle(s.Envelope)
 		case ev := <-a.results:
-			if a.current.Load() == ev.c {
+			if a.hasCall(ev.c) {
 				a.result(ev)
 			}
 		case now := <-tick.C:
@@ -198,15 +300,17 @@ func (a *Client) tick(now time.Time) {
 	if a.pendingInvite != nil && !now.Before(a.pendingInviteDeadline) {
 		a.rejectPending("")
 	}
-	if c := a.current.Load(); c != nil && !c.lostAt.IsZero() {
-		if now.After(c.lostAt) {
-			a.finish("transport", true)
-		}
-	} else if c != nil && !c.active {
-		if now.After(c.deadline) {
-			a.finish("timeout", true)
-		} else if !c.host && c.trying && !c.committed && now.After(c.directUntil) {
-			a.commit(c, false)
+	for _, c := range a.callSnapshot() {
+		if !c.lostAt.IsZero() {
+			if now.After(c.lostAt) {
+				a.finishCall(c, "transport", true)
+			}
+		} else if !c.active {
+			if now.After(c.deadline) {
+				a.finishCall(c, "timeout", true)
+			} else if !c.host && c.trying && !c.committed && now.After(c.directUntil) {
+				a.commit(c, false)
+			}
 		}
 	}
 	if a.ws == nil {
@@ -303,8 +407,10 @@ func (a *Client) command(m Command) {
 		a.config.PublicPort = cleanPort(m.PublicPort)
 		a.config.LocalPort = cleanPort(m.LocalPort)
 		a.config.PublicHost = cleanPublicHost(m.PublicHost)
-		if c := a.current.Load(); c != nil && (c.host && !m.Receive || c.invite.Kind != "pair" && !bytes.Equal(checkPeers[c.other], c.key)) {
-			a.finish("revoked", true)
+		for _, c := range a.callSnapshot() {
+			if c.host && !m.Receive || c.invite.Kind != "pair" && !bytes.Equal(checkPeers[c.other], c.key) {
+				a.finishCall(c, "revoked", true)
+			}
 		}
 		if a.ws != nil {
 			a.policy()
@@ -321,7 +427,7 @@ func (a *Client) command(m Command) {
 	case "dial":
 		a.dial(m)
 	case "allow":
-		if a.current.Load() == nil && a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
+		if a.hostOrPairCall() == nil && a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
 			inv := *a.pendingInvite
 			// 等待期间接收策略或账号设备目录可能已更新。
 			if !a.canReceive(inv) || !time.Now().Before(a.pendingInviteDeadline) {
@@ -331,15 +437,15 @@ func (a *Client) command(m Command) {
 			a.clearPending()
 			a.newCall(inv, true, inv.From, inv.Key)
 		}
-		if c := a.current.Load(); c != nil && c.host && c.invite.SID == m.SID && c.ready.Op == "" {
+		if c := a.getCall(m.SID); c != nil && c.host && c.ready.Op == "" {
 			a.answer(c)
 		}
 	case "deny":
 		reason := cleanSignalText(m.Reason)
 		if a.pendingInvite != nil && a.pendingInvite.SID == m.SID {
 			a.rejectPending(reason)
-		} else if c := a.current.Load(); c != nil && c.host && c.invite.SID == m.SID && c.ready.Op == "" {
-			a.current.Store(nil)
+		} else if c := a.getCall(m.SID); c != nil && c.host && c.ready.Op == "" {
+			a.removeCall(c.invite.SID)
 			a.deny(c.invite, reason)
 			a.endCall(c, "closed", "")
 		}
@@ -348,14 +454,14 @@ func (a *Client) command(m Command) {
 			a.rejectPending("")
 			return
 		}
-		if c := a.current.Load(); c != nil && c.invite.SID == m.SID {
+		if c := a.getCall(m.SID); c != nil {
 			reason := "closed"
 			if m.TransportLost {
 				reason = "transport"
 			} else if m.Reason == "preempted" {
 				reason = "preempted"
 			}
-			a.finish(reason, true)
+			a.finishCall(c, reason, true)
 		}
 	case "token.update":
 		a.updateToken(m.AccessToken)
@@ -448,9 +554,7 @@ func (a *Client) closeWS() {
 // shutdown 处理显式 disconnect 命令：结束呼叫、关闭连接并回到空闲态，可重复调用。
 func (a *Client) shutdown() {
 	a.rejectPending("")
-	if a.current.Load() != nil {
-		a.finish("closed", true)
-	}
+	a.finishAll("closed", true)
 	a.closeWS()
 	a.stateMu.Lock()
 	a.config = Command{}
@@ -635,8 +739,10 @@ func (a *Client) connect() {
 func (a *Client) disconnect(err error) {
 	a.clearPending()
 	a.closeWS()
-	if c := a.current.Load(); c != nil && !c.active {
-		a.finish("offline", false)
+	for _, c := range a.callSnapshot() {
+		if !c.active {
+			a.finishCall(c, "offline", false)
+		}
 	}
 	code := "offline"
 	var unknown x509.UnknownAuthorityError
@@ -730,7 +836,7 @@ func (a *Client) handle(e p.Envelope) {
 		return
 	case "revoked":
 		a.clearPending()
-		a.finish("revoked", false)
+		a.finishAll("revoked", false)
 		a.io.Notify(Event{Op: "error", Message: "revoked"})
 		return
 	case "unavailable", "reserved", "withdrawn":
@@ -738,9 +844,9 @@ func (a *Client) handle(e p.Envelope) {
 			a.clearPending()
 			return
 		}
-		if c := a.current.Load(); c != nil && c.invite.SID == m.SID {
+		if c := a.getCall(m.SID); c != nil {
 			if m.Op == "withdrawn" || m.Op == "unavailable" {
-				a.finish(m.Op, false)
+				a.finishCall(c, m.Op, false)
 			} else if c.host && c.ready.Op != "" && c.tickets == nil {
 				c.tickets = e.Tickets
 				a.prepare(c)
@@ -755,8 +861,8 @@ func (a *Client) handle(e p.Envelope) {
 		a.incoming(m)
 		return
 	}
-	c := a.current.Load()
-	if c == nil || c.invite.SID != m.SID || m.From != c.other || m.Kind != c.invite.Kind {
+	c := a.getCall(m.SID)
+	if c == nil || m.From != c.other || m.Kind != c.invite.Kind {
 		return
 	}
 	// 配对发起端在收到 ready 前还没有对方公钥，此时仅准许取消原来的请求。
@@ -765,20 +871,20 @@ func (a *Client) handle(e p.Envelope) {
 		return
 	}
 	if len(c.key) > 0 && !bytes.Equal(c.key, m.Key) {
-		a.finish("identity", true)
+		a.finishCall(c, "identity", true)
 		return
 	}
 	switch m.Op {
 	case "stop", "deny":
 		switch {
 		case m.Body == "busy":
-			a.finish("busy", false)
+			a.finishCall(c, "busy", false)
 		case strings.HasPrefix(m.Body, "busy:"):
-			a.finishWithHolder("busy", cleanSignalText(strings.TrimPrefix(m.Body, "busy:")), false)
+			a.finishCallWithHolder(c, "busy", cleanSignalText(strings.TrimPrefix(m.Body, "busy:")), false)
 		case m.Body == "preempted", m.Body == "transport":
-			a.finish(m.Body, false)
+			a.finishCall(c, m.Body, false)
 		default:
-			a.finish("closed", false)
+			a.finishCall(c, "closed", false)
 		}
 	case "ready":
 		if c.host || c.ready.Op != "" || m.Body != c.invite.Hash() || m.Gen != 1 {
@@ -792,18 +898,26 @@ func (a *Client) handle(e p.Envelope) {
 		a.negotiate(c, m)
 	}
 }
-func (a *Client) finish(reason string, notify bool) {
-	a.finishWithHolder(reason, "", notify)
+func (a *Client) finishCall(c *call, reason string, notify bool) {
+	a.finishCallWithHolder(c, reason, "", notify)
 }
-func (a *Client) finishWithHolder(reason, holder string, notify bool) {
-	c := a.current.Swap(nil)
+func (a *Client) finishCallWithHolder(c *call, reason, holder string, notify bool) {
 	if c == nil {
 		return
 	}
-	if notify {
-		a.send(c.message("stop", reason))
+	removed := a.removeCall(c.invite.SID)
+	if removed == nil {
+		return
 	}
-	a.endCall(c, reason, holder)
+	if notify {
+		a.send(removed.message("stop", reason))
+	}
+	a.endCall(removed, reason, holder)
+}
+func (a *Client) finishAll(reason string, notify bool) {
+	for _, c := range a.callSnapshot() {
+		a.finishCall(c, reason, notify)
+	}
 }
 func (a *Client) endCall(c *call, reason, holder string) {
 	c.cancel()
@@ -815,7 +929,17 @@ func (a *Client) endCall(c *call, reason, holder string) {
 }
 func (a *Client) dial(m Command) {
 	fail := func() { a.io.Notify(Event{Op: "ended", SID: m.SID, Message: "unavailable"}) }
-	if a.current.Load() != nil || a.ws == nil || !p.ValidID(m.ID) || m.ID == a.config.ID || !p.ValidSID(m.SID) || !p.ValidKind(m.Kind) {
+	if a.ws == nil || !p.ValidID(m.ID) || m.ID == a.config.ID || !p.ValidSID(m.SID) || !p.ValidKind(m.Kind) ||
+		a.getCall(m.SID) != nil || a.hasPairCall() || a.hasNegotiatingCall() {
+		fail()
+		return
+	}
+	if m.Kind == "pair" {
+		if len(a.callSnapshot()) > 0 {
+			fail()
+			return
+		}
+	} else if a.hasOutboundPeer(m.ID) {
 		fail()
 		return
 	}
@@ -884,8 +1008,13 @@ func (a *Client) incoming(m p.Message) {
 		return
 	}
 	force := m.Body == "force"
-	if c := a.current.Load(); c != nil {
-		if c.invite.Kind == "pair" || m.Kind == "pair" {
+	existing := a.hostOrPairCall()
+	if m.Kind == "pair" && (existing != nil || len(a.callSnapshot()) > 0) {
+		a.deny(m, "")
+		return
+	}
+	if existing != nil {
+		if existing.invite.Kind == "pair" || m.Kind == "pair" {
 			a.deny(m, "")
 			return
 		}
@@ -902,6 +1031,10 @@ func (a *Client) incoming(m p.Message) {
 		a.pendingInvite = &m
 		a.pendingInviteDeadline = time.Now().Add(pendingInviteTimeout)
 	} else {
+		if a.hasNegotiatingCall() {
+			a.deny(m, "")
+			return
+		}
 		a.newCall(m, true, m.From, m.Key)
 	}
 	a.io.Notify(Event{Op: "invite", SID: m.SID, ID: m.From, Kind: m.Kind, Host: true, Key: m.Key, Platform: m.Platform, Force: force})
@@ -910,7 +1043,7 @@ func (a *Client) answer(c *call) {
 	m := c.message("ready", c.invite.Hash())
 	m.Direct = c.invite.Direct && !a.config.Relay
 	if a.sign(&m) != nil || !a.write(m) {
-		a.finish("offline", false)
+		a.finishCall(c, "offline", false)
 		return
 	}
 	c.ready = m

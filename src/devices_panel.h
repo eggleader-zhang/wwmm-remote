@@ -20,11 +20,13 @@ class QMenuBar;
 class QProgressBar;
 class QPushButton;
 class QResizeEvent;
+class QVBoxLayout;
 
 namespace wwmm
 {
 QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMenuBar = nullptr);
 void showAboutDialog(QWidget *parent);
+class DesktopControls;
 class DesktopSession;
 class InternetAccess;
 class DeviceList;
@@ -35,13 +37,19 @@ class DevicesPanel final : public QWidget
     Q_OBJECT
   public:
     DevicesPanel(LanProbe &, Discovery &, Pairing &, DeviceStore &, QWidget *parent = nullptr);
+    ~DevicesPanel() override;
     DesktopSession &desktopSession() const { return *desktop_; }
+    QList<DesktopSession *> activeViewerSessions() const;
+    bool allSessionsIdle() const;
     QMenu *settingsMenu() const { return settingsMenu_; }
     QMenu *aboutMenu() const { return aboutMenu_; }
     void openLastDevice();
     // 打开独立设置中心并切换到指定分类；重复调用复用同一窗口。
     void openSettingsCenter(SettingsSection section = SettingsSection::General);
     void openDiagnosticsWindow();
+
+  signals:
+    void sessionsChanged();
 
   protected:
     void changeEvent(QEvent *event) override;
@@ -51,6 +59,10 @@ class DevicesPanel final : public QWidget
 
   private:
     friend class SettingsDialog;
+    struct ViewerSlot {
+        QPointer<DesktopSession> session;
+        QPointer<DesktopControls> controls;
+    };
     void refreshTheme();
     void refreshList();
     void updateActions();
@@ -61,6 +73,11 @@ class DevicesPanel final : public QWidget
     void openEditEndpointDialog();
     std::optional<Endpoint> reachableEndpoint(const QByteArray &key) const;
     bool canStartConnection() const;
+    DesktopSession *sessionForPeer(const QByteArray &key) const;
+    DesktopControls *controlsForSession(const DesktopSession *session) const;
+    DesktopSession *acquireOutboundSession();
+    void cleanupExtraViewer(DesktopSession *session);
+    void stopExtraViewers(const QString &reason = {}, bool interrupt = false);
     void connectSelectedDevice(bool explicitRequest = false);
     void requestDesktop(bool control, bool force = false, const QByteArray &explicitKey = {});
     void promptForceTakeover(const QByteArray &key, const QString &peerName, const QString &holder, bool control);
@@ -76,6 +93,8 @@ class DevicesPanel final : public QWidget
     Pairing &pairing_;
     DeviceStore &store_;
     DesktopSession *desktop_;
+    DesktopControls *controls_ = nullptr;
+    QList<ViewerSlot> extraViewers_;
     InternetAccess *internet_;
     QMenu *settingsMenu_, *aboutMenu_;
     QMenu *pairMenu_ = nullptr;
@@ -84,6 +103,7 @@ class DevicesPanel final : public QWidget
     std::optional<bool> darkTheme_;
     QWidget *toolbar_ = nullptr;
     QHBoxLayout *headerLayout_ = nullptr;
+    QVBoxLayout *sessionsLayout_ = nullptr;
     QLabel *empty_, *issue_, *localCode_, *pairCodeDetails_, *status_, *sourceBadge_;
     QLineEdit *code_;
     QComboBox *localEndpoints_;
@@ -92,6 +112,7 @@ class DevicesPanel final : public QWidget
     QPushButton *pairMenuButton_, *settingsMenuButton_, *copyCode_, *copyEndpoint_, *pair_, *closePairCode_;
     AccountButton *accountButton_ = nullptr;
     QAction *view_, *control_, *directAccess_, *editEndpoint_, *repair_, *forget_, *autoConnect_;
+    QAction *macKeysAction_ = nullptr;
     QAction *manualPairAction_ = nullptr, *offerAction_ = nullptr;
     QPointer<QDialog> manualPairDialog_;
     QPointer<SettingsDialog> settingsDialog_;

@@ -43,7 +43,7 @@ class DesktopSession final : public QObject {
 
     DesktopSession(LanProbe &probe, DeviceStore &store, std::function<bool(QString &)> allowInput,
                    QObject *parent = nullptr, std::function<VideoCodecCapabilities()> probeCodecs = localVideoCapabilities,
-                   DesktopOS platform = localOS());
+                   DesktopOS platform = localOS(), bool acceptInbound = true);
     ~DesktopSession() override;
 
     State state() const { return state_; }

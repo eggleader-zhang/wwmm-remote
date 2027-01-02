@@ -5,6 +5,7 @@
 #include <QString>
 #include <QUrl>
 #include <compare>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -51,6 +52,8 @@ public:
     DesktopUpdate(QMenu &menu, QWidget &window, QObject *parent, std::optional<TestConfig> test = std::nullopt);
     ~DesktopUpdate() override;
     void watch(DesktopSession &session);
+    void setExtraIdleCheck(std::function<bool()> check);
+    void checkIdle();
 
 public slots:
     void checkForUpdates();
@@ -88,6 +91,7 @@ private:
     QByteArray response_;
     RemoteRelease release_;
     QPointer<DesktopSession> session_;
+    std::function<bool()> extraIdleCheck_;
     QPointer<ProgressDialog> progress_;
     std::unique_ptr<QTemporaryDir> stage_;
     std::unique_ptr<Download> download_;

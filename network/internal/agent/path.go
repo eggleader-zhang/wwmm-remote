@@ -40,7 +40,7 @@ func (a *Client) newCall(invite p.Message, host bool, other string, key []byte) 
 	c.outgoing[p.Control] = make(chan []byte, 64)
 	c.outgoing[p.Media] = make(chan []byte, 256)
 	c.outgoing[p.Data] = make(chan []byte, 32)
-	a.current.Store(c)
+	a.addCall(c)
 }
 func (c *call) message(op, body string) p.Message {
 	return p.Message{Op: op, Body: body, To: c.other, Peer: c.key, Kind: c.invite.Kind, SID: c.invite.SID, Gen: 1}
@@ -103,7 +103,7 @@ func (c *call) failed(k byte) {
 }
 func (a *Client) prepare(c *call) {
 	if len(c.tickets) != 3 && !(c.invite.Kind == "pair" && len(c.tickets) == 1) {
-		a.finish("identity", true)
+		a.finishCall(c, "identity", true)
 		return
 	}
 	c.trying = c.invite.Direct && c.ready.Direct && c.invite.Kind != "pair" && !a.config.Relay
@@ -139,14 +139,14 @@ func (a *Client) commit(c *call, direct bool) {
 		}
 	}
 	if a.sign(&m) != nil {
-		a.finish("identity", true)
+		a.finishCall(c, "identity", true)
 		return
 	}
 	c.committed = true
 	c.commit = m
 	c.deadline = time.Now().Add(7 * time.Second)
 	if !a.write(m) {
-		a.finish("offline", false)
+		a.finishCall(c, "offline", false)
 	}
 }
 func (a *Client) negotiate(c *call, m p.Message) {
@@ -159,7 +159,7 @@ func (a *Client) negotiate(c *call, m p.Message) {
 			return
 		}
 		if !validDescription(m.Body, a.allowLocal) {
-			a.finish("identity", true)
+			a.finishCall(c, "identity", true)
 			return
 		}
 		if c.host {

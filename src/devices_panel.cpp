@@ -59,6 +59,7 @@
 #include <array>
 #include <functional>
 #include <utility>
+#include <utility>
 
 namespace wwmm
 {
@@ -1292,6 +1293,11 @@ QWidget *createDevicesPage(LanProbe &probe, DeviceStore &store, QMenuBar *appMen
         auto *pairing = new Pairing(probe, store, name);
         auto *panel = new DevicesPanel(probe, *discovery, *pairing, store, page);
         tray->watch(panel->desktopSession());
+        if (auto *updater = tray->updater()) {
+            QPointer<DevicesPanel> panelGuard(panel);
+            updater->setExtraIdleCheck([panelGuard] { return !panelGuard || panelGuard->allSessionsIdle(); });
+            QObject::connect(panel, &DevicesPanel::sessionsChanged, updater, &DesktopUpdate::checkIdle);
+        }
         discovery->setParent(panel);
         pairing->setParent(panel);
         layout->addWidget(panel);
@@ -1508,10 +1514,14 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     macKeys->setToolTip(tr("Windows 控制 Mac 时，Alt 对应 ⌘，Win 对应 ⌥。Ctrl+Alt+Shift+F12 释放键盘。"));
     static constexpr auto preference = "keyboard/autoMapMacKeys";
     macKeys->setChecked(preferences.value(preference, true).toBool());
+    macKeysAction_ = macKeys;
     desktop_->setAutoMacKeys(macKeys->isChecked());
     connect(macKeys, &QAction::toggled, this, [this](bool enabled) {
         QSettings().setValue(preference, enabled);
         desktop_->setAutoMacKeys(enabled);
+        for (const auto &slot : extraViewers_)
+            if (slot.session)
+                slot.session->setAutoMacKeys(enabled);
     });
 #else
     QAction *macKeys = nullptr;
@@ -1520,14 +1530,18 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     content->setContentsMargins(12, 10, 12, 12);
     content->setSpacing(8);
     layout->addLayout(content, 1);
-    auto *controls = new DesktopControls(*desktop_, discovery, settingsMenu_, this, macKeys);
+    sessionsLayout_ = new QVBoxLayout;
+    sessionsLayout_->setContentsMargins(0, 0, 0, 0);
+    sessionsLayout_->setSpacing(6);
+    controls_ = new DesktopControls(*desktop_, discovery, settingsMenu_, this, macKeys);
     // 访问密码回调固定以控制中心自身作为父窗口，确保模态弹窗生命周期随面板管理。
-    controls->setAccessPasswordPrompt(
+    controls_->setAccessPasswordPrompt(
         [this](const QByteArray &peerKey, const QString &peerName, const QString &mode,
                bool retryAfterError, QWidget *) {
             return promptAccountAccessPassword(peerKey, peerName, mode, retryAfterError, this);
         });
-    content->addWidget(controls);
+    sessionsLayout_->addWidget(controls_);
+    content->addLayout(sessionsLayout_);
     settingsMenu_->addSeparator()->setMenuRole(QAction::NoRole);
     auto *permissions = addMenuAction(settingsMenu_, tr("权限检查…"));
     permissions->setObjectName("openPermissions");
@@ -1769,7 +1783,7 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     connect(desktop_, &DesktopSession::localUnreachable, this, [this](const QByteArray &key, bool control, bool force) {
         // 局域网超时后统一交给 InternetAccess 判断旧公网绑定或账号设备路径。
         if (!asleep_ && canStartConnection())
-            internet_->dial(key, control, false, force);
+            internet_->dial(*desktop_, key, control, false, force);
     });
     connect(&probe, &LanProbe::scopeChanged, this, schedule);
     connect(&probe, &LanProbe::networkRefreshed, this, schedule);
@@ -1930,11 +1944,15 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
         }
         updateActions();
         updateOffer();
+        emit sessionsChanged();
     });
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { stopExtraViewers(); });
     watchDesktopPower(this, [this](bool awake) {
         asleep_ = !awake;
         autoDial_.stop();
-        desktop_->interrupt(tr("电脑已休眠，本次桌面授权已结束。"));
+        const auto sleepReason = tr("电脑已休眠，本次桌面授权已结束。");
+        desktop_->interrupt(sleepReason);
+        stopExtraViewers(sleepReason, true);
         if (awake) {
             probe_.refresh();
             discovery_.restart();
@@ -1945,6 +1963,169 @@ DevicesPanel::DevicesPanel(LanProbe &probe, Discovery &discovery, Pairing &pairi
     refreshList();
     updateLocalEndpoints();
     updateOffer();
+}
+
+DevicesPanel::~DevicesPanel()
+{
+    // 先销毁共享菜单动作的附加主控会话，再由 Qt 析构主 DesktopControls 及其 QAction。
+    const auto oldSlots = std::exchange(extraViewers_, {});
+    for (const auto &slot : oldSlots) {
+        if (slot.session)
+            slot.session->stop();
+        delete slot.controls.data();
+        delete slot.session.data();
+    }
+}
+
+QList<DesktopSession *> DevicesPanel::activeViewerSessions() const
+{
+    QList<DesktopSession *> result;
+    const auto collect = [&result](DesktopSession *s) {
+        if (!s)
+            return;
+        const auto st = s->state();
+        if (st == DesktopSession::Connecting || st == DesktopSession::Waiting ||
+            st == DesktopSession::Viewing || st == DesktopSession::Interrupted)
+            result.append(s);
+    };
+    collect(desktop_);
+    for (const auto &slot : extraViewers_)
+        collect(slot.session.data());
+    return result;
+}
+
+bool DevicesPanel::allSessionsIdle() const
+{
+    if (!desktop_->canInstallUpdate())
+        return false;
+    for (const auto &slot : extraViewers_) {
+        if (slot.session && !slot.session->canInstallUpdate())
+            return false;
+    }
+    return true;
+}
+
+DesktopSession *DevicesPanel::sessionForPeer(const QByteArray &key) const
+{
+    if (key.isEmpty())
+        return nullptr;
+    const auto matchesOutbound = [&key](DesktopSession *s) {
+        if (!s || s->peerKey() != key)
+            return false;
+        const auto st = s->state();
+        return st == DesktopSession::Connecting || st == DesktopSession::Waiting ||
+               st == DesktopSession::Viewing || st == DesktopSession::Interrupted;
+    };
+    if (matchesOutbound(desktop_))
+        return desktop_;
+    for (const auto &slot : extraViewers_) {
+        if (matchesOutbound(slot.session.data()))
+            return slot.session.data();
+    }
+    return nullptr;
+}
+
+DesktopControls *DevicesPanel::controlsForSession(const DesktopSession *session) const
+{
+    if (!session)
+        return nullptr;
+    if (session == desktop_)
+        return controls_;
+    for (const auto &slot : extraViewers_) {
+        if (slot.session.data() == session)
+            return slot.controls.data();
+    }
+    return nullptr;
+}
+
+DesktopSession *DevicesPanel::acquireOutboundSession()
+{
+    if (desktop_->state() == DesktopSession::Idle)
+        return desktop_;
+    auto *session = new DesktopSession(probe_, store_, allowRemoteInput, this, localVideoCapabilities, localOS(), false);
+#ifdef Q_OS_WIN
+    if (macKeysAction_)
+        session->setAutoMacKeys(macKeysAction_->isChecked());
+#endif
+    auto *controls = new DesktopControls(*session, discovery_, controls_->sharedActions(), this);
+    controls->setAccessPasswordPrompt(
+        [this](const QByteArray &peerKey, const QString &peerName, const QString &mode,
+               bool retryAfterError, QWidget *) {
+            return promptAccountAccessPassword(peerKey, peerName, mode, retryAfterError, this);
+        });
+    sessionsLayout_->addWidget(controls);
+    extraViewers_.append(ViewerSlot{session, controls});
+    internet_->watchSession(*session);
+    connect(session, &DesktopSession::peerBusy, this, &DevicesPanel::promptForceTakeover);
+    connect(session, &DesktopSession::preempted, this, &DevicesPanel::showPreempted);
+    connect(session, &DesktopSession::notice, this, &DevicesPanel::showStatus);
+    connect(session, &DesktopSession::localUnreachable, this,
+            [this, guard = QPointer<DesktopSession>(session)](const QByteArray &key, bool control, bool force) {
+                if (!guard || asleep_ || !canStartConnection())
+                    return;
+                if (!internet_->dial(*guard, key, control, false, force)) {
+                    if (guard->state() == DesktopSession::Idle)
+                        cleanupExtraViewer(guard.data());
+                }
+            });
+    connect(session, &DesktopSession::changed, this, [this, guard = QPointer<DesktopSession>(session)] {
+        if (!guard)
+            return;
+        const auto state = guard->state();
+        if (state == DesktopSession::Connecting)
+            showStatus({});
+        if (guard->internet() && state == DesktopSession::Waiting && !guard->recovering())
+            showInternetWaiting(this, *guard);
+        if (state == DesktopSession::Viewing && !guard->internet())
+            rememberTarget(guard->peerKey(), guard->interactive());
+        if (state == DesktopSession::Idle) {
+            // 延后到当前事件循环结束后再回收，确保 internetEnded、notice 与 localUnreachable 回退先完成。
+            QTimer::singleShot(0, this, [this, guard] {
+                if (guard && guard->state() == DesktopSession::Idle)
+                    cleanupExtraViewer(guard.data());
+            });
+        }
+        updateActions();
+        emit sessionsChanged();
+    });
+    emit sessionsChanged();
+    return session;
+}
+
+void DevicesPanel::cleanupExtraViewer(DesktopSession *session)
+{
+    if (!session || session == desktop_)
+        return;
+    for (int i = 0; i < extraViewers_.size(); ++i) {
+        if (extraViewers_[i].session.data() != session)
+            continue;
+        const auto slot = extraViewers_.takeAt(i);
+        if (slot.controls) {
+            sessionsLayout_->removeWidget(slot.controls);
+            slot.controls->hide();
+            slot.controls->deleteLater();
+        }
+        if (slot.session) {
+            slot.session->disconnect(this);
+            slot.session->deleteLater();
+        }
+        updateActions();
+        emit sessionsChanged();
+        return;
+    }
+}
+
+void DevicesPanel::stopExtraViewers(const QString &reason, bool interrupt)
+{
+    const auto snapshot = extraViewers_;
+    for (const auto &slot : snapshot) {
+        if (!slot.session)
+            continue;
+        if (interrupt)
+            slot.session->interrupt(reason);
+        else
+            slot.session->stop(reason);
+    }
 }
 
 void DevicesPanel::changeEvent(QEvent *event)
@@ -2247,7 +2428,7 @@ void DevicesPanel::openEditEndpointDialog()
         store_.saveEndpoint(key, endpoint);
         dialog->accept();
         refreshList();
-        if (desktop_->state() == DesktopSession::Interrupted && desktop_->peerKey() == key)
+        if (auto *s = sessionForPeer(key); s && s->state() == DesktopSession::Interrupted)
             probe_.refresh();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
@@ -2606,19 +2787,25 @@ void DevicesPanel::updateActions()
                 canC = canV;
             }
         }
+        const auto *targetSession = sessionForPeer(target);
+        const bool targetInFlight = targetSession && (targetSession->state() == DesktopSession::Connecting ||
+                                                      targetSession->state() == DesktopSession::Waiting);
         auto connection = DeviceConnection::Unavailable;
-        if (ready && canV) {
+        if (ready && canV && !targetInFlight) {
             const bool preferControl = canC && !recent_.contains(QStringLiteral("v") + target.toHex());
             connection = preferControl ? DeviceConnection::Control : DeviceConnection::View;
         }
         const bool targetPairable = (found && !targetTrusted) || target == repairKey_;
-        item->setData(canViewRole, canV);
-        item->setData(canControlRole, canC);
+        item->setData(canViewRole, canV && !targetInFlight);
+        item->setData(canControlRole, canC && !targetInFlight);
         item->setData(pairableRole, targetPairable);
         item->setData(connectionRole, int(connection));
     }
-    view_->setEnabled(ready && canView && !repairing);
-    control_->setEnabled(ready && canControl && !repairing);
+    const auto *selectedSession = sessionForPeer(key);
+    const bool selectedInFlight = selectedSession && (selectedSession->state() == DesktopSession::Connecting ||
+                                                      selectedSession->state() == DesktopSession::Waiting);
+    view_->setEnabled(ready && canView && !repairing && !selectedInFlight);
+    control_->setEnabled(ready && canControl && !repairing && !selectedInFlight);
     repair_->setVisible(localPaired && reachable);
     repair_->setEnabled(localPaired && reachable && !busy);
     repair_->setText(repairing ? tr("取消重新配对") : tr("重新配对…"));
@@ -2698,7 +2885,7 @@ void DevicesPanel::updateOffer()
 
 bool DevicesPanel::canStartConnection() const
 {
-    return desktop_->state() == DesktopSession::Idle && !pairing_.busy() && !internet_->pairing();
+    return !pairing_.busy() && !internet_->pairing();
 }
 
 void DevicesPanel::connectSelectedDevice(bool explicitRequest)
@@ -2760,6 +2947,25 @@ void DevicesPanel::requestDesktop(bool control, bool force, const QByteArray &ex
     const bool accountPeer = internet_->isAccountPeer(key);
     if (!canStartConnection() || key == repairKey_ || (!persisted.contains(key) && !accountPeer))
         return;
+    if (auto *existing = sessionForPeer(key)) {
+        const auto st = existing->state();
+        if (st == DesktopSession::Connecting || st == DesktopSession::Waiting)
+            return;
+        if (st == DesktopSession::Viewing) {
+            if (auto *ctrl = controlsForSession(existing))
+                ctrl->focusViewer();
+            return;
+        }
+        if (st == DesktopSession::Interrupted) {
+            if (!force) {
+                if (auto *ctrl = controlsForSession(existing); ctrl && ctrl->viewer()) {
+                    ctrl->focusViewer();
+                    return;
+                }
+            }
+            existing->stop();
+        }
+    }
     pendingPeer_.clear();
     autoDial_.stop();
     const auto &online = discovery_.devicesByKey();
@@ -2770,15 +2976,30 @@ void DevicesPanel::requestDesktop(bool control, bool force, const QByteArray &ex
     const bool legacyWan = internet_->available(key);
     if (peer != online.cend()) {
         const auto target = *peer;
+        auto *session = acquireOutboundSession();
         // 局域网与账号同机融合条目优先直连，超时后由 localUnreachable 回退公网拨号。
-        desktop_->view(target, control, legacyWan || accountPeer, force);
+        session->view(target, control, legacyWan || accountPeer, force);
+        if (session != desktop_ && session->state() == DesktopSession::Idle)
+            cleanupExtraViewer(session);
     } else if (const auto saved = reachableEndpoint(key)) {
-        desktop_->viewEndpoint(key, *saved, control, legacyWan || accountConnectable, force);
+        auto *session = acquireOutboundSession();
+        session->viewEndpoint(key, *saved, control, legacyWan || accountConnectable, force);
+        if (session != desktop_ && session->state() == DesktopSession::Idle)
+            cleanupExtraViewer(session);
     } else if (accountPeer && accountDev && accountDev->online && !accountDev->receiving) {
         showStatus(tr("对方已关闭「允许同账号控制本机」，当前仅主控。"));
     } else if (accountConnectable || legacyWan) {
-        if (!internet_->dial(key, control, false, force))
-            showStatus(tr("设备暂不可用。"));
+        if (internet_->negotiating()) {
+            showStatus(tr("正在建立另一个公网连接，请稍候片刻再试。"));
+            return;
+        }
+        auto *session = acquireOutboundSession();
+        if (!internet_->dial(*session, key, control, false, force)) {
+            if (session != desktop_ && session->state() == DesktopSession::Idle)
+                cleanupExtraViewer(session);
+            showStatus(internet_->negotiating() ? tr("正在建立另一个公网连接，请稍候片刻再试。")
+                                                : tr("设备暂不可用。"));
+        }
     } else {
         showStatus(tr("设备已离线。请在对方电脑上打开 WWMM Remote。"));
     }

@@ -196,23 +196,26 @@ struct DesktopSession::Network {
 };
 
 DesktopSession::DesktopSession(LanProbe &probe, DeviceStore &store, std::function<bool(QString &)> allowInput,
-                               QObject *parent, std::function<VideoCodecCapabilities()> probeCodecs, DesktopOS platform)
+                               QObject *parent, std::function<VideoCodecCapabilities()> probeCodecs, DesktopOS platform,
+                               bool acceptInbound)
     : QObject(parent), platform_(platform), probe_(probe), store_(store), allowInput_(std::move(allowInput)), data_(store, this)
 {
     capabilityProbe_.setFuture(QtConcurrent::run(std::move(probeCodecs)));
-    connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
-        if (installing_ || (store_.peers().isEmpty() && !accountPeerResolver_) ||
-            !probe_.receiving() || !probe_.links().contains(link) ||
-            !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
-            socket->abort();
-            socket->deleteLater();
-            return;
-        }
-        if (state_ != Idle)
-            return acceptPending(socket, link);
-        attach(socket, link, {});
-        startControl();
-    });
+    if (acceptInbound) {
+        connect(&probe, &LanProbe::desktopRequested, this, [this](QTcpSocket *socket, const LanAddress &link) {
+            if (installing_ || (store_.peers().isEmpty() && !accountPeerResolver_) ||
+                !probe_.receiving() || !probe_.links().contains(link) ||
+                !isAllowedPeer(socket->peerAddress(), link, probe_.scope())) {
+                socket->abort();
+                socket->deleteLater();
+                return;
+            }
+            if (state_ != Idle)
+                return acceptPending(socket, link);
+            attach(socket, link, {});
+            startControl();
+        });
+    }
     pasteTimer_.setSingleShot(true);
     pasteTimer_.setInterval(3000);
     connect(&pasteTimer_, &QTimer::timeout, this, [this] {

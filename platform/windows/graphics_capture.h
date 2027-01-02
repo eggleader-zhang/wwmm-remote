@@ -16,6 +16,7 @@ class GraphicsCapture {
     ~GraphicsCapture();
     HRESULT start(ID3D11Device *device, HMONITOR monitor, bool showCursor, SIZE &size);
     HRESULT copyNext(ID3D11DeviceContext *context, ID3D11Texture2D *target, DWORD timeout);
+    void stop();
 
   private:
     struct State;

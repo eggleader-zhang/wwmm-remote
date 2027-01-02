@@ -295,6 +295,17 @@ void DesktopUpdate::watch(DesktopSession &session)
     applyWhenIdle();
 }
 
+void DesktopUpdate::setExtraIdleCheck(std::function<bool()> check)
+{
+    extraIdleCheck_ = std::move(check);
+    applyWhenIdle();
+}
+
+void DesktopUpdate::checkIdle()
+{
+    applyWhenIdle();
+}
+
 QString DesktopUpdate::cacheDirectory() const
 {
     const auto root = test_ ? test_->directory : QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
@@ -658,7 +669,7 @@ void DesktopUpdate::reset(const QString &error)
 
 void DesktopUpdate::applyWhenIdle()
 {
-    if (!approved_ || (session_ && !session_->reserveUpdate())) return;
+    if (!approved_ || (extraIdleCheck_ && !extraIdleCheck_()) || (session_ && !session_->reserveUpdate())) return;
     approved_ = false;
     handingOff_ = true;
     action_->setText(tr("正在准备重启…"));

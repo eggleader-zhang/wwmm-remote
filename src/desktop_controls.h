@@ -41,10 +41,21 @@ class DesktopControls final : public QWidget {
     using AccessPasswordPrompt = std::function<std::optional<AccessPasswordResult>(
         const QByteArray &peerKey, const QString &peerName, const QString &mode,
         bool retryAfterError, QWidget *parent)>;
+    struct SharedActions {
+        QAction *localCursor = nullptr;
+        QAction *remoteCursor = nullptr;
+        QAction *dynamicCursor = nullptr;
+        QAction *physicalKeys = nullptr;
+        QAction *naturalScroll = nullptr;
+        QAction *macKeys = nullptr;
+    };
     DesktopControls(DesktopSession &session, Discovery &discovery, QMenu *settings, QWidget *parent,
                     QAction *macKeysAction = nullptr);
+    DesktopControls(DesktopSession &session, Discovery &discovery, const SharedActions &actions, QWidget *parent);
     ~DesktopControls() override;
+    SharedActions sharedActions() const;
     DesktopViewer *viewer() const;
+    void focusViewer();
     void setAccessPasswordPrompt(AccessPasswordPrompt prompt) { passwordPrompt_ = std::move(prompt); }
 
   protected:
@@ -54,6 +65,7 @@ class DesktopControls final : public QWidget {
   private:
     friend struct DesktopTransportTest;
     struct Callbacks;
+    void init();
     void updateState();
     void refreshTheme();
     void refreshRequestStyle();
@@ -140,6 +152,7 @@ class DesktopControls final : public QWidget {
     std::optional<VideoQuality> pendingPeerQuality_;
     std::optional<int> pendingPeerFrameRate_;
     bool focusPending_ = false;
+    bool secondary_ = false;
     AccessPasswordPrompt passwordPrompt_;
     QByteArray autoTriedKey_;
     QString autoTriedMode_;

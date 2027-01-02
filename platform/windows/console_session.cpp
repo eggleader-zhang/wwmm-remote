@@ -71,11 +71,8 @@ bool userDesktopAcceptsInput()
     const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS), CloseDesktop);
     return input && !isWinlogonDesktop(input.get());
 }
-}
-
-WindowsSessionState sessionState(DWORD id)
+WindowsSessionState sessionStateFromInfo(const std::optional<WTSINFOEX_LEVEL1_W> &info)
 {
-    const auto info = information(id);
     if (!info) return WindowsSessionState::Unknown;
     if (info->SessionState == WTSDisconnected) return WindowsSessionState::Disconnected;
     if (info->SessionState != WTSActive) return WindowsSessionState::Unknown;
@@ -83,17 +80,25 @@ WindowsSessionState sessionState(DWORD id)
     if (info->SessionFlags == WTS_SESSIONSTATE_UNLOCK) return WindowsSessionState::Unlocked;
     return WindowsSessionState::Unknown;
 }
+}
+
+WindowsSessionState sessionState(DWORD id)
+{
+    return sessionStateFromInfo(information(id));
+}
 
 HostDesktop currentHostDesktop()
 {
     DWORD id = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &id))
         return HostDesktop::Wait;
-    const auto state = sessionState(id);
+    const auto info = information(id);
+    const auto state = sessionStateFromInfo(info);
     const auto route = hostDesktop(state);
-    // Windows 10/11 解锁后 WTS 状态常滞后于实际桌面切换，此时以输入桌面双重校验为准。
+    // Windows 10/11 解锁后或活跃 RDP 会话中 WTS 状态可能滞后或为 UNKNOWN，
+    // 只要当前会话处于 WTSActive 且输入桌面双重校验通过，即视为普通用户桌面。
     if ((route == HostDesktop::Wait || state == WindowsSessionState::Locked) &&
-        id == WTSGetActiveConsoleSessionId() && userDesktopAcceptsInput())
+        info && info->SessionState == WTSActive && userDesktopAcceptsInput())
         return HostDesktop::User;
     return route;
 }

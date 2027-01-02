@@ -26,6 +26,7 @@ class DesktopTray final : public QObject {
   public:
     explicit DesktopTray(QWidget &window);
     void watch(DesktopSession &session);
+    DesktopUpdate *updater() const { return update_; }
 
   private:
     QWidget &window_;

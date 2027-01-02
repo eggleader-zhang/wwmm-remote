@@ -40,7 +40,7 @@ class ConsoleBridge final : public QObject {
     QElapsedTimer started_;
     QByteArray hello_, buffer_, setup_;
     QSize size_;
-    QString error_;
+    QString error_, lastDiag_;
     std::function<void()> changed_;
     std::function<bool(qintptr, QString *)> verify_;
     EncodedFrame frame_;

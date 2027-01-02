@@ -794,22 +794,53 @@ DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, 
     connect(naturalScroll_, &QAction::toggled, this, [](bool enabled) {
         QSettings().setValue("viewer/naturalScroll", enabled);
     });
-    connect(physicalKeys_, &QAction::toggled, this, [this, physicalKeysSetting](bool enabled) {
+    connect(physicalKeys_, &QAction::toggled, this, [physicalKeysSetting](bool enabled) {
         QSettings().setValue(physicalKeysSetting, enabled);
-        if (viewer_)
-            viewer_->inputSurface()->setPhysicalKeyPassthrough(enabled);
     });
-    session.setRemoteCursorVisible(remoteCursor_->isChecked());
-    connect(localCursor_, &QAction::toggled, this, [this](bool visible) {
-        if (viewer_)
-            viewer_->setLocalCursorVisible(visible);
-    });
-    connect(remoteCursor_, &QAction::triggered, this, [this](bool visible) {
-        if (visible)
-            viewerCursorShape_.reset();
-        session_.setRemoteCursorVisible(visible);
-    });
-    connect(dynamicCursor_, &QAction::toggled, this, &DesktopControls::updateCursorAction);
+    init();
+}
+
+DesktopControls::DesktopControls(DesktopSession &session, Discovery &discovery, const SharedActions &actions,
+                                 QWidget *parent)
+    : QWidget(parent), session_(session), discovery_(discovery),
+      localCursor_(actions.localCursor), remoteCursor_(actions.remoteCursor),
+      dynamicCursor_(actions.dynamicCursor), physicalKeys_(actions.physicalKeys),
+      naturalScroll_(actions.naturalScroll), macKeysAction_(actions.macKeys), secondary_(true)
+{
+    init();
+}
+
+DesktopControls::SharedActions DesktopControls::sharedActions() const
+{
+    return {localCursor_, remoteCursor_, dynamicCursor_, physicalKeys_, naturalScroll_, macKeysAction_};
+}
+
+void DesktopControls::init()
+{
+    auto &session = session_;
+    auto &discovery = discovery_;
+    if (physicalKeys_) {
+        connect(physicalKeys_, &QAction::toggled, this, [this](bool enabled) {
+            if (viewer_)
+                viewer_->inputSurface()->setPhysicalKeyPassthrough(enabled);
+        });
+    }
+    if (remoteCursor_) {
+        session.setRemoteCursorVisible(remoteCursor_->isChecked());
+        connect(remoteCursor_, &QAction::triggered, this, [this](bool visible) {
+            if (visible)
+                viewerCursorShape_.reset();
+            session_.setRemoteCursorVisible(visible);
+        });
+    }
+    if (localCursor_) {
+        connect(localCursor_, &QAction::toggled, this, [this](bool visible) {
+            if (viewer_)
+                viewer_->setLocalCursorVisible(visible);
+        });
+    }
+    if (dynamicCursor_)
+        connect(dynamicCursor_, &QAction::toggled, this, &DesktopControls::updateCursorAction);
     connect(&session, &DesktopSession::cursorShapeReceived, this, [this](const CursorShape &shape) {
         if (!viewer_ || session_.captureCursorVisible())
             return;
@@ -1196,6 +1227,19 @@ DesktopViewer *DesktopControls::viewer() const
     return viewer_.data();
 }
 
+void DesktopControls::focusViewer()
+{
+    if (!viewer_)
+        return;
+    if (viewer_->isMinimized())
+        viewer_->setWindowState(viewer_->windowState() & ~Qt::WindowMinimized);
+    viewer_->show();
+    viewer_->raise();
+    viewer_->activateWindow();
+    if (session_.interactive())
+        viewer_->focusVideo();
+}
+
 void DesktopControls::retireMedia(bool keepInput)
 {
     if (!keepInput) {
@@ -1364,19 +1408,21 @@ void DesktopControls::updateCursorAction()
     const bool supported = viewing && session_.interactive() && session_.canSyncCursorShape();
     const bool dynamicEnabled = supported || (!viewing && !viewer_);
     const bool dynamicActive = dynamicCursorActive();
-    // 空闲时也按会话中的接管规则置灰手动光标选项。
-    const bool dynamicManaged = dynamicActive || (dynamicEnabled && dynamicCursor_->isChecked());
-    const auto managed = tr("已由“动态同步远端光标”接管");
-    dynamicCursor_->setVisible(!viewing || session_.interactive());
-    dynamicCursor_->setEnabled(dynamicEnabled);
-    dynamicCursor_->setToolTip(viewing && !supported ? tr("当前会话无法同步远端光标")
-                                                    : tr("用本机指针显示远端系统光标的样式"));
-    localCursor_->setEnabled(!dynamicManaged);
-    localCursor_->setToolTip(dynamicManaged ? managed : tr("在远控画面中显示这台电脑的指针"));
-    remoteCursor_->setChecked(!available || session_.prefersRemoteCursor());
-    remoteCursor_->setEnabled(available && !dynamicManaged);
-    remoteCursor_->setToolTip(dynamicManaged ? managed : available ? tr("在远程画面中显示共享端的系统指针")
-                                                                  : tr("当前共享端不支持隐藏鼠标指针"));
+    if (!secondary_) {
+        // 空闲时也按会话中的接管规则置灰手动光标选项。
+        const bool dynamicManaged = dynamicActive || (dynamicEnabled && dynamicCursor_->isChecked());
+        const auto managed = tr("已由“动态同步远端光标”接管");
+        dynamicCursor_->setVisible(!viewing || session_.interactive());
+        dynamicCursor_->setEnabled(dynamicEnabled);
+        dynamicCursor_->setToolTip(viewing && !supported ? tr("当前会话无法同步远端光标")
+                                                        : tr("用本机指针显示远端系统光标的样式"));
+        localCursor_->setEnabled(!dynamicManaged);
+        localCursor_->setToolTip(dynamicManaged ? managed : tr("在远控画面中显示这台电脑的指针"));
+        remoteCursor_->setChecked(!available || session_.prefersRemoteCursor());
+        remoteCursor_->setEnabled(available && !dynamicManaged);
+        remoteCursor_->setToolTip(dynamicManaged ? managed : available ? tr("在远程画面中显示共享端的系统指针")
+                                                                      : tr("当前共享端不支持隐藏鼠标指针"));
+    }
     if (viewer_) {
         if (!dynamicActive)
             viewer_->clearRemoteCursorShape();

@@ -237,6 +237,7 @@ WWMM_TEST_DESKTOP_LAN=1 WWMM_TEST_NATIVE_DNSSD=1 WWMM_TEST_SYSTEM_VAULT=1 \
 
 ## 版本记录
 
+- [v3.4.8](docs/releases/v3.4.8.md) — 修复 Windows 无头/RDP 会话切换后无法接入与卡等待首帧问题，新增桌面端同时控制多台电脑支持。
 - [v3.4.7](docs/releases/v3.4.7.md) — 虚拟显示器新增 4:3 分组适配 iPad Pro 无黑边全屏，全端画质档位文案统一为 720P / 1080P / 2K / 4K 并全面适配 16:9 / 16:10 / 4:3。
 - [v3.4.6](docs/releases/v3.4.6.md) — 修复 Windows 控 Windows 解锁后卡顿与会话服务身份校验断连，合入 iOS 三轮审查与协议对齐修复。
 - [v3.4.5](docs/releases/v3.4.5.md) — 虚拟显示器新增 16:9 / 16:10 4K 分辨率与 macOS 16:10 HiDPI，支持 iOS 平台标识与永久注销账号。

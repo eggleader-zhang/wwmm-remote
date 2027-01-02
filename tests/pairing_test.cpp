@@ -6464,6 +6464,74 @@ class PairTest : public QObject
         QCOMPARE(child.exitCode(), 0);
         QTRY_VERIFY_WITH_TIMEOUT(!target().has_value(), 8000);
     }
+
+    void multiDesktopSessions()
+    {
+        const IsolatedViewerSettings settings;
+        QVERIFY(settings.isValid());
+        Node controller("主控"), host1("被控甲"), host2("被控乙");
+        QVERIFY(controller.open() && host1.open() && host2.open());
+        QString error;
+        QVERIFY(controller.store.remember(host1.store.publicKey(), host1.name, error));
+        QVERIFY(controller.store.remember(host2.store.publicKey(), host2.name, error));
+        QVERIFY(host1.store.remember(controller.store.publicKey(), controller.name, error));
+        QVERIFY(host2.store.remember(controller.store.publicKey(), controller.name, error));
+        QVERIFY(host1.store.setDirectAccess(controller.store.publicKey(), true, error));
+        QVERIFY(host2.store.setDirectAccess(controller.store.publicKey(), true, error));
+        controller.probe.setScope(NetworkScope::PrivateRouted);
+        controller.store.saveEndpoint(host1.store.publicKey(), host1.target().endpoint);
+        controller.store.saveEndpoint(host2.store.publicKey(), host2.target().endpoint);
+
+        DesktopSession share1(host1.probe, host1.store, [](QString &) { return true; });
+        DesktopSession share2(host2.probe, host2.store, [](QString &) { return true; });
+        Discovery discovery(controller.probe, controller.store.publicKey(), controller.name,
+                            [](QObject *parent) { return new FakeDns(parent); });
+        DevicesPanel panel(controller.probe, discovery, controller.pairing, controller.store);
+        panel.show();
+        auto *list = panel.findChild<QListWidget *>("deviceList");
+        auto *control = panel.findChild<QAction *>("controlDesktop");
+        QVERIFY(list && control);
+        const auto selectPeer = [&](const QByteArray &key) {
+            for (int row = 0; row < list->count(); ++row) {
+                if (list->item(row)->data(Qt::UserRole).toByteArray() == key) {
+                    list->setCurrentRow(row);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        QTRY_VERIFY(selectPeer(host1.store.publicKey()));
+        QTRY_VERIFY(control->isEnabled());
+        control->trigger();
+        QTRY_COMPARE(share1.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(panel.desktopSession().state(), DesktopSession::Viewing);
+        QCOMPARE(panel.activeViewerSessions().size(), 1);
+
+        // 已控制第一台后，应可同时打开第二台电脑的独立控制窗口。
+        QVERIFY(selectPeer(host2.store.publicKey()));
+        QTRY_VERIFY(control->isEnabled());
+        control->trigger();
+        QTRY_COMPARE(share2.state(), DesktopSession::Sharing);
+        QTRY_COMPARE(panel.activeViewerSessions().size(), 2);
+        auto sessions = panel.activeViewerSessions();
+        QCOMPARE(sessions.at(0)->peerKey(), host1.store.publicKey());
+        QCOMPARE(sessions.at(1)->peerKey(), host2.store.publicKey());
+        QTRY_COMPARE(sessions.at(1)->state(), DesktopSession::Viewing);
+        QVERIFY(!panel.allSessionsIdle());
+
+        // 再次点击已连接设备不会重复创建第三条会话。
+        control->trigger();
+        QCOMPARE(panel.activeViewerSessions().size(), 2);
+
+        // 结束附加会话后应自动回收，不影响第一台连接。
+        sessions.at(1)->stop();
+        QTRY_COMPARE(panel.activeViewerSessions().size(), 1);
+        QCOMPARE(panel.desktopSession().state(), DesktopSession::Viewing);
+
+        panel.desktopSession().stop();
+        QTRY_VERIFY(panel.allSessionsIdle());
+    }
 };
 int main(int argc, char **argv)
 {

@@ -2,6 +2,7 @@
 #include "desktop_session.h"
 #include "pair_session.h"
 #include <QDeadlineTimer>
+#include <QHash>
 #include <QMap>
 #include <QPointer>
 #include <QProcess>
@@ -48,7 +49,8 @@ class InternetAccess final : public QObject {
     bool receiving() const;
     bool relayOnly() const;
     bool starting() const { return starting_; }
-    bool pairing() const { return kind_ == "pair"; }
+    bool pairing() const;
+    bool negotiating() const;
     QString server() const;
     QString id() const;
     QString peerId(const QByteArray &key) const;
@@ -62,7 +64,9 @@ class InternetAccess final : public QObject {
     void offer();
     void cancelPair();
     void pair(const QString &peerId, const QString &code);
+    void watchSession(DesktopSession &session);
     bool dial(const QByteArray &key, bool control, bool relay = false, bool force = false);
+    bool dial(DesktopSession &session, const QByteArray &key, bool control, bool relay = false, bool force = false);
     static QString formatId(const QString &id);
     static QString digits(QString input);
     static QString origin(const QString &server);
@@ -124,6 +128,12 @@ class InternetAccess final : public QObject {
         QString kind;
         QString deviceId;
     };
+    struct Call {
+        ConnectionInfo request;
+        QString kind;
+        QPointer<SessionTransport> transport;
+        QPointer<DesktopSession> session;
+    };
     void launch(const QString &url, const QString &code = {});
     QProcess *startProcess();
     bool ensureProcess();
@@ -133,15 +143,21 @@ class InternetAccess final : public QObject {
     void receive();
     bool send(const QJsonObject &command);
     bool write(quint8 type, const QByteArray &body);
-    void stopCall(bool notify, bool lost = false, bool takeover = false);
-    void waitForRelayRecovery(const QByteArray &sid, int attempt = 0);
+    void syncPrimaryCall();
+    void absorbPrimaryCall();
+    QByteArray hostOrPairCallSid() const;
+    QByteArray pairCallSid() const;
+    bool hasOutboundCallToPeer(const QByteArray &key) const;
+    void stopCall(const QByteArray &sid, bool notify, bool lost = false, bool takeover = false);
+    void stopAllCalls(bool notify, bool onlyAccount = false, bool onlyHost = false);
+    void waitForRelayRecovery(DesktopSession *session, const QByteArray &sid, int attempt = 0);
     void startPair(SessionTransport *t);
-    void completePair(bool ok, const QString &text);
+    void completePair(const QByteArray &sid, bool ok, const QString &text);
     void clearOffer();
     bool save(const QJsonObject &profile);
     bool saveAccount(const QJsonObject &profile);
     void invite(const QJsonObject &message, const QByteArray &sid);
-    void connected(const QJsonObject &message);
+    void connected(const QJsonObject &message, const QByteArray &sid);
     void startIfEnabled();
     void startAccountConnection();
     void sendStartAccount(const QJsonObject &profile);
@@ -167,7 +183,9 @@ class InternetAccess final : public QObject {
     DeviceStore &store_;
     DesktopSession &desktop_;
     QPointer<DesktopSession> desktopGuard_;
+    QList<QPointer<DesktopSession>> watchedSessions_;
     QProcess *process_ = nullptr;
+    QHash<QByteArray, Call> calls_;
     QPointer<SessionTransport> transport_;
     ConnectionInfo request_;
     QString kind_, url_, code_, dialCode_, helper_;

@@ -224,3 +224,63 @@ func TestTakeoverSignedHolder(t *testing.T) {
 	d.handle(p.Envelope{Message: m})
 	checkEnded(t, d, m.SID, "busy", strings.Repeat("界", 40))
 }
+
+func TestConcurrentOutboundCalls(t *testing.T) {
+	hub := newMockHub()
+	srv := httptest.NewTestServer(t, hub)
+	go hub.Run(t.Context())
+	peer := func() *testPeer {
+		pub, priv := newTestKey(t)
+		d := &testPeer{key: priv, events: make(chan Event, 64), packets: make(chan frame, 128)}
+		d.Client = New(d)
+		d.http = srv.Client()
+		code, err := hub.Issue(time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go d.Run(t.Context())
+		d.Submit(Command{Op: "start", URL: "https://example.com", Code: code, Key: pub, Platform: 1})
+		d.id = d.wait(t, "registered").ID
+		d.wait(t, "online")
+		return d
+	}
+	ctrl, host1, host2 := peer(), peer(), peer()
+	ctrlPub := ctrl.key.Public().(ed25519.PublicKey)
+	host1.Submit(Command{Op: "settings", Receive: true, Relay: true, Peers: map[string][]byte{ctrl.id: ctrlPub}})
+	host1.wait(t, "presence")
+	host2.Submit(Command{Op: "settings", Receive: true, Relay: true, Peers: map[string][]byte{ctrl.id: ctrlPub}})
+	host2.wait(t, "presence")
+	ctrl.Submit(Command{Op: "settings", Receive: false, Relay: true, Peers: map[string][]byte{
+		host1.id: host1.key.Public().(ed25519.PublicKey),
+		host2.id: host2.key.Public().(ed25519.PublicKey),
+	}})
+	ctrl.wait(t, "presence")
+	ctrl.wait(t, "presence")
+
+	sid1 := takeoverDial(ctrl, host1, "control", false)
+	checkInvite(t, host1, ctrl, sid1, false)
+	acceptTakeoverCall(t, ctrl, host1, sid1)
+
+	// 已控制第一台时，允许继续并发控制第二台不同主机。
+	sid2 := takeoverDial(ctrl, host2, "control", false)
+	checkInvite(t, host2, ctrl, sid2, false)
+	acceptTakeoverCall(t, ctrl, host2, sid2)
+
+	// 两条会话同时收发密文互不干扰。
+	checkTraffic(t, ctrl, host1, sid1)
+	checkTraffic(t, ctrl, host2, sid2)
+
+	// 不允许对同一台已连接主机重复拨号。
+	dup := takeoverDial(ctrl, host1, "control", false)
+	checkEnded(t, ctrl, dup, "unavailable", "")
+
+	// 关闭第一台会话，不影响第二台继续通信。
+	ctrl.Submit(Command{Op: "stop", SID: sid1})
+	checkEnded(t, ctrl, sid1, "closed", "")
+	checkEnded(t, host1, sid1, "closed", "")
+	checkTraffic(t, ctrl, host2, sid2)
+
+	ctrl.Submit(Command{Op: "stop", SID: sid2})
+	checkEnded(t, ctrl, sid2, "closed", "")
+	checkEnded(t, host2, sid2, "closed", "")
+}

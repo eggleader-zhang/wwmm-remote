@@ -147,7 +147,7 @@ class LockConnection {
         HeadlessWorkspace workspace;
         if (hello.size() != 8 || hello[0] != 'H' ||
             (quint8(hello[1]) != quint8(DesktopOS::macOS) && quint8(hello[1]) != quint8(DesktopOS::windows) &&
-             quint8(hello[1]) != quint8(DesktopOS::android)) ||
+             quint8(hello[1]) != quint8(DesktopOS::android) && quint8(hello[1]) != quint8(DesktopOS::ios)) ||
             quint8(hello[2]) > 1 || quint8(hello[3]) > quint8(VirtualDisplayMode::AlwaysOnShare)) return;
         if (!active()) {
             // Windows may still be creating its physical sign-in desktop after RDP disconnects.

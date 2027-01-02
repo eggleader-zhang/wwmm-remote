@@ -625,8 +625,8 @@ class DesktopBitmap {
     {
         return {static_cast<quint8 *>(pixels_), size_t(size().width()) * size().height() * 4};
     }
-    // 锁屏桌面没有图形捕获选择器，使用位图把当前画面交给编码器。
-    HRESULT copy(ID3D11DeviceContext *context, ID3D11Texture2D *texture)
+    // 锁屏桌面与 RDP 无帧回退路径使用位图把当前画面交给编码器。
+    HRESULT copy(ID3D11DeviceContext *context, ID3D11Texture2D *texture, bool drawCursor = true)
     {
         if (!valid())
             return E_OUTOFMEMORY;
@@ -635,7 +635,8 @@ class DesktopBitmap {
         const bool copied = screen && BitBlt(dc_, 0, 0, width, height, screen, rect_.left, rect_.top, SRCCOPY);
         CURSORINFO cursor{sizeof(cursor)};
         ICONINFO icon{};
-        if (copied && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) && GetIconInfo(cursor.hCursor, &icon)) {
+        if (copied && drawCursor && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
+            GetIconInfo(cursor.hCursor, &icon)) {
             DrawIconEx(dc_, cursor.ptScreenPos.x - rect_.left - int(icon.xHotspot),
                        cursor.ptScreenPos.y - rect_.top - int(icon.yHotspot), cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
             if (icon.hbmMask) DeleteObject(icon.hbmMask);
@@ -722,12 +723,15 @@ class WinCapture final : public DesktopCapture
         ComPtr<ID3D11Texture2D> desktop;
         QSize inputSize;
         std::unique_ptr<DesktopBitmap> bitmap;
+        const bool remoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+        bool lockScreenBitmap = false;
         if (const auto active = state.callback(&State::lockScreenActive)) {
             check(active() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
             const auto r = gpu.screen.DesktopCoordinates;
             inputSize = QSize(r.right - r.left, r.bottom - r.top);
             bitmap = std::make_unique<DesktopBitmap>(r);
             desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
+            lockScreenBitmap = true;
         } else if (state.stopped.load(std::memory_order_acquire)) {
             return;
         } else if (state.showCursor && gpu.output) {
@@ -738,16 +742,23 @@ class WinCapture final : public DesktopCapture
         if (!dup && !bitmap) {
             SIZE source{};
             const auto hr = wgc.start(gpu.device.Get(), gpu.screen.Monitor, state.showCursor, source);
-            if (!state.showCursor && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
-                    hr == REGDB_E_CLASSNOTREG || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
-                if (const auto unavailable = state.callback(&State::cursorUnavailable)) {
-                    unavailable();
-                    return;
+            if (FAILED(hr) && remoteSession) {
+                const auto r = gpu.screen.DesktopCoordinates;
+                inputSize = QSize(r.right - r.left, r.bottom - r.top);
+                bitmap = std::make_unique<DesktopBitmap>(r);
+                desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
+            } else {
+                if (!state.showCursor && (hr == E_NOTIMPL || hr == E_NOINTERFACE ||
+                        hr == REGDB_E_CLASSNOTREG || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))) {
+                    if (const auto unavailable = state.callback(&State::cursorUnavailable)) {
+                        unavailable();
+                        return;
+                    }
                 }
+                check(hr, state.showCursor ? "无法使用 Windows 图形捕获采集所选显示器" : "无法采集无指针桌面");
+                inputSize = {int(source.cx), int(source.cy)};
+                desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
             }
-            check(hr, state.showCursor ? "无法使用 Windows 图形捕获采集所选显示器" : "无法采集无指针桌面");
-            inputSize = {int(source.cx), int(source.cy)};
-            desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
         }
         if (state.stopped.load(std::memory_order_acquire))
             return;
@@ -803,6 +814,7 @@ class WinCapture final : public DesktopCapture
         };
         qint64 next = 0;
         const qint64 interval = 1000000 / actualFps;
+        const qint64 wgcStartedUs = (!dup && !bitmap) ? videoClockUs() : 0;
         bool dirty = false, havePicture = false;
         while (!state.stopped.load(std::memory_order_acquire)) {
             if (int rate = state.requestedRate.exchange(0))
@@ -819,19 +831,46 @@ class WinCapture final : public DesktopCapture
             ComPtr<IDXGIResource> resource;
             HRESULT hr;
             if (bitmap) {
-                // 分段休眠以便解锁切回普通桌面时 20ms 内退出锁屏位图采集线程。
-                for (int i = 0; i < 5 && !state.stopped.load(std::memory_order_acquire); ++i)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                if (state.stopped.load(std::memory_order_acquire))
-                    return;
-                const auto active = state.callback(&State::lockScreenActive);
-                if (!active)
-                    return;
-                check(active() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
-                hr = bitmap->copy(gpu.context.Get(), desktop.Get());
+                if (lockScreenBitmap) {
+                    // 分段休眠以便解锁切回普通桌面时 20ms 内退出锁屏位图采集线程。
+                    for (int i = 0; i < 5 && !state.stopped.load(std::memory_order_acquire); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (state.stopped.load(std::memory_order_acquire))
+                        return;
+                    const auto active = state.callback(&State::lockScreenActive);
+                    if (!active)
+                        return;
+                    check(active() ? S_OK : E_ACCESSDENIED, "Windows 锁屏已切换");
+                    hr = bitmap->copy(gpu.context.Get(), desktop.Get(), true);
+                } else {
+                    const qint64 remainingUs = next ? (next - videoClockUs()) : 0;
+                    if (remainingUs > 1000) {
+                        const auto sleepMs = std::min<qint64>(16, remainingUs / 1000);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+                        continue;
+                    }
+                    hr = bitmap->copy(gpu.context.Get(), desktop.Get(), state.showCursor);
+                }
             } else {
                 hr = dup ? dup->AcquireNextFrame(timeout, &info, &resource)
                          : wgc.copyNext(gpu.context.Get(), desktop.Get(), timeout);
+                // 活跃 RDP 会话中 WGC 采集 Microsoft Remote Display Adapter 可能长期不出首帧，
+                // 超过 1.2 秒未出帧时平滑回退到 GDI 位图采集，避免主控端一直卡在等待第一帧。
+                if (!dup && remoteSession && !havePicture && hr == DXGI_ERROR_WAIT_TIMEOUT &&
+                    videoClockUs() - wgcStartedUs >= 1200000) {
+                    wgc.stop();
+                    const auto r = gpu.screen.DesktopCoordinates;
+                    auto fallback = std::make_unique<DesktopBitmap>(r);
+                    if (fallback->valid()) {
+                        const auto fallbackSize = fallback->size();
+                        if (fallbackSize != inputSize) {
+                            inputSize = fallbackSize;
+                            desktop = gpu.texture(inputSize, DXGI_FORMAT_B8G8R8A8_UNORM);
+                        }
+                        bitmap = std::move(fallback);
+                        hr = bitmap->copy(gpu.context.Get(), desktop.Get(), state.showCursor);
+                    }
+                }
             }
             if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
                 check(hr, "当前桌面或显示器已改变，请重新共享");

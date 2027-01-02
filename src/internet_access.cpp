@@ -168,37 +168,24 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
     expireTimer_.setTimerType(Qt::PreciseTimer);
     connect(&expireTimer_, &QTimer::timeout, this, &InternetAccess::cancelPair);
     connect(&store_, &DeviceStore::changed, this, [this] {
-        if (!request_.peerKey.isEmpty() && !pairing() && !store_.peers().contains(request_.peerKey) &&
-            !(request_.account && isAccountPeer(request_.peerKey)))
-            stopCall(true);
+        absorbPrimaryCall();
+        const auto sids = calls_.keys();
+        for (const auto &sid : sids) {
+            const auto it = calls_.constFind(sid);
+            if (it == calls_.cend())
+                continue;
+            const auto &req = it->request;
+            if (!req.peerKey.isEmpty() && it->kind != "pair" && it->kind != "finishing" &&
+                !store_.peers().contains(req.peerKey) && !(req.account && isAccountPeer(req.peerKey)))
+                stopCall(sid, true);
+        }
         if (online_ || (accountOnline_ && !syncingProfile_ && !updatingDevices_))
             settings();
         syncOneTimePasswordMode();
         emit changed();
     });
-    connect(&desktop_, &DesktopSession::retryInternet, this, [this] {
-        if (desktop_.state() == DesktopSession::Interrupted && desktop_.internet() &&
-            !dial(desktop_.peerKey(), desktop_.interactive()))
-            emit notice(tr("尚未连接公网服务，请先检查网络或服务器设置。"));
-    });
-    connect(&desktop_, &DesktopSession::internetEnded, this, [this](const QByteArray &sid, bool recover, bool lost, bool takeover) {
-        if (request_.sessionId == sid)
-            stopCall(true, lost, takeover);
-        if (recover)
-            waitForRelayRecovery(sid);
-    });
-    connect(&store_, &DeviceStore::openFinished, this, [this](const QString &err) {
-        if (err.isEmpty())
-            startIfEnabled();
-    });
+    watchSession(desktop_);
     QPointer<InternetAccess> self(this);
-    desktop_.setAccountPeerResolver([self](const QByteArray &key) -> std::optional<QString> {
-        if (!self || !self->loggedIn())
-            return std::nullopt;
-        if (const auto device = self->accountDevice(key))
-            return device->name;
-        return std::nullopt;
-    });
     desktop_.setAccountAccessPolicy(
         [self]() -> QString {
             if (!self)
@@ -208,10 +195,18 @@ InternetAccess::InternetAccess(DeviceStore &store, DesktopSession &desktop, QObj
         [self](const QString &mode, const QString &secret) -> bool {
             return self && self->verifyAccountSecret(mode, secret);
         });
+    connect(&store_, &DeviceStore::openFinished, this, [this](const QString &err) {
+        if (err.isEmpty())
+            startIfEnabled();
+    });
     QTimer::singleShot(0, this, &InternetAccess::startIfEnabled);
 }
 InternetAccess::~InternetAccess()
 {
+    for (const auto &guard : watchedSessions_) {
+        if (guard)
+            guard->setAccountPeerResolver({});
+    }
     if (desktopGuard_) {
         desktopGuard_->setAccountPeerResolver({});
         desktopGuard_->setAccountAccessPolicy({}, {});
@@ -224,6 +219,102 @@ InternetAccess::~InternetAccess()
             p->waitForFinished(1000);
         }
     }
+}
+void InternetAccess::watchSession(DesktopSession &session)
+{
+    QPointer<DesktopSession> guard(&session);
+    if (!watchedSessions_.contains(guard))
+        watchedSessions_.append(guard);
+    connect(&session, &QObject::destroyed, this, [this, guard] {
+        watchedSessions_.removeAll(guard);
+    });
+    QPointer<InternetAccess> self(this);
+    session.setAccountPeerResolver([self](const QByteArray &key) -> std::optional<QString> {
+        if (!self || !self->loggedIn())
+            return std::nullopt;
+        if (const auto device = self->accountDevice(key))
+            return device->name;
+        return std::nullopt;
+    });
+    connect(&session, &DesktopSession::retryInternet, this, [this, guard] {
+        if (guard && guard->state() == DesktopSession::Interrupted && guard->internet() &&
+            !dial(*guard, guard->peerKey(), guard->interactive()))
+            emit notice(tr("尚未连接公网服务，请先检查网络或服务器设置。"));
+    });
+    connect(&session, &DesktopSession::internetEnded, this,
+            [this, guard](const QByteArray &sid, bool recover, bool lost, bool takeover) {
+                absorbPrimaryCall();
+                if (calls_.contains(sid))
+                    stopCall(sid, true, lost, takeover);
+                if (recover && guard)
+                    waitForRelayRecovery(guard.data(), sid);
+            });
+}
+bool InternetAccess::pairing() const
+{
+    if (kind_ == "pair")
+        return true;
+    for (const auto &call : calls_)
+        if (call.kind == "pair")
+            return true;
+    return false;
+}
+bool InternetAccess::negotiating() const
+{
+    for (const auto &call : calls_)
+        if (!call.transport && call.kind != "finishing")
+            return true;
+    return false;
+}
+void InternetAccess::syncPrimaryCall()
+{
+    const Call *picked = nullptr;
+    for (auto it = calls_.cbegin(); it != calls_.cend(); ++it) {
+        if (it->request.host || it->kind == "pair" || it->kind == "finishing" || it->session == &desktop_) {
+            picked = &it.value();
+            break;
+        }
+        if (!picked)
+            picked = &it.value();
+    }
+    if (picked) {
+        request_ = picked->request;
+        kind_ = picked->kind;
+        transport_ = picked->transport;
+    } else {
+        request_ = {};
+        kind_.clear();
+        transport_.clear();
+    }
+}
+void InternetAccess::absorbPrimaryCall()
+{
+    // 兼容单元测试直接写入 request_/kind_ 注入模拟呼叫的场景。
+    if (!kind_.isEmpty() && !request_.sessionId.isEmpty() && !calls_.contains(request_.sessionId))
+        calls_.insert(request_.sessionId, Call{request_, kind_, transport_, desktopGuard_});
+}
+QByteArray InternetAccess::hostOrPairCallSid() const
+{
+    for (auto it = calls_.cbegin(); it != calls_.cend(); ++it)
+        if (it->request.host || it->kind == "pair" || it->kind == "finishing")
+            return it.key();
+    return {};
+}
+QByteArray InternetAccess::pairCallSid() const
+{
+    for (auto it = calls_.cbegin(); it != calls_.cend(); ++it)
+        if (it->kind == "pair" || it->kind == "finishing")
+            return it.key();
+    return {};
+}
+bool InternetAccess::hasOutboundCallToPeer(const QByteArray &key) const
+{
+    if (key.isEmpty())
+        return false;
+    for (const auto &call : calls_)
+        if (!call.request.host && call.kind != "pair" && call.kind != "finishing" && call.request.peerKey == key)
+            return true;
+    return false;
 }
 bool InternetAccess::enabled() const { return store_.internetProfile()["enabled"].toBool(); }
 bool InternetAccess::receiving() const
@@ -897,7 +988,8 @@ bool InternetAccess::saveAccount(const QJsonObject &profile)
 void InternetAccess::enroll(QString address, QString code)
 {
     const auto url = origin(address);
-    if (url.isEmpty() || store_.publicKey().size() != 32 || !kind_.isEmpty() || starting_)
+    absorbPrimaryCall();
+    if (url.isEmpty() || store_.publicKey().size() != 32 || !calls_.isEmpty() || starting_)
         return emit notice(tr("请检查服务器地址和设备状态。"));
     if (code.isEmpty() && server() == url && validId(store_.internetProfile()["id"].toString())) {
         auto profile = store_.internetProfile();
@@ -949,8 +1041,7 @@ void InternetAccess::setPolicy(bool receive, bool relay)
         return;
     if (!receive) {
         clearOffer();
-        if (request_.host)
-            stopCall(true);
+        stopAllCalls(true, false, true);
     }
     emit changed();
 }
@@ -982,9 +1073,11 @@ void InternetAccess::shutdown()
     const auto interrupted = std::exchange(pending_, {});
     reachable_.clear();
     clearOffer();
-    stopCall(false);
-    if (desktop_.internet() && desktop_.state() != DesktopSession::Idle)
-        desktop_.stop();
+    stopAllCalls(false);
+    for (const auto &guard : watchedSessions_) {
+        if (guard && guard->internet() && guard->state() != DesktopSession::Idle)
+            guard->stop();
+    }
     if (auto *p = std::exchange(process_, nullptr)) {
         p->disconnect(this);
         if (p->state() == QProcess::NotRunning) {
@@ -1055,8 +1148,11 @@ void InternetAccess::receive()
         buffer_.remove(0, 4 + len);
         if (type == 0)
             eventMessage(QJsonDocument::fromJson(payload).object());
-        else if (transport_ && payload.size() > 16 && payload.startsWith(transport_->info().sessionId))
-            transport_->deliver(type, payload.sliced(16));
+        else if (payload.size() > 16) {
+            const auto sid = payload.left(16);
+            if (const auto it = calls_.constFind(sid); it != calls_.cend() && it->transport)
+                it->transport->deliver(type, payload.sliced(16));
+        }
     }
 }
 void InternetAccess::finishAccountAction(const Pending &pending, bool ok, const QString &code,
@@ -1336,10 +1432,12 @@ void InternetAccess::clearAccountSession(bool disconnectProcess, const QString &
     accountActive_ = false;
     invalidateAccountRequests();
     accountDevices_.clear();
-    if (!kind_.isEmpty() && request_.account)
-        stopCall(false);
-    if (desktopGuard_ && desktopGuard_->internet() && desktopGuard_->state() != DesktopSession::Idle)
-        desktopGuard_->stop(reason.isEmpty() ? tr("账号登录已失效，请重新登录") : reason);
+    stopAllCalls(false, true, false);
+    const auto stopReason = reason.isEmpty() ? tr("账号登录已失效，请重新登录") : reason;
+    for (const auto &guard : watchedSessions_) {
+        if (guard && guard->internet() && guard->state() != DesktopSession::Idle)
+            guard->stop(stopReason);
+    }
     auto profile = store_.accountProfile();
     profile["loggedIn"] = false;
     for (const auto *key : {"accessToken", "refreshToken", "accessExpires", "refreshExpires",
@@ -1464,51 +1562,59 @@ void InternetAccess::eventMessage(const QJsonObject &m)
         }
     } else if (op == "invite" && sid.size() == 16) {
         return invite(m, sid);
-    } else if (!kind_.isEmpty() && sid == request_.sessionId) {
-        if (op == "connected")
-            connected(m);
-        else if (op == "dataLost" && transport_)
-            transport_->disableData();
-        else if (op == "ended") {
-            if (pairing())
-                completePair(false, tr("配对未通过，请核对设备 ID 和临时配对码。"));
-            else if (reason == "busy" || reason.startsWith("busy:") || reason == "preempted") {
-                // 先摘除旧请求，防止桌面结束信号再次向代理发送停止命令。
-                const auto old = request_;
-                const bool taken = reason == "preempted";
-                const auto message = taken ? tr("当前连接已被其他设备强制接管并断开。") : tr("目标设备已被连接。");
-                request_.sessionId.clear();
-                if (desktop_.route().sessionId == sid)
-                    desktop_.stop(message);
-                stopCall(false, false);
-                if (taken)
-                    emit preempted(message);
-                else {
-                    auto holder = m["Holder"].toString();
-                    if (holder.isEmpty())
-                        holder = reason.mid(5);
-                    emit peerBusy(old.peerKey, old.peerName, holder, old.control);
-                }
-            } else
-                stopCall(false, reason == "transport" || reason == "timeout" || reason == "offline" ||
-                                reason == "unavailable");
+    } else {
+        absorbPrimaryCall();
+        if (const auto it = calls_.find(sid); it != calls_.end()) {
+            if (op == "connected")
+                connected(m, sid);
+            else if (op == "dataLost" && it->transport)
+                it->transport->disableData();
+            else if (op == "ended") {
+                if (it->kind == "pair" || it->kind == "finishing")
+                    completePair(sid, false, tr("配对未通过，请核对设备 ID 和临时配对码。"));
+                else if (reason == "busy" || reason.startsWith("busy:") || reason == "preempted") {
+                    // 先摘除旧请求，防止桌面结束信号再次向代理发送停止命令。
+                    const auto old = calls_.take(sid);
+                    syncPrimaryCall();
+                    const bool taken = reason == "preempted";
+                    const auto message = taken ? tr("当前连接已被其他设备强制接管并断开。") : tr("目标设备已被连接。");
+                    if (old.session && old.session->route().sessionId == sid)
+                        old.session->stop(message);
+                    if (old.transport) {
+                        old.transport->finish(false);
+                        old.transport->deleteLater();
+                    }
+                    if (taken)
+                        emit preempted(message);
+                    else {
+                        auto holder = m["Holder"].toString();
+                        if (holder.isEmpty())
+                            holder = reason.mid(5);
+                        emit peerBusy(old.request.peerKey, old.request.peerName, holder, old.request.control);
+                    }
+                } else
+                    stopCall(sid, false, reason == "transport" || reason == "timeout" || reason == "offline" ||
+                                         reason == "unavailable");
+            }
         }
     }
     emit changed();
 }
 void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
 {
+    absorbPrimaryCall();
     const auto remote = m["ID"].toString(), kind = m["Kind"].toString();
     const auto key = decoded(m["Key"]);
     const bool force = m["Force"].toBool();
-    const bool busy = !kind_.isEmpty() || desktop_.state() != DesktopSession::Idle;
+    const auto existingHostSid = hostOrPairCallSid();
+    const bool busy = !existingHostSid.isEmpty() || desktop_.state() != DesktopSession::Idle;
     auto deny = [this, sid](const QString &reason = {}) {
         send({{"Op", "deny"}, {"SID", hex(sid)}, {"Reason", reason}});
     };
     const auto selfId = loggedIn() ? accountDeviceId() : id();
     if (!receiving() || !(online_ || accountOnline_) || pairing() || desktop_.isInstalling() ||
         !validId(remote) || remote == selfId || remote == id() || key.size() != 32 ||
-        (kind == "pair" && busy) || sid == request_.sessionId)
+        (kind == "pair" && (busy || !calls_.isEmpty())) || calls_.contains(sid))
         return deny();
     ConnectionInfo info;
     info.route = ConnectionRoute::Negotiating;
@@ -1541,9 +1647,9 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
         if (busy) {
             if (!force)
                 return deny("busy:" + desktop_.peerName());
-            if (!kind_.isEmpty() && (desktop_.state() == DesktopSession::Idle ||
-                                     request_.sessionId != desktop_.route().sessionId))
-                stopCall(true, false, true);
+            if (!existingHostSid.isEmpty() && (desktop_.state() == DesktopSession::Idle ||
+                                               existingHostSid != desktop_.route().sessionId))
+                stopCall(existingHostSid, true, false, true);
             desktop_.stopForTakeover(info.peerName);
         }
         if (!desktop_.beginInternet(info, force))
@@ -1551,110 +1657,125 @@ void InternetAccess::invite(const QJsonObject &m, const QByteArray &sid)
     } else {
         return deny();
     }
-    request_ = info;
-    kind_ = kind;
+    calls_.insert(sid, Call{info, kind, nullptr, desktopGuard_});
+    syncPrimaryCall();
     if (!send({{"Op", "allow"}, {"SID", hex(sid)}}))
-        stopCall(true);
+        stopCall(sid, true);
     emit changed();
 }
-void InternetAccess::connected(const QJsonObject &m)
+void InternetAccess::connected(const QJsonObject &m, const QByteArray &sid)
 {
+    auto it = calls_.find(sid);
+    if (it == calls_.end())
+        return;
+    auto &call = it.value();
+    const bool isPair = call.kind == "pair";
     const auto key = decoded(m["Key"]), binding = decoded(m["Digest"]);
     const auto path = m["Route"].toString();
     const bool routeAllowed = path == "relay" ||
-                              ((path == "direct" || path == "direct_port") && !pairing());
-    if (transport_ || binding.size() != 32 || key.size() != 32 || m["ID"] != request_.peerId ||
-        m["Host"].toBool() != request_.host || m["Kind"] != kind_ ||
-        (!request_.peerKey.isEmpty() && key != request_.peerKey) ||
+                              ((path == "direct" || path == "direct_port") && !isPair);
+    if (call.transport || binding.size() != 32 || key.size() != 32 || m["ID"] != call.request.peerId ||
+        m["Host"].toBool() != call.request.host || m["Kind"] != call.kind ||
+        (!call.request.peerKey.isEmpty() && key != call.request.peerKey) ||
         !routeAllowed ||
-        (request_.host && !receiving()))
-        return stopCall(true);
+        (call.request.host && !receiving()))
+        return stopCall(sid, true);
     const auto accountDeviceMatch = accountDevice(key);
-    if (!pairing()) {
-        const bool peerOk = request_.account
-            ? (accountDeviceMatch && accountDeviceMatch->id == request_.peerId && !accountDeviceMatch->self)
-            : (store_.peers().contains(key) && peerId(key) == request_.peerId);
+    if (!isPair) {
+        const bool peerOk = call.request.account
+            ? (accountDeviceMatch && accountDeviceMatch->id == call.request.peerId && !accountDeviceMatch->self)
+            : (store_.peers().contains(key) && peerId(key) == call.request.peerId);
         if (!peerOk)
-            return stopCall(true);
+            return stopCall(sid, true);
     }
-    request_.route = path == "relay" ? ConnectionRoute::Relay
-                     : path == "direct_port" ? ConnectionRoute::DirectPort
-                                             : ConnectionRoute::Direct;
-    request_.peerKey = key;
-    request_.binding = binding;
-    request_.platform = m["Platform"].toInt();
-    if (request_.peerName.isEmpty()) {
-        if (request_.account && accountDeviceMatch)
-            request_.peerName = accountDeviceMatch->name;
+    call.request.route = path == "relay" ? ConnectionRoute::Relay
+                       : path == "direct_port" ? ConnectionRoute::DirectPort
+                                               : ConnectionRoute::Direct;
+    call.request.peerKey = key;
+    call.request.binding = binding;
+    call.request.platform = m["Platform"].toInt();
+    if (call.request.peerName.isEmpty()) {
+        if (call.request.account && accountDeviceMatch)
+            call.request.peerName = accountDeviceMatch->name;
         else
-            request_.peerName = store_.peers().value(key);
+            call.request.peerName = store_.peers().value(key);
     }
-    auto *t = new SessionTransport(request_, [this, sid = request_.sessionId](quint8 type, const QByteArray &wire) {
-        return request_.sessionId == sid && write(type, sid + wire);
+    auto *t = new SessionTransport(call.request, [this, sid](quint8 type, const QByteArray &wire) {
+        return calls_.contains(sid) && write(type, sid + wire);
     }, this);
-    transport_ = t;
-    if (pairing())
+    call.transport = t;
+    syncPrimaryCall();
+    if (isPair)
         startPair(t);
-    else if (!desktop_.attachInternet(t))
-        stopCall(true);
+    else if (!call.session || !call.session->attachInternet(t))
+        stopCall(sid, true);
 }
-void InternetAccess::waitForRelayRecovery(const QByteArray &sid, int attempt)
+void InternetAccess::waitForRelayRecovery(DesktopSession *session, const QByteArray &sid, int attempt)
 {
     // 控制链路断开时信令也可能在重连。仅等待就绪，整个窗口只真正发起一次中继呼叫。
     constexpr int delays[] = {500, 1000, 2000, 4000, 4000, 4000};
     const bool last = attempt + 1 == int(std::size(delays));
-    QTimer::singleShot(delays[attempt], this, [this, sid, attempt, last] {
-        if (!desktopGuard_ || desktop_.state() != DesktopSession::Interrupted ||
-            desktop_.route().sessionId != sid || !desktop_.recoveryPending())
+    QPointer<DesktopSession> guard(session);
+    QTimer::singleShot(delays[attempt], this, [this, guard, sid, attempt, last] {
+        if (!guard || guard->state() != DesktopSession::Interrupted ||
+            guard->route().sessionId != sid || !guard->recoveryPending())
             return;
-        const auto key = desktop_.peerKey();
-        const auto &route = desktop_.route();
+        const auto key = guard->peerKey();
+        const auto &route = guard->route();
         const auto device = accountDevice(key);
         const bool trusted = route.account ? loggedIn() && device && !device->self && device->id == route.peerId
                                            : enabled() && store_.peers().contains(key) && peerId(key) == route.peerId;
         const bool ready = trusted && (route.account ? accountOnline_ && device->online && device->receiving
                                                      : available(key));
-        if (kind_.isEmpty() && ready) {
-            if (dial(key, desktop_.interactive(), true))
+        const bool canDial = !pairing() && !negotiating() && !hasOutboundCallToPeer(key);
+        if (canDial && ready) {
+            if (dial(*guard, key, guard->interactive(), true))
                 return;
-        } else if (kind_.isEmpty() && trusted && !last) {
-            waitForRelayRecovery(sid, attempt + 1);
+        } else if (!pairing() && trusted && !last) {
+            waitForRelayRecovery(guard.data(), sid, attempt + 1);
             return;
         }
-        if (desktop_.route().sessionId == sid)
-            desktop_.pauseInternetRecovery();
+        if (guard->route().sessionId == sid)
+            guard->pauseInternetRecovery();
     });
 }
 
 bool InternetAccess::dial(const QByteArray &key, bool control, bool relay, bool force)
 {
-    if (kind_.isEmpty()) {
-        const auto device = accountDevice(key);
-        if (loggedIn() && accountOnline_ && device && device->online && device->receiving && !device->self) {
-            ConnectionInfo info;
-            info.route = ConnectionRoute::Negotiating;
-            info.service = QStringLiteral("account");
-            info.peerId = device->id;
-            info.peerKey = device->key;
-            info.sessionId = QUuid::createUuid().toRfc4122();
-            info.control = control;
-            info.platform = int(device->os);
-            info.account = true;
-            info.peerName = device->name;
-            if (!desktop_.beginInternet(info, force))
-                return false;
-            request_ = info;
-            kind_ = control ? QStringLiteral("control") : QStringLiteral("view");
-            if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", device->id}, {"Relay", relay}, {"Force", force},
-                       {"SID", hex(info.sessionId)}})) {
-                stopCall(true);
-                return false;
-            }
-            return true;
+    return dial(desktop_, key, control, relay, force);
+}
+
+bool InternetAccess::dial(DesktopSession &session, const QByteArray &key, bool control, bool relay, bool force)
+{
+    absorbPrimaryCall();
+    if (pairing() || negotiating() || hasOutboundCallToPeer(key))
+        return false;
+    const auto device = accountDevice(key);
+    if (loggedIn() && accountOnline_ && device && device->online && device->receiving && !device->self) {
+        ConnectionInfo info;
+        info.route = ConnectionRoute::Negotiating;
+        info.service = QStringLiteral("account");
+        info.peerId = device->id;
+        info.peerKey = device->key;
+        info.sessionId = QUuid::createUuid().toRfc4122();
+        info.control = control;
+        info.platform = int(device->os);
+        info.account = true;
+        info.peerName = device->name;
+        if (!session.beginInternet(info, force))
+            return false;
+        const auto kind = control ? QStringLiteral("control") : QStringLiteral("view");
+        calls_.insert(info.sessionId, Call{info, kind, nullptr, &session});
+        syncPrimaryCall();
+        if (!send({{"Op", "dial"}, {"Kind", kind}, {"ID", device->id}, {"Relay", relay}, {"Force", force},
+                   {"SID", hex(info.sessionId)}})) {
+            stopCall(info.sessionId, true);
+            return false;
         }
+        return true;
     }
     const auto remote = peerId(key);
-    if (!online_ || !kind_.isEmpty() || !validId(remote) || !store_.peers().contains(key))
+    if (!online_ || !validId(remote) || !store_.peers().contains(key))
         return false;
     ConnectionInfo info;
     info.route = ConnectionRoute::Negotiating;
@@ -1664,40 +1785,57 @@ bool InternetAccess::dial(const QByteArray &key, bool control, bool relay, bool 
     info.sessionId = QUuid::createUuid().toRfc4122();
     info.control = control;
     info.peerName = store_.peers().value(key);
-    if (!desktop_.beginInternet(info, force))
+    if (!session.beginInternet(info, force))
         return false;
-    request_ = info;
-    kind_ = control ? "control" : "view";
-    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", remote}, {"Relay", relay}, {"Force", force}, {"SID", hex(info.sessionId)}})) {
-        stopCall(true);
+    const auto kind = control ? QStringLiteral("control") : QStringLiteral("view");
+    calls_.insert(info.sessionId, Call{info, kind, nullptr, &session});
+    syncPrimaryCall();
+    if (!send({{"Op", "dial"}, {"Kind", kind}, {"ID", remote}, {"Relay", relay}, {"Force", force},
+               {"SID", hex(info.sessionId)}})) {
+        stopCall(info.sessionId, true);
         return false;
     }
     return true;
 }
-void InternetAccess::stopCall(bool notify, bool lost, bool takeover)
+void InternetAccess::stopCall(const QByteArray &sid, bool notify, bool lost, bool takeover)
 {
-    if (kind_.isEmpty())
+    absorbPrimaryCall();
+    if (!calls_.contains(sid))
         return;
-    const auto sid = request_.sessionId;
-    kind_.clear();
-    request_ = {};
-    dialCode_.clear();
+    const auto call = calls_.take(sid);
+    if (call.kind == "pair" || call.kind == "finishing")
+        dialCode_.clear();
+    syncPrimaryCall();
     if (notify && takeover)
         send({{"Op", "stop"}, {"SID", hex(sid)}, {"Reason", "preempted"}});
     else if (notify)
         send({{"Op", "stop"}, {"SID", hex(sid)}, {"TransportLost", lost}});
-    if (auto *t = transport_.data()) {
-        transport_.clear();
+    if (auto *t = call.transport.data()) {
         t->finish(lost);
         t->deleteLater();
     }
-    if (desktop_.route().sessionId == sid && desktop_.state() == DesktopSession::Connecting) {
+    if (call.session && call.session->route().sessionId == sid && call.session->state() == DesktopSession::Connecting) {
         if (lost)
-            desktop_.interrupt(tr("两条公网路径均不可用。"));
+            call.session->interrupt(tr("两条公网路径均不可用。"));
         else
-            desktop_.stop(tr("公网连接已取消。"));
+            call.session->stop(tr("公网连接已取消。"));
     }
     emit changed();
+}
+void InternetAccess::stopAllCalls(bool notify, bool onlyAccount, bool onlyHost)
+{
+    absorbPrimaryCall();
+    const auto sids = calls_.keys();
+    for (const auto &sid : sids) {
+        const auto it = calls_.constFind(sid);
+        if (it == calls_.cend())
+            continue;
+        if (onlyAccount && !it->request.account)
+            continue;
+        if (onlyHost && !it->request.host)
+            continue;
+        stopCall(sid, notify);
+    }
 }
 int InternetAccess::secondsLeft() const
 {
@@ -1714,13 +1852,14 @@ void InternetAccess::clearOffer()
 void InternetAccess::cancelPair()
 {
     clearOffer();
-    if (pairing())
-        stopCall(true);
+    if (const auto sid = pairCallSid(); !sid.isEmpty())
+        stopCall(sid, true);
     emit changed();
 }
 void InternetAccess::offer()
 {
-    if (!receiving() || !(online_ || accountOnline_) || desktop_.state() != DesktopSession::Idle)
+    absorbPrimaryCall();
+    if (!receiving() || !(online_ || accountOnline_) || desktop_.state() != DesktopSession::Idle || !calls_.isEmpty())
         return emit notice(tr("请先打开公网接收并结束当前桌面会话。"));
     cancelPair();
     code_ = QStringLiteral("%1").arg(QRandomGenerator::system()->bounded(100000000u), 8, 10, QChar('0'));
@@ -1733,49 +1872,54 @@ void InternetAccess::offer()
 }
 void InternetAccess::pair(const QString &peer, const QString &code)
 {
+    absorbPrimaryCall();
     const auto target = digits(peer), pass = digits(code);
-    if (!(online_ || accountOnline_) || !kind_.isEmpty() || !validId(target) || target == id() ||
+    if (!(online_ || accountOnline_) || !calls_.isEmpty() || !validId(target) || target == id() ||
         !validPairCode(pass) || desktop_.state() != DesktopSession::Idle)
         return emit pairFinished(false, tr("请核对对方设备 ID 和 8 位配对码。"));
     clearOffer();
     dialCode_ = pass;
-    kind_ = "pair";
-    request_ = {};
-    request_.route = ConnectionRoute::Negotiating;
-    request_.service = server();
-    request_.peerId = target;
-    request_.sessionId = QUuid::createUuid().toRfc4122();
-    if (!send({{"Op", "dial"}, {"Kind", kind_}, {"ID", target}, {"SID", hex(request_.sessionId)}}))
-        completePair(false, tr("公网连接失败。"));
+    ConnectionInfo info;
+    info.route = ConnectionRoute::Negotiating;
+    info.service = server();
+    info.peerId = target;
+    info.sessionId = QUuid::createUuid().toRfc4122();
+    calls_.insert(info.sessionId, Call{info, QStringLiteral("pair"), nullptr, desktopGuard_});
+    syncPrimaryCall();
+    if (!send({{"Op", "dial"}, {"Kind", "pair"}, {"ID", target}, {"SID", hex(info.sessionId)}}))
+        completePair(info.sessionId, false, tr("公网连接失败。"));
     emit changed();
 }
 void InternetAccess::startPair(SessionTransport *t)
 {
     const auto info = t->info();
+    const auto sid = info.sessionId;
     auto *stream = t->openControl();
     if (!stream || (info.host && !secondsLeft()))
-        return completePair(false, tr("配对码已过期。"));
+        return completePair(sid, false, tr("配对码已过期。"));
     const auto pass = info.host ? code_ : dialCode_;
     const auto serverKey = info.host ? store_.publicKey() : info.peerKey;
     auto *job = new QFutureWatcher<PairContext>(t);
-    connect(job, &QFutureWatcherBase::finished, t, [this, t, job, stream, info] {
+    connect(job, &QFutureWatcherBase::finished, t, [this, t, sid, job, stream, info] {
         const auto ctx = job->result();
         job->deleteLater();
-        if (transport_ != t || !pairing())
+        const auto it = calls_.constFind(sid);
+        if (it == calls_.cend() || it->transport != t || it->kind != "pair")
             return;
         if (!ctx || (info.host && !secondsLeft()))
-            return completePair(false, tr("无法验证配对码。"));
+            return completePair(sid, false, tr("无法验证配对码。"));
         auto save = [this, info](bool pending) {
             return [this, info, pending](const QByteArray &key, const QString &name, QString &error) {
-                return request_.sessionId == info.sessionId && (!info.host || secondsLeft() > 0) &&
+                return calls_.contains(info.sessionId) && (!info.host || secondsLeft() > 0) &&
                        store_.rememberInternet(key, name, info.peerId, pending, error);
             };
         };
         auto *pair = new PairSession(stream, ctx, store_, localDeviceName(), info.peerKey, save(true), t);
         pair->setConfirmation(save(false));
-        connect(pair, &PairSession::finished, t, [this, t](bool ok, const QString &text) {
-            if (transport_ == t)
-                completePair(ok, text);
+        connect(pair, &PairSession::finished, t, [this, t, sid](bool ok, const QString &text) {
+            const auto current = calls_.constFind(sid);
+            if (current != calls_.cend() && current->transport == t)
+                completePair(sid, ok, text);
         });
         pair->start();
     });
@@ -1783,20 +1927,22 @@ void InternetAccess::startPair(SessionTransport *t)
         return pairingContext(pass, serverKey, info.host, info.binding);
     }));
 }
-void InternetAccess::completePair(bool ok, const QString &text)
+void InternetAccess::completePair(const QByteArray &sid, bool ok, const QString &text)
 {
-    const auto sid = request_.sessionId;
+    const auto it = calls_.find(sid);
+    const bool isHost = it != calls_.end() && it->request.host;
     if (ok || !attempts_)
         clearOffer();
     // 服务端的最后一帧必须先到达主控，提前关掉中继会截断双向确认。
-    if (ok && request_.host) {
-        kind_ = "finishing";
+    if (ok && isHost && it != calls_.end()) {
+        it->kind = QStringLiteral("finishing");
+        syncPrimaryCall();
         QTimer::singleShot(1500, this, [this, sid] {
-            if (request_.sessionId == sid)
-                stopCall(true);
+            if (calls_.contains(sid))
+                stopCall(sid, true);
         });
     } else {
-        stopCall(true);
+        stopCall(sid, true);
     }
     emit pairFinished(ok, text);
     emit changed();

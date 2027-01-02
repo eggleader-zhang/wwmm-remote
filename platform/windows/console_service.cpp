@@ -37,19 +37,38 @@ DWORD WINAPI control(DWORD command, DWORD, void *, void *)
     return NO_ERROR;
 }
 
+HANDLE createWorkerJob()
+{
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) {
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
 // The service can launch only its own installed image on the active physical console.
 // All incoming connections, pairing keys and network sockets stay in the user application.
-HANDLE launchWorker(DWORD console, HANDLE job)
+HANDLE launchWorker(DWORD console, HANDLE &outJob)
 {
+    outJob = nullptr;
     const auto location = installedConsoleHost();
     if (location.isEmpty() || location.compare(processImage(GetCurrentProcessId()), Qt::CaseInsensitive) != 0)
         return nullptr;
+    // Windows Job Object 会永久绑定到首个加入进程所在的 Session，切换控制台会话时必须新建。
+    HANDLE job = createWorkerJob();
+    if (!job) return nullptr;
     const auto path = QDir::toNativeSeparators(location).toStdWString();
     const auto folder = path.substr(0, path.find_last_of(L'\\'));
     HANDLE own = nullptr, primary = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &own) &&
-        !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &own))
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &own)) {
+        CloseHandle(job);
         return nullptr;
+    }
     TOKEN_PRIVILEGES tcb{}, previous{};
     tcb.PrivilegeCount = 1;
     tcb.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
@@ -65,10 +84,13 @@ HANDLE launchWorker(DWORD console, HANDLE job)
     const bool duplicated = DuplicateTokenEx(own, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
                                              TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT, nullptr, SecurityIdentification,
                                              TokenPrimary, &primary);
-    if (!duplicated) return nullptr;
+    if (!duplicated) {
+        CloseHandle(job);
+        return nullptr;
+    }
     // 受限环境可能拒绝 UIAccess，仍按原有权限启动锁屏进程。
     DWORD uiAccess = 1;
-    SetTokenInformation(primary, TokenUIAccess, &uiAccess, sizeof(uiAccess));
+    const bool uiAccessSet = SetTokenInformation(primary, TokenUIAccess, &uiAccess, sizeof(uiAccess)) != FALSE;
     STARTUPINFOW startup{sizeof(startup)};
     wchar_t desktop[] = L"WinSta0\\Winlogon";
     startup.lpDesktop = desktop;
@@ -78,17 +100,34 @@ HANDLE launchWorker(DWORD console, HANDLE job)
     const bool acl = ConvertStringSecurityDescriptorToSecurityDescriptorW(
         L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x21000;;;IU)", SDDL_REVISION_1, &descriptor, nullptr);
     SECURITY_ATTRIBUTES readableIdentity{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    const bool created = acl && SetTokenInformation(primary, TokenSessionId, &console, sizeof(console)) &&
+    const bool sessionSet = acl && SetTokenInformation(primary, TokenSessionId, &console, sizeof(console));
+    bool created = sessionSet &&
         CreateProcessAsUserW(primary, path.c_str(), command.data(), &readableIdentity, nullptr, FALSE,
                              CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, folder.c_str(), &startup, &child);
+    if (!created && sessionSet && uiAccessSet) {
+        // 部分系统策略在未签名二进制带 UIAccess 令牌时拒绝 CreateProcessAsUserW，回退普通系统令牌重试一次。
+        uiAccess = 0;
+        if (SetTokenInformation(primary, TokenUIAccess, &uiAccess, sizeof(uiAccess))) {
+            command = L"\"" + path + L"\" --lock-screen";
+            created = CreateProcessAsUserW(primary, path.c_str(), command.data(), &readableIdentity, nullptr, FALSE,
+                                           CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, folder.c_str(), &startup, &child);
+        }
+    }
     if (descriptor) LocalFree(descriptor);
     CloseHandle(primary);
-    if (!created) return nullptr;
+    if (!created) {
+        CloseHandle(job);
+        return nullptr;
+    }
     const bool started = AssignProcessToJobObject(job, child.hProcess) && ResumeThread(child.hThread) != DWORD(-1);
     CloseHandle(child.hThread);
-    if (started) return child.hProcess;
+    if (started) {
+        outJob = job;
+        return child.hProcess;
+    }
     TerminateProcess(child.hProcess, ERROR_PROCESS_ABORTED);
     CloseHandle(child.hProcess);
+    CloseHandle(job);
     return nullptr;
 }
 
@@ -96,37 +135,59 @@ void WINAPI serviceMain(DWORD, LPWSTR *)
 {
     stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     statusHandle = RegisterServiceCtrlHandlerExW(consoleServiceName, control, nullptr);
-    if (!statusHandle || !stopEvent) return;
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
-    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) {
-        status(SERVICE_STOPPED, GetLastError());
-        if (job) CloseHandle(job);
-        CloseHandle(stopEvent);
+    if (!statusHandle || !stopEvent) {
+        if (stopEvent) CloseHandle(stopEvent);
         return;
     }
     status(SERVICE_RUNNING);
     HANDLE worker = nullptr;
+    HANDLE workerJob = nullptr;
     DWORD session = MAXDWORD;
-    while (WaitForSingleObject(stopEvent, 500) == WAIT_TIMEOUT) {
-        const DWORD console = WTSGetActiveConsoleSessionId();
-        if (worker && (console != session || WaitForSingleObject(worker, 0) == WAIT_OBJECT_0)) {
-            TerminateJobObject(job, ERROR_CANCELLED);
+    DWORD retryDelayMs = 500;
+    ULONGLONG nextLaunchAt = 0;
+    const auto stopWorker = [&] {
+        if (workerJob)
+            TerminateJobObject(workerJob, ERROR_CANCELLED);
+        if (worker) {
             WaitForSingleObject(worker, 2000);
             CloseHandle(worker);
             worker = nullptr;
         }
+        if (workerJob) {
+            CloseHandle(workerJob);
+            workerJob = nullptr;
+        }
+    };
+    while (WaitForSingleObject(stopEvent, 500) == WAIT_TIMEOUT) {
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        if (worker && (console != session || WaitForSingleObject(worker, 0) == WAIT_OBJECT_0)) {
+            const bool switched = console != session;
+            stopWorker();
+            if (switched) {
+                retryDelayMs = 500;
+                nextLaunchAt = 0;
+            }
+        }
         if (!worker && console != MAXDWORD && console != 0) {
-            session = console;
-            worker = launchWorker(console, job);
+            if (console != session) {
+                retryDelayMs = 500;
+                nextLaunchAt = 0;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= nextLaunchAt) {
+                session = console;
+                worker = launchWorker(console, workerJob);
+                if (worker) {
+                    retryDelayMs = 500;
+                    nextLaunchAt = 0;
+                } else {
+                    nextLaunchAt = now + retryDelayMs;
+                    retryDelayMs = retryDelayMs < 2500 ? retryDelayMs * 2 : 5000;
+                }
+            }
         }
     }
-    CloseHandle(job);
-    if (worker) {
-        WaitForSingleObject(worker, 3000);
-        CloseHandle(worker);
-    }
+    stopWorker();
     status(SERVICE_STOPPED);
     CloseHandle(stopEvent);
 }

@@ -163,4 +163,5 @@ HRESULT GraphicsCapture::copyNext(ID3D11DeviceContext *, ID3D11Texture2D *, DWOR
 
 GraphicsCapture::GraphicsCapture() = default;
 GraphicsCapture::~GraphicsCapture() = default;
+void GraphicsCapture::stop() { state_.reset(); }
 } // namespace wwmm

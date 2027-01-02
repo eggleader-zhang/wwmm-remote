@@ -39,14 +39,15 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
         QString detail;
         if (!verify_(socket_.socketDescriptor(), &detail)) {
 #ifdef Q_OS_WIN
-            // 系统已解锁回普通桌面时不再记录锁屏校验错误，交由上层销毁锁屏桥接并恢复普通采集。
-            if (currentHostDesktop() == HostDesktop::User) {
+            // 系统已解锁回普通桌面时不再记录真实锁屏管道的校验错误，交由上层销毁锁屏桥接并恢复普通采集。
+            if (endpoint_ == consolePipeName && currentHostDesktop() == HostDesktop::User) {
                 socket_.abort();
                 if (changed_) changed_();
                 return;
             }
 #endif
             if (isTransientConsoleVerifyFailure(detail) && started_.elapsed() <= consoleConnectTimeoutMs) {
+                lastDiag_ = detail;
                 socket_.abort();
                 return;
             }
@@ -58,6 +59,22 @@ ConsoleBridge::ConsoleBridge(DesktopOS source, bool control, VirtualDisplayMode 
         }
         connected_ = true;
         send('H', hello_);
+    });
+    connect(&socket_, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError err) {
+        switch (err) {
+        case QLocalSocket::ServerNotFoundError:
+            lastDiag_ = QStringLiteral("pipe:not_found");
+            break;
+        case QLocalSocket::SocketAccessError:
+            lastDiag_ = QStringLiteral("pipe:denied");
+            break;
+        case QLocalSocket::PeerClosedError:
+            lastDiag_ = QStringLiteral("pipe:closed");
+            break;
+        default:
+            lastDiag_ = QStringLiteral("pipe:err_%1").arg(int(err));
+            break;
+        }
     });
     connect(&socket_, &QLocalSocket::readyRead, this, &ConsoleBridge::receive);
     connect(&socket_, &QLocalSocket::disconnected, this, [this] {
@@ -82,7 +99,10 @@ void ConsoleBridge::poll()
 {
     if (!error_.isEmpty()) return;
     if (!size_.isValid() && started_.elapsed() > consoleConnectTimeoutMs) {
-        error_ = tr("无法接入运行 WWMM 的 Windows 会话。请检查被控端的 WWMM Remote Host 服务及当前登录的用户。");
+        error_ = lastDiag_.isEmpty()
+            ? tr("无法接入运行 WWMM 的 Windows 会话。请检查被控端的 WWMM Remote Host 服务及当前登录的用户。")
+            : tr("无法接入运行 WWMM 的 Windows 会话（%1）。请检查被控端的 WWMM Remote Host 服务及当前登录的用户。")
+                  .arg(lastDiag_);
         return;
     }
     if (socket_.state() == QLocalSocket::UnconnectedState)
@@ -124,6 +144,7 @@ void ConsoleBridge::receive()
             if (changed_) changed_();
         } else if (data[0] == 'D' && n == 5) {
             needsVirtual_ = false;
+            lastDiag_.clear();
             size_ = QSize(qFromBigEndian<quint16>(data.constData() + 1), qFromBigEndian<quint16>(data.constData() + 3));
             if (!setup_.isEmpty()) sendSetup();
             if (changed_) changed_();
